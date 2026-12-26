@@ -1100,6 +1100,26 @@ function extractSafeHttpUrl(raw) {
     }
 }
 
+function extractFirstLinkUrl(text) {
+    if (typeof text !== 'string' || !text) return null;
+    const matches = text.match(/https?:\/\/[^\s<>"'`]+/gi);
+    if (!matches) return null;
+    for (let raw of matches) {
+        while (raw.length > 0 && '.,;:!?)'.includes(raw[raw.length - 1])) {
+            if (raw[raw.length - 1] === ')' && raw.split('(').length >= raw.split(')').length) break;
+            raw = raw.slice(0, -1);
+        }
+        const safe = extractSafeHttpUrl(raw);
+        if (!safe) continue;
+        try {
+            const host = new URL(safe).hostname.toLowerCase();
+            if (host === 'chat.whatsapp.com') continue; // handled by group invite card
+            return { url: safe, matchedText: raw };
+        } catch (_) {}
+    }
+    return null;
+}
+
 // Extract WhatsApp rich Link Preview metadata embedded in extendedTextMessage
 // (title, description, canonicalUrl/matchedText, domain, jpegThumbnail).
 function linkPreviewOf(inner) {
@@ -1107,22 +1127,26 @@ function linkPreviewOf(inner) {
     if (!ext || typeof ext !== 'object') return null;
     const title = String(ext.title || '').trim().slice(0, 180);
     const description = String(ext.description || '').trim().slice(0, 320);
-    if (!title && !description) return null;
+    const thumb = tinyThumbDataUri(ext.jpegThumbnail, 96 * 1024);
+    const thumbPath = typeof ext.thumbnailDirectPath === 'string' && ext.thumbnailDirectPath.startsWith('/')
+        ? ext.thumbnailDirectPath
+        : null;
+    if (!title && !description && !thumb) return null;
     let url = extractSafeHttpUrl(ext.canonicalUrl) || extractSafeHttpUrl(ext.matchedText);
     if (!url && typeof ext.text === 'string') {
-        const m = ext.text.match(/https?:\/\/[^\s<>"'`]+/i);
-        if (m) url = extractSafeHttpUrl(m[0]);
+        const found = extractFirstLinkUrl(ext.text);
+        if (found) url = found.url;
     }
     if (!url) return null;
     let domain = '';
     try { domain = new URL(url).hostname.replace(/^www\./i, ''); } catch (_) {}
-    const thumb = tinyThumbDataUri(ext.jpegThumbnail, 96 * 1024);
     return {
-        title,
+        title: title || domain,
         description,
         url,
         domain,
         thumbnail: thumb || null,
+        ...(thumbPath && !thumb ? { thumbnailDirectPath: thumbPath } : {}),
     };
 }
 
@@ -1130,33 +1154,68 @@ function linkPreviewOf(inner) {
 // strips questionMessage / questionReplyMessage wrappers (plus contextInfo fields).
 function questionInfoOf(msg, innerOpt) {
     const raw = msg?.message || {};
+    let sawQuestionWrapper = false;
+    let sawQuestionReplyWrapper = false;
+    let foundQr = null;
+    let foundIsQuestion = false;
+
+    // Walk every wrapper layer (deviceSentMessage -> ephemeralMessage -> questionMessage/questionReplyMessage -> inner)
+    let cur = raw;
+    for (let i = 0; i < 8 && cur && typeof cur === 'object'; i++) {
+        if (cur.questionMessage) sawQuestionWrapper = true;
+        if (cur.questionReplyMessage) sawQuestionReplyWrapper = true;
+        const c = firstContext(cur);
+        if (c?.questionReplyQuotedMessage && !foundQr) foundQr = c.questionReplyQuotedMessage;
+        if (c?.isQuestion === true) foundIsQuestion = true;
+        const next =
+            cur.deviceSentMessage?.message ||
+            cur.ephemeralMessage?.message ||
+            cur.viewOnceMessage?.message ||
+            cur.viewOnceMessageV2?.message ||
+            cur.viewOnceMessageV2Extension?.message ||
+            cur.editedMessage?.message ||
+            cur.questionMessage?.message ||
+            cur.questionReplyMessage?.message ||
+            cur.commentMessage?.message;
+        if (!next) break;
+        cur = next;
+    }
     const inner = innerOpt || unwrapMessage(raw);
-    const ctx = firstContext(inner) ||
-        firstContext(raw?.questionReplyMessage?.message || {}) ||
-        firstContext(raw?.questionMessage?.message || {}) ||
-        null;
+    const innerCtx = firstContext(inner);
+    if (innerCtx?.questionReplyQuotedMessage && !foundQr) foundQr = innerCtx.questionReplyQuotedMessage;
+    if (innerCtx?.isQuestion === true) foundIsQuestion = true;
 
     // 1. Question Reply (e.g. Channel admin replying to a follower's answer to a Question post)
-    const qr = ctx?.questionReplyQuotedMessage || null;
-    if (qr && typeof qr === 'object') {
-        const questionText = qr.quotedQuestion
-            ? String(messageText({ message: qr.quotedQuestion }) || '').trim().slice(0, 200)
+    if (foundQr && typeof foundQr === 'object') {
+        const questionText = foundQr.quotedQuestion
+            ? String(messageText({ message: foundQr.quotedQuestion }) || '').trim().slice(0, 200)
             : '';
-        const responseText = qr.quotedResponse
-            ? String(messageText({ message: qr.quotedResponse }) || '').trim().slice(0, 260)
+        const responseText = foundQr.quotedResponse
+            ? String(messageText({ message: foundQr.quotedResponse }) || '').trim().slice(0, 260)
             : '';
         if (questionText || responseText) {
             return {
                 kind: 'reply',
                 questionText,
                 responseText,
-                serverQuestionId: qr.serverQuestionId ? String(qr.serverQuestionId) : null,
+                serverQuestionId: foundQr.serverQuestionId ? String(foundQr.serverQuestionId) : null,
+            };
+        }
+    }
+    if (sawQuestionReplyWrapper && innerCtx?.quotedMessage) {
+        const responseText = String(messageText({ message: innerCtx.quotedMessage }) || '').trim().slice(0, 260);
+        if (responseText) {
+            return {
+                kind: 'reply',
+                questionText: '',
+                responseText,
+                serverQuestionId: null,
             };
         }
     }
 
     // 2. Question Post itself (allows followers to respond in official WhatsApp Channels)
-    if (raw?.questionMessage || ctx?.isQuestion === true) {
+    if (sawQuestionWrapper || foundIsQuestion) {
         return { kind: 'question' };
     }
 
@@ -1279,6 +1338,7 @@ module.exports = {
     statusMentionOf,
     groupInviteOf,
     callLogInfoOf,
+    extractFirstLinkUrl,
     linkPreviewOf,
     questionInfoOf,
     formatMetaReactions,

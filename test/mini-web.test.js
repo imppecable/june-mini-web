@@ -924,12 +924,48 @@ test('6. WhatsApp Channel (@newsletter): plaintext photo/sticker media without m
     }
 });
 
-test('7. Channel Owner/Admin posting, Link Previews, Questions/Replies, newsletterFetchMessages hydration & Channel Reactions/Views', async () => {
+test('7. Channel Owner/Admin posting, Link Previews (protobuf + OG crawl + send), Questions/Replies, WA Web <messages>/<message_updates> IQs & Live Notifications', async () => {
+    const dnsPromises = require('dns').promises;
     const { proto: waProto } = require('@whiskeysockets/baileys');
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-chan-ux-'));
     const phone = '2348088899900';
     const ownerChanJid = '120363402430393036@newsletter';
     const subChanJid = '120363999999999999@newsletter';
+
+    const origDnsLookup = dnsPromises.lookup;
+    const origFetch = global.fetch;
+    const fetchedUrls = [];
+    const ogJpeg = Buffer.concat([
+        Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01]),
+        Buffer.alloc(32, 0x55),
+        Buffer.from([0xFF, 0xD9]),
+    ]);
+
+    dnsPromises.lookup = async (host, opts) => {
+        if (host === 'preview.junex.example') {
+            return opts?.all ? [{ address: '93.184.216.34', family: 4 }] : { address: '93.184.216.34', family: 4 };
+        }
+        return origDnsLookup(host, opts);
+    };
+    global.fetch = async (url, opts) => {
+        const s = String(url);
+        if (s.startsWith('https://preview.junex.example/')) {
+            fetchedUrls.push(s);
+            if (s.endsWith('/og.jpg')) {
+                return new Response(ogJpeg, { status: 200, headers: { 'content-type': 'image/jpeg' } });
+            }
+            const html = `<!doctype html><html><head>
+                <meta property="og:title" content="DaveX Prem Obfuscator" />
+                <meta property="og:description" content="Fast JS obfuscator &amp; encoder for bot scripts." />
+                <meta property="og:image" content="https://preview.junex.example/og.jpg" />
+            </head><body>ok</body></html>`;
+            return new Response(html, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+        }
+        if (s.includes('127.0.0.1:9999')) {
+            fetchedUrls.push(s);
+        }
+        return origFetch(url, opts);
+    };
 
     const mock = createMockSocketFactory();
     const srv = await startServer({
@@ -1003,22 +1039,25 @@ test('7. Channel Owner/Admin posting, Link Previews, Questions/Replies, newslett
             },
         }).finish();
 
-        sock.newsletterFetchMessages = async (jid) => {
-            if (jid !== ownerChanJid) return { tag: 'iq', attrs: {}, content: [] };
-            return {
-                tag: 'iq',
-                attrs: { type: 'result' },
-                content: [
-                    {
-                        tag: 'message_updates',
-                        attrs: {},
+        // Mock sock.query to assert exact WhatsApp Web 2-step newsletter IQs:
+        // 1) <iq to="s.whatsapp.net" xmlns="newsletter"><messages type="jid" jid="..." count="50"/></iq>
+        // 2) <iq to="<jid>" xmlns="newsletter"><message_updates count="50" after="141"/></iq>
+        const iqLog = [];
+        sock.query = async (node) => {
+            iqLog.push(node);
+            const child = Array.isArray(node?.content) ? node.content[0] : null;
+            if (node?.attrs?.to === 's.whatsapp.net' && child?.tag === 'messages' && child?.attrs?.jid === ownerChanJid) {
+                return {
+                    tag: 'iq',
+                    attrs: { type: 'result', from: 's.whatsapp.net' },
+                    content: [{
+                        tag: 'messages',
+                        attrs: { jid: ownerChanJid },
                         content: [
-                            // Existing post matched by close timestamp -> enriches views + reactions + server_id without duplicating!
                             {
                                 tag: 'message',
                                 attrs: { id: 'SRV_142', server_id: '142', t: String(post1Sec) },
                                 content: [
-                                    { tag: 'views_count', attrs: { count: '118' } },
                                     {
                                         tag: 'reactions',
                                         attrs: {},
@@ -1029,27 +1068,48 @@ test('7. Channel Owner/Admin posting, Link Previews, Questions/Replies, newslett
                                     },
                                 ],
                             },
-                            // Previously missed edited post hydrated via <plaintext> protobuf!
                             {
                                 tag: 'message',
-                                attrs: { id: 'SRV_143', server_id: '143', t: String(missedPostSec), edit: '7' },
+                                attrs: { id: 'SRV_143', server_id: '143', t: String(missedPostSec), edit: '3' },
                                 content: [
-                                    { tag: 'views_count', attrs: { count: '94' } },
+                                    { tag: 'views_count', attrs: { type: 'views', count: '94' } },
                                     { tag: 'plaintext', attrs: {}, content: missedPlaintextBytes },
                                 ],
                             },
                         ],
-                    },
-                ],
-            };
+                    }],
+                };
+            }
+            if (node?.attrs?.to === ownerChanJid && child?.tag === 'message_updates' && child?.attrs?.after === '141') {
+                return {
+                    tag: 'iq',
+                    attrs: { type: 'result', from: ownerChanJid },
+                    content: [{
+                        tag: 'message_updates',
+                        attrs: {},
+                        content: [{
+                            tag: 'messages',
+                            attrs: {},
+                            content: [{
+                                tag: 'message',
+                                attrs: { server_id: '142' },
+                                content: [{ tag: 'views_count', attrs: { count: '118' } }],
+                            }],
+                        }],
+                    }],
+                };
+            }
+            return { tag: 'iq', attrs: { type: 'result' }, content: [] };
         };
 
         sock.ev.emit('connection.update', { connection: 'open' });
 
-        // Push 3 messages into the owner channel:
-        // 1. Existing post with different stanza ID (should be matched by timestamp to server_id 142!)
-        // 2. Question post (questionMessage wrapper / isQuestion: true)
-        // 3. Question reply (questionReplyQuotedMessage with quotedQuestion + quotedResponse)
+        // Push 5 messages into the owner channel:
+        // 1. Existing post matched by timestamp to server_id 142
+        // 2. Question post
+        // 3. Question reply
+        // 4. Plain link post with NO protobuf linkPreview (should be hydrated via OpenGraph crawl!)
+        // 5. Private loopback URL (must be blocked by SSRF guard!)
         sock.ev.emit('messages.upsert', {
             messages: [
                 {
@@ -1091,18 +1151,38 @@ test('7. Channel Owner/Admin posting, Link Previews, Questions/Replies, newslett
                         },
                     },
                 },
+                {
+                    key: { id: 'CH_OG_LINK', remoteJid: ownerChanJid, fromMe: true },
+                    messageTimestamp: nowSec - 20,
+                    message: { conversation: 'Obfuscator updated\n\nhttps://preview.junex.example/app' },
+                },
+                {
+                    key: { id: 'CH_SSRF_LINK', remoteJid: ownerChanJid, fromMe: true },
+                    messageTimestamp: nowSec - 10,
+                    message: { conversation: 'Internal test http://127.0.0.1:9999/secret' },
+                },
             ],
         });
 
-        // 1. Open OWNER channel -> verify canPost: true, role: 'OWNER', hydration of views/reactions/missed post/link preview/questions
+        // 1. Open OWNER channel -> verify exact WA Web 2-step IQs, canPost, views, reactions, OG link preview, SSRF guard & questions
         const ownerRes = await reqJson(base, `/api/messages?jid=${encodeURIComponent(ownerChanJid)}`, { cookie });
         assert.equal(ownerRes.status, 200);
         assert.equal(ownerRes.json.channelInfo?.role, 'OWNER');
         assert.equal(ownerRes.json.channelInfo?.canPost, true);
         assert.equal(ownerRes.json.channelInfo?.subscribers, 1620);
 
+        // Verify BOTH exact WA Web IQs were sent!
+        assert.ok(
+            iqLog.some((n) => n.attrs?.to === 's.whatsapp.net' && n.content?.[0]?.tag === 'messages' && n.content?.[0]?.attrs?.jid === ownerChanJid),
+            'Step 1 IQ sends <messages type="jid"> to s.whatsapp.net'
+        );
+        assert.ok(
+            iqLog.some((n) => n.attrs?.to === ownerChanJid && n.content?.[0]?.tag === 'message_updates' && n.content?.[0]?.attrs?.after === '141'),
+            'Step 2 IQ sends <message_updates after="141"> to channel JID'
+        );
+
         const msgs = ownerRes.json.messages || [];
-        // Existing post enriched in-place (no duplicate!)
+        // Existing post enriched in-place from Step 1 (reactions) + Step 2 (views) without duplicating!
         const p1Matches = msgs.filter((m) => m.id === 'HIST_POST_1' || m.id === 'SRV_142');
         assert.equal(p1Matches.length, 1, 'timestamp-matched channel post is enriched in-place without duplication');
         assert.equal(p1Matches[0].id, 'HIST_POST_1');
@@ -1113,14 +1193,26 @@ test('7. Channel Owner/Admin posting, Link Previews, Questions/Replies, newslett
             [['❤️', 45], ['💛', 32]]
         );
 
-        // Missed edited post hydrated with rich Link Preview!
+        // Missed edited post hydrated with protobuf Link Preview!
         const pMissed = msgs.find((m) => m.id === 'SRV_143');
-        assert.ok(pMissed, 'missed channel post hydrated from newsletterFetchMessages <plaintext>');
+        assert.ok(pMissed, 'missed channel post hydrated from WA Web <messages> <plaintext>');
         assert.equal(pMissed.edited, true);
         assert.equal(pMissed.channelViews, 94);
         assert.equal(pMissed.linkPreview?.title, 'JuneX Hosting | High-Speed Panel');
         assert.equal(pMissed.linkPreview?.domain, 'host.junex.space');
         assert.ok(pMissed.linkPreview?.thumbnail?.startsWith('data:image/jpeg;base64,'));
+
+        // Plain-text URL hydrated via OpenGraph crawler!
+        const pOg = msgs.find((m) => m.id === 'CH_OG_LINK');
+        assert.equal(pOg?.linkPreview?.title, 'DaveX Prem Obfuscator');
+        assert.equal(pOg?.linkPreview?.description, 'Fast JS obfuscator & encoder for bot scripts.');
+        assert.equal(pOg?.linkPreview?.domain, 'preview.junex.example');
+        assert.ok(pOg?.linkPreview?.thumbnail?.startsWith('data:image/jpeg;base64,'));
+
+        // Private loopback URL strictly blocked by SSRF guard!
+        const pSsrf = msgs.find((m) => m.id === 'CH_SSRF_LINK');
+        assert.equal(pSsrf?.linkPreview, null);
+        assert.ok(!fetchedUrls.some((u) => u.includes('127.0.0.1:9999')), 'SSRF guard blocks private loopback fetch');
 
         // Question post & Question reply parsed cleanly!
         const qPost = msgs.find((m) => m.id === 'CH_Q_POST');
@@ -1130,14 +1222,17 @@ test('7. Channel Owner/Admin posting, Link Previews, Questions/Replies, newslett
         assert.equal(qReply?.question?.questionText, 'Any issues? Reach help wa.me/June_Ultra');
         assert.equal(qReply?.question?.responseText, 'no just chilling');
 
-        // 2. OWNER can POST /api/send to their own channel; SUBSCRIBER gets 403!
+        // 2. OWNER can POST /api/send with a URL -> native payload.linkPreview attached for WhatsApp recipients!
         const ownerSend = await reqJson(base, '/api/send', {
             method: 'POST',
             cookie,
-            body: { jid: ownerChanJid, text: 'Fresh channel update from June Web!' },
+            body: { jid: ownerChanJid, text: 'Check this out https://preview.junex.example/app' },
         });
         assert.equal(ownerSend.status, 200, 'channel owner can post updates via /api/send');
-        assert.ok(sentCalls.some((c) => c.jid === ownerChanJid && c.payload?.text === 'Fresh channel update from June Web!'));
+        const sentLinkCall = sentCalls.find((c) => c.jid === ownerChanJid && c.payload?.text?.includes('preview.junex.example'));
+        assert.ok(sentLinkCall, 'owner update sent to channel');
+        assert.equal(sentLinkCall.payload?.linkPreview?.title, 'DaveX Prem Obfuscator');
+        assert.equal(sentLinkCall.payload?.linkPreview?.['matched-text'], 'https://preview.junex.example/app');
 
         const subMsgs = await reqJson(base, `/api/messages?jid=${encodeURIComponent(subChanJid)}`, { cookie });
         assert.equal(subMsgs.status, 200);
@@ -1167,16 +1262,44 @@ test('7. Channel Owner/Admin posting, Link Previews, Questions/Replies, newslett
         assert.equal(rxBreakdown.json.isChannel, true);
         assert.equal(rxBreakdown.json.total, 78);
 
-        // 4. Live newsletter.view & newsletter.reaction socket events update SQLite live!
-        sock.ev.emit('newsletter.view', { id: ownerChanJid, server_id: '142', count: 145 });
-        sock.ev.emit('newsletter.reaction', { id: ownerChanJid, server_id: '142', reaction: { code: '❤️', count: 50 } });
+        // 4. Raw <notification type="newsletter"><live_updates><messages><message server_id="..."> updates views & reactions live!
+        sock.ws.emit('CB:notification,type:newsletter', {
+            tag: 'notification',
+            attrs: { type: 'newsletter', from: ownerChanJid },
+            content: [{
+                tag: 'live_updates',
+                attrs: {},
+                content: [{
+                    tag: 'messages',
+                    attrs: {},
+                    content: [{
+                        tag: 'message',
+                        attrs: { server_id: '142' },
+                        content: [
+                            { tag: 'views_count', attrs: { count: '165' } },
+                            {
+                                tag: 'reactions',
+                                attrs: {},
+                                content: [
+                                    { tag: 'reaction', attrs: { code: '❤️', count: '62' } },
+                                    { tag: 'reaction', attrs: { code: '🔥', count: '14' } },
+                                ],
+                            },
+                        ],
+                    }],
+                }],
+            }],
+        });
         await new Promise((r) => setTimeout(r, 40));
 
         const afterLive = await reqJson(base, `/api/messages?jid=${encodeURIComponent(ownerChanJid)}`, { cookie });
         const updatedP1 = (afterLive.json.messages || []).find((m) => m.id === 'HIST_POST_1');
-        assert.equal(updatedP1?.channelViews, 145);
-        assert.ok(updatedP1?.reactions?.some((r) => r.emoji === '❤️' && r.count === 50));
+        assert.equal(updatedP1?.channelViews, 165);
+        assert.ok(updatedP1?.reactions?.some((r) => r.emoji === '❤️' && r.count === 62));
+        assert.ok(updatedP1?.reactions?.some((r) => r.emoji === '🔥' && r.count === 14 && r.byMe === true));
     } finally {
+        dnsPromises.lookup = origDnsLookup;
+        global.fetch = origFetch;
         await srv.stop();
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }

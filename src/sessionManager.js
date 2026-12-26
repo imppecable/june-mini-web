@@ -553,6 +553,11 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             try { sess.webChatHandle?.handleRawCall?.(node); } catch (_) {}
         });
 
+        sock.ws?.on?.('CB:notification,type:newsletter', (node) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleRawNewsletterNotification?.(node); } catch (_) {}
+        });
+
         sock.ws?.on?.('CB:notification,type:account_sync', (node) => {
             if (!isCurrent()) return;
             try {

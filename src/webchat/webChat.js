@@ -40,7 +40,12 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const dns = require('dns').promises;
+const net = require('net');
 const express = require('express');
+
+let sharpMod = null;
+try { sharpMod = require('sharp'); } catch (_) {}
 
 const { spawn } = require('child_process');
 const pollCrypto = require('./webChatPoll');
@@ -51,7 +56,7 @@ const {
     messageText, mediaKindOf, isSilentRow, extractMentions, isSystemStub,
     isSystemNoticeText, normalizeStubNoticeText, forwardedNewsletterOf,
     memberLabelOf, statusMentionOf, groupInviteOf, callLogInfoOf,
-    linkPreviewOf, questionInfoOf, formatMetaReactions,
+    extractFirstLinkUrl, linkPreviewOf, questionInfoOf, formatMetaReactions,
     isForwardedMsg, isViewOnceMsg, viewOnceInfo, viewOnceLabel, toLongNumber,
 } = require('./webChatText');
 const { decryptEdit } = require('./msgSecret');
@@ -2505,7 +2510,7 @@ function attachChatUI(app, deps) {
     const channelMeta = new Map();
     const channelSyncAt = new Map();
     const channelSyncInFlight = new Map();
-    const channelSubscribed = new Set();
+    const channelSubExpiry = new Map(); // jid -> expiresAtMs for <live_updates> lease
     const channelServerIdMap = new Map(); // jid -> Map(serverId -> localMsgId)
 
     function rememberChannelServerId(jid, serverId, localMsgId) {
@@ -2650,38 +2655,191 @@ function attachChatUI(app, deps) {
         return entry;
     }
 
+    function extractNewsletterMsgNodes(root) {
+        if (!root || typeof root !== 'object') return [];
+        const containers = [
+            getBinaryNodeChild(root, 'live_updates'),
+            getBinaryNodeChild(root, 'message_updates'),
+            getBinaryNodeChild(root, 'newsletter_message_updates'),
+            getBinaryNodeChild(root, 'messages'),
+            root,
+        ].filter(Boolean);
+        for (const c of containers) {
+            const nested = getBinaryNodeChild(c, 'messages');
+            const kids = getBinaryNodeChildren(nested || c, 'message');
+            if (kids && kids.length) return kids;
+            const direct = getBinaryNodeChildren(c, 'message');
+            if (direct && direct.length) return direct;
+        }
+        return [];
+    }
+
+    function parseNewsletterViews(node) {
+        let best = 0;
+        const nodes = [
+            ...getBinaryNodeChildren(node, 'views_count'),
+            ...getBinaryNodeChildren(node, 'views'),
+        ];
+        for (const vn of nodes) {
+            const rawV = vn?.attrs?.count ?? (typeof vn?.content === 'string' ? vn.content : (Buffer.isBuffer(vn?.content) ? vn.content.toString('utf8') : null));
+            const n = Number(rawV);
+            if (Number.isFinite(n) && n > best) best = Math.round(n);
+        }
+        return best;
+    }
+
+    function parseNewsletterReactions(node) {
+        const rxNode = getBinaryNodeChild(node, 'reactions');
+        if (!rxNode) return null;
+        const rxChildren = getBinaryNodeChildren(rxNode, 'reaction');
+        const list = [];
+        for (const rc of rxChildren) {
+            const code = String(rc?.attrs?.code || rc?.attrs?.emoji || '').trim();
+            const cnt = Number(rc?.attrs?.count || 0);
+            if (code && Number.isFinite(cnt) && cnt > 0) {
+                list.push({ emoji: code, count: Math.round(cnt) });
+            }
+        }
+        list.sort((a, b) => b.count - a.count || a.emoji.localeCompare(b.emoji));
+        return list;
+    }
+
+    // Handle raw <notification type="newsletter"><live_updates><messages><message server_id="...">
+    // frames that Baileys' handleNewsletterNotification does not parse.
+    function handleRawNewsletterNotification(node) {
+        try {
+            if (!node || node.tag !== 'notification') return;
+            const jid = String(node.attrs?.from || '').trim();
+            if (!jid.endsWith('@newsletter')) return;
+            const msgNodes = extractNewsletterMsgNodes(node);
+            if (!msgNodes.length) return;
+            let changed = false;
+            for (const mn of msgNodes) {
+                const serverId = String(mn?.attrs?.server_id || mn?.attrs?.message_id || '').trim();
+                if (!serverId) continue;
+                const targetId = resolveChannelMsgIdByServerId(jid, serverId) || serverId;
+                const curMeta = chatStore.getMsgMeta(jid, targetId) || {};
+                const patch = {};
+                if (curMeta.serverId !== serverId) patch.serverId = serverId;
+                const viewsCount = parseNewsletterViews(mn);
+                if (viewsCount > 0 && viewsCount !== curMeta.channelViews) patch.channelViews = viewsCount;
+                const rxList = parseNewsletterReactions(mn);
+                if (rxList !== null) {
+                    const myEmoji = typeof curMeta.myChannelReaction === 'string' ? curMeta.myChannelReaction : '';
+                    patch.channelReactions = rxList.map((r) => ({
+                        ...r,
+                        ...(myEmoji && myEmoji === r.emoji ? { byMe: true } : {}),
+                    }));
+                }
+                if (Object.keys(patch).length) {
+                    chatStore.setMsgMeta(jid, targetId, patch);
+                    changed = true;
+                }
+            }
+            if (changed) emitEvent('message', { jid });
+        } catch (_) {}
+    }
+
     // Backfill recent Channel messages, view counts, aggregated reactions, server_ids,
-    // link previews, and question metadata directly from WhatsApp's newsletter IQ endpoint.
+    // link previews, and question metadata using WhatsApp Web's exact 2-step newsletter IQ:
+    //   1) <iq to="s.whatsapp.net" xmlns="newsletter" type="get"><messages type="jid" jid="..." count="50"/></iq>
+    //   2) <iq to="<jid>" xmlns="newsletter" type="get"><message_updates count="50" after="<minServerId-1>"/></iq>
+    // (Baileys' built-in newsletterFetchMessages omits the cursor on <message_updates>, which WhatsApp ignores!)
     async function syncChannelFeed(jid, { count = 50, force = false } = {}) {
         if (!jid || !String(jid).endsWith('@newsletter')) return false;
         const now = Date.now();
-        if (!force && (now - (channelSyncAt.get(jid) || 0)) < 25000) return false;
+        if (!force && (now - (channelSyncAt.get(jid) || 0)) < 20000) return false;
         if (channelSyncInFlight.has(jid)) return channelSyncInFlight.get(jid);
 
         const task = (async () => {
             const sock = getSock();
-            if (!sock || typeof sock.newsletterFetchMessages !== 'function') return false;
-            // Subscribe once per session to receive live newsletter.reaction & newsletter.view events.
-            if (!channelSubscribed.has(jid) && typeof sock.subscribeNewsletterUpdates === 'function') {
-                channelSubscribed.add(jid);
-                sock.subscribeNewsletterUpdates(jid).catch(() => channelSubscribed.delete(jid));
-            }
-            let iq = null;
-            try {
-                iq = await withTimeout(sock.newsletterFetchMessages(jid, count), 5000);
-            } catch (_) {
-                return false;
-            }
-            channelSyncAt.set(jid, Date.now());
-            if (!iq || typeof iq !== 'object') return false;
+            if (!sock) return false;
 
-            const updatesNode = getBinaryNodeChild(iq, 'message_updates')
-                || getBinaryNodeChild(iq, 'newsletter_message_updates')
-                || getBinaryNodeChild(iq, 'messages')
-                || iq;
-            const innerContainer = getBinaryNodeChild(updatesNode, 'messages') || updatesNode;
-            const msgNodes = getBinaryNodeChildren(innerContainer, 'message');
-            if (!msgNodes || !msgNodes.length) return false;
+            // Subscribe (and auto-renew before the 90s lease expires) to live reaction/view updates.
+            const exp = channelSubExpiry.get(jid) || 0;
+            if (Date.now() >= exp && typeof sock.subscribeNewsletterUpdates === 'function') {
+                channelSubExpiry.set(jid, Date.now() + 65000);
+                sock.subscribeNewsletterUpdates(jid)
+                    .then((r) => {
+                        const durSec = Number(r?.duration || 90);
+                        const ttlMs = Number.isFinite(durSec) && durSec > 10 ? Math.round(durSec * 800) : 70000;
+                        channelSubExpiry.set(jid, Date.now() + ttlMs);
+                    })
+                    .catch(() => channelSubExpiry.delete(jid));
+            }
+
+            // Step 1: WhatsApp Web's <messages type="jid"> IQ addressed to s.whatsapp.net
+            let msgNodes = [];
+            if (typeof sock.query === 'function') {
+                try {
+                    const iq = await withTimeout(sock.query({
+                        tag: 'iq',
+                        attrs: {
+                            type: 'get',
+                            xmlns: 'newsletter',
+                            to: 's.whatsapp.net',
+                        },
+                        content: [{
+                            tag: 'messages',
+                            attrs: {
+                                type: 'jid',
+                                jid,
+                                count: String(count),
+                            },
+                        }],
+                    }), 5500);
+                    msgNodes = extractNewsletterMsgNodes(iq);
+                } catch (_) {}
+            }
+            // Fallback for mock sockets / older wrappers without sock.query
+            if (!msgNodes.length && typeof sock.newsletterFetchMessages === 'function') {
+                try {
+                    const iq = await withTimeout(sock.newsletterFetchMessages(jid, count), 4000);
+                    msgNodes = extractNewsletterMsgNodes(iq);
+                } catch (_) {}
+            }
+            if (!msgNodes.length) return false;
+
+            // Step 2: WhatsApp Web's <message_updates> counter refresh WITH `after` cursor
+            // (returns latest admin <views_count> and live <reactions> tallies).
+            const counterOverrides = new Map(); // serverId -> { viewsCount, channelReactions }
+            if (typeof sock.query === 'function') {
+                let minSrvNum = Infinity;
+                for (const mn of msgNodes) {
+                    const sn = Number(mn?.attrs?.server_id);
+                    if (Number.isFinite(sn) && sn > 0 && sn < minSrvNum) minSrvNum = sn;
+                }
+                if (Number.isFinite(minSrvNum) && minSrvNum > 0) {
+                    try {
+                        const updIq = await withTimeout(sock.query({
+                            tag: 'iq',
+                            attrs: {
+                                type: 'get',
+                                xmlns: 'newsletter',
+                                to: jid,
+                            },
+                            content: [{
+                                tag: 'message_updates',
+                                attrs: {
+                                    count: String(count),
+                                    after: String(Math.max(0, minSrvNum - 1)),
+                                },
+                            }],
+                        }), 4000);
+                        for (const un of extractNewsletterMsgNodes(updIq)) {
+                            const sid = String(un?.attrs?.server_id || '').trim();
+                            if (!sid) continue;
+                            const vc = parseNewsletterViews(un);
+                            const rx = parseNewsletterReactions(un);
+                            if (vc > 0 || rx !== null) {
+                                counterOverrides.set(sid, { viewsCount: vc, channelReactions: rx });
+                            }
+                        }
+                    } catch (_) {}
+                }
+            }
+
+            channelSyncAt.set(jid, Date.now());
 
             // Index existing messages for this channel so we enrich in-place without duplicating
             // HistorySync rows whose stanza IDs may differ from server_id.
@@ -2719,6 +2877,8 @@ function attachChatUI(app, deps) {
 
             const chanCanPost = !!channelMeta.get(jid)?.canPost;
             let changed = false;
+            let withRx = 0;
+            let withViews = 0;
 
             for (const node of msgNodes) {
                 try {
@@ -2729,31 +2889,15 @@ function attachChatUI(app, deps) {
                     const tNum = Number(attrs.t || 0);
                     const tsMs = tNum > 1e12 ? tNum : (tNum > 0 ? tNum * 1000 : 0);
 
-                    // Views count (<views_count count="118"/> or <views count="118"/>)
-                    const viewsNode = getBinaryNodeChild(node, 'views_count') || getBinaryNodeChild(node, 'views');
-                    let viewsCount = 0;
-                    if (viewsNode) {
-                        const rawV = viewsNode.attrs?.count ?? (typeof viewsNode.content === 'string' ? viewsNode.content : null);
-                        const parsedV = Number(rawV);
-                        if (Number.isFinite(parsedV) && parsedV > 0) viewsCount = Math.round(parsedV);
-                    }
+                    const ov = serverId ? counterOverrides.get(serverId) : null;
+                    const viewsCount = Math.max(parseNewsletterViews(node), ov?.viewsCount || 0);
+                    const rxPrimary = parseNewsletterReactions(node);
+                    const channelReactions = (ov?.channelReactions && ov.channelReactions.length)
+                        ? ov.channelReactions
+                        : (rxPrimary !== null ? rxPrimary : (ov?.channelReactions ?? null));
 
-                    // Aggregated reactions (<reactions><reaction code="❤️" count="45"/></reactions>)
-                    const rxNode = getBinaryNodeChild(node, 'reactions');
-                    let channelReactions = null;
-                    if (rxNode) {
-                        const rxChildren = getBinaryNodeChildren(rxNode, 'reaction');
-                        const list = [];
-                        for (const rc of rxChildren) {
-                            const code = String(rc?.attrs?.code || rc?.attrs?.emoji || '').trim();
-                            const cnt = Number(rc?.attrs?.count || 0);
-                            if (code && Number.isFinite(cnt) && cnt > 0) {
-                                list.push({ emoji: code, count: Math.round(cnt) });
-                            }
-                        }
-                        list.sort((a, b) => b.count - a.count || a.emoji.localeCompare(b.emoji));
-                        channelReactions = list;
-                    }
+                    if (viewsCount > 0) withViews++;
+                    if (channelReactions && channelReactions.length) withRx++;
 
                     // Optional <plaintext> protobuf payload
                     let decodedMsg = null;
@@ -2764,16 +2908,16 @@ function attachChatUI(app, deps) {
                         } catch (_) {}
                     }
 
-                    const isEdited = Boolean(attrs.edit && String(attrs.edit) !== '0');
+                    const isEdited = Boolean(attrs.edit && String(attrs.edit) !== '0' && String(attrs.edit) !== '8');
 
-                    // Match to an existing row (ID -> serverId -> close timestamp ±4s)
+                    // Match to an existing row (ID -> serverId -> close timestamp ±6s)
                     let matchedId = null;
                     if (rawId && existingById.has(rawId)) matchedId = rawId;
                     else if (serverId && existingByServerId.has(serverId)) matchedId = existingByServerId.get(serverId);
                     else if (serverId && existingById.has(serverId)) matchedId = serverId;
                     else if (tsMs > 0) {
                         let best = null;
-                        let bestDiff = 4500;
+                        let bestDiff = 6000;
                         for (const cand of existingByTs) {
                             const diff = Math.abs(cand.ts - tsMs);
                             if (diff < bestDiff) {
@@ -2828,9 +2972,10 @@ function attachChatUI(app, deps) {
                             existingById.set(targetId, { id: targetId, ts: tsMs });
                             if (tsMs > 0) existingByTs.push({ id: targetId, ts: tsMs });
                             changed = true;
-                        } else if (matchedId) {
-                            const hasRaw = !!(memBucket?.get(matchedId)?.message || chatStore.getRaw(jid, matchedId)?.message);
-                            if (!hasRaw && !isSilentRow(synth)) {
+                        } else if (matchedId && !isSilentRow(synth)) {
+                            const prevRaw = memBucket?.get(matchedId) || chatStore.getRaw(jid, matchedId);
+                            const needsRawRefresh = !prevRaw?.message || (!prevRaw.key?.server_id && serverId);
+                            if (needsRawRefresh) {
                                 store?.storeMessage?.(jid, synth);
                                 chatStore.saveRaw(jid, matchedId, tsMs || Date.now(), synth);
                                 const decodedTxt = messageText(synth, { resolveName: resolveStubActorName });
@@ -2847,6 +2992,7 @@ function attachChatUI(app, deps) {
                 } catch (_) {}
             }
 
+            log(`[webchat] channel sync ${jid}: ${msgNodes.length} msgs (${withRx} w/ reactions, ${withViews} w/ views)`);
             if (changed) emitEvent('message', { jid });
             return changed;
         })().finally(() => {
@@ -3750,6 +3896,319 @@ function attachChatUI(app, deps) {
         }
     }
 
+    // SSRF-safe OpenGraph / HTML Link Preview crawler (WhatsApp Web parity).
+    // Used both when rendering messages whose protobuf lacks preview metadata AND when sending links.
+    const linkPreviewCache = new Map(); // url -> { ts, ok, value: { title, description, url, domain, thumbnail, jpegBuf } | null }
+    const LINK_PREVIEW_TTL = 60 * 60 * 1000;
+    const LINK_PREVIEW_RETRY = 5 * 60 * 1000;
+
+    function isPrivateIpAddress(ip) {
+        const clean = String(ip || '').trim().toLowerCase();
+        if (!clean) return true;
+        if (clean.startsWith('::ffff:')) return isPrivateIpAddress(clean.slice(7));
+        const kind = net.isIP(clean);
+        if (kind === 4) {
+            const p = clean.split('.').map(Number);
+            if (p.length !== 4 || p.some((n) => !Number.isFinite(n))) return true;
+            if (p[0] === 0 || p[0] === 10 || p[0] === 127) return true;
+            if (p[0] === 169 && p[1] === 254) return true;
+            if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
+            if (p[0] === 192 && p[1] === 168) return true;
+            if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true;
+            if (p[0] >= 224) return true;
+            return false;
+        }
+        if (kind === 6) {
+            if (clean === '::' || clean === '::1') return true;
+            if (/^(fc|fd|fe8|fe9|fea|feb|ff)/i.test(clean)) return true;
+            return false;
+        }
+        return true;
+    }
+
+    async function assertSafePublicUrl(urlStr) {
+        let u;
+        try { u = new URL(urlStr); } catch (_) { return null; }
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+        const host = u.hostname.toLowerCase();
+        if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+            return null;
+        }
+        if (net.isIP(host)) {
+            return isPrivateIpAddress(host) ? null : u;
+        }
+        try {
+            const addrs = await withTimeout(dns.lookup(host, { all: true }), 1500);
+            if (!Array.isArray(addrs) || !addrs.length) return null;
+            if (addrs.some((a) => isPrivateIpAddress(a.address))) return null;
+            return u;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    async function safeFetchPublic(urlStr, { timeoutMs = 2500, maxBytes = 256 * 1024, accept = 'text/html,application/xhtml+xml,*/*;q=0.8' } = {}) {
+        let cur = urlStr;
+        for (let hops = 0; hops < 4; hops++) {
+            const safe = await assertSafePublicUrl(cur);
+            if (!safe) return null;
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+            try {
+                const res = await fetch(safe.href, {
+                    method: 'GET',
+                    redirect: 'manual',
+                    signal: ctrl.signal,
+                    headers: {
+                        'User-Agent': 'WhatsApp/2.24.20.78 A',
+                        'Accept': accept,
+                        'Accept-Language': 'en-US,en;q=0.9',
+                    },
+                });
+                if (res.status >= 300 && res.status < 400) {
+                    const loc = res.headers.get('location');
+                    try { res.body?.cancel?.(); } catch (_) {}
+                    if (!loc) return null;
+                    cur = new URL(loc, safe.href).href;
+                    continue;
+                }
+                if (!res.ok) {
+                    try { res.body?.cancel?.(); } catch (_) {}
+                    return null;
+                }
+                const ctype = String(res.headers.get('content-type') || '').toLowerCase();
+                const chunks = [];
+                let total = 0;
+                if (res.body && typeof res.body.getReader === 'function') {
+                    const reader = res.body.getReader();
+                    try {
+                        while (true) {
+                            const { done, value } = await reader.read();
+                            if (done) break;
+                            if (value && value.byteLength) {
+                                const remaining = maxBytes - total;
+                                if (remaining <= 0) break;
+                                const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+                                chunks.push(Buffer.from(slice));
+                                total += slice.byteLength;
+                                if (total >= maxBytes) break;
+                            }
+                        }
+                    } finally {
+                        try { reader.cancel(); } catch (_) {}
+                    }
+                } else {
+                    const ab = await res.arrayBuffer();
+                    const buf = Buffer.from(ab);
+                    chunks.push(buf.length > maxBytes ? buf.subarray(0, maxBytes) : buf);
+                }
+                return { finalUrl: safe.href, contentType: ctype, buffer: Buffer.concat(chunks) };
+            } catch (_) {
+                return null;
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+        return null;
+    }
+
+    function decodeHtmlEntities(str) {
+        return String(str || '')
+            .replace(/&nbsp;/gi, ' ')
+            .replace(/&amp;/gi, '&')
+            .replace(/&lt;/gi, '<')
+            .replace(/&gt;/gi, '>')
+            .replace(/&quot;/gi, '"')
+            .replace(/&#0*39;|&apos;/gi, "'")
+            .replace(/&#x([0-9a-f]+);/gi, (_, h) => {
+                const cp = parseInt(h, 16);
+                return Number.isFinite(cp) && cp > 0 && cp <= 0x10FFFF ? String.fromCodePoint(cp) : '';
+            })
+            .replace(/&#(\d+);/g, (_, d) => {
+                const cp = parseInt(d, 10);
+                return Number.isFinite(cp) && cp > 0 && cp <= 0x10FFFF ? String.fromCodePoint(cp) : '';
+            })
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    function parseHtmlLinkPreview(html, finalUrl) {
+        const metas = new Map();
+        const metaRe = /<meta\b[^>]*>/gi;
+        let m;
+        while ((m = metaRe.exec(html)) !== null) {
+            const tag = m[0];
+            const keyM = tag.match(/\b(?:property|name)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+            const valM = tag.match(/\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+            if (!keyM || !valM) continue;
+            const k = (keyM[1] || keyM[2] || keyM[3] || '').trim().toLowerCase();
+            const v = decodeHtmlEntities(valM[1] ?? valM[2] ?? valM[3] ?? '');
+            if (k && v && !metas.has(k)) metas.set(k, v);
+        }
+        let pageTitle = '';
+        const titleM = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+        if (titleM) pageTitle = decodeHtmlEntities(titleM[1]);
+
+        const title = (metas.get('og:title') || metas.get('twitter:title') || pageTitle || '').slice(0, 180);
+        const description = (metas.get('og:description') || metas.get('twitter:description') || metas.get('description') || '').slice(0, 320);
+
+        let imageRaw = metas.get('og:image:secure_url') || metas.get('og:image') || metas.get('twitter:image') || metas.get('twitter:image:src') || '';
+        if (!imageRaw) {
+            const iconRe = /<link\b[^>]*rel\s*=\s*(?:"[^"]*(?:apple-touch-icon|icon)[^"]*"|'[^']*(?:apple-touch-icon|icon)[^']*')[^>]*>/gi;
+            const iconM = html.match(iconRe);
+            if (iconM && iconM.length) {
+                for (const itag of iconM) {
+                    const hrefM = itag.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+                    const href = hrefM ? (hrefM[1] || hrefM[2] || hrefM[3] || '').trim() : '';
+                    if (href && !href.endsWith('.svg')) { imageRaw = href; break; }
+                }
+            }
+        }
+        let imageUrl = '';
+        if (imageRaw) {
+            try { imageUrl = new URL(imageRaw, finalUrl).href; } catch (_) {}
+        }
+        let domain = '';
+        try { domain = new URL(finalUrl).hostname.replace(/^www\./i, ''); } catch (_) {}
+        if (!title && !description) return null;
+        return {
+            title: title || domain,
+            description,
+            url: finalUrl,
+            domain,
+            imageUrl,
+        };
+    }
+
+    async function fetchThumbnailFromUrl(imgUrl) {
+        if (!imgUrl) return null;
+        const got = await safeFetchPublic(imgUrl, { timeoutMs: 1800, maxBytes: 512 * 1024, accept: 'image/jpeg,image/png,image/webp,image/*;q=0.8' });
+        if (!got || !got.buffer || got.buffer.length < 32) return null;
+        if (got.contentType && !got.contentType.startsWith('image/') && !got.contentType.includes('octet-stream')) return null;
+        if (sharpMod) {
+            try {
+                const jpg = await sharpMod(got.buffer)
+                    .resize(180, 180, { fit: 'cover', withoutEnlargement: true })
+                    .jpeg({ quality: 76 })
+                    .toBuffer();
+                if (jpg && jpg.length >= 32 && jpg.length <= 96 * 1024) {
+                    return { dataUri: `data:image/jpeg;base64,${jpg.toString('base64')}`, jpegBuf: jpg };
+                }
+            } catch (_) {}
+        }
+        if (got.buffer.length <= 96 * 1024) {
+            const mime = got.contentType && got.contentType.startsWith('image/') ? got.contentType.split(';')[0] : 'image/jpeg';
+            return {
+                dataUri: `data:${mime};base64,${got.buffer.toString('base64')}`,
+                jpegBuf: mime === 'image/jpeg' ? got.buffer : null,
+            };
+        }
+        return null;
+    }
+
+    async function fetchUrlLinkPreview(rawUrl) {
+        const clean = String(rawUrl || '').trim();
+        if (!clean) return null;
+        const hit = linkPreviewCache.get(clean);
+        if (hit && Date.now() - hit.ts < (hit.ok ? LINK_PREVIEW_TTL : LINK_PREVIEW_RETRY)) return hit.value;
+        if (linkPreviewCache.size > 500) {
+            const firstKey = linkPreviewCache.keys().next().value;
+            if (firstKey) linkPreviewCache.delete(firstKey);
+        }
+        try {
+            const got = await safeFetchPublic(clean, { timeoutMs: 2500, maxBytes: 256 * 1024 });
+            if (!got || !got.buffer || !got.buffer.length) {
+                linkPreviewCache.set(clean, { ts: Date.now(), ok: false, value: null });
+                return null;
+            }
+            if (got.contentType && !got.contentType.includes('html') && !got.contentType.includes('xml') && !got.contentType.includes('text/plain')) {
+                linkPreviewCache.set(clean, { ts: Date.now(), ok: false, value: null });
+                return null;
+            }
+            const parsed = parseHtmlLinkPreview(got.buffer.toString('utf8'), got.finalUrl);
+            if (!parsed) {
+                linkPreviewCache.set(clean, { ts: Date.now(), ok: false, value: null });
+                return null;
+            }
+            const thumb = parsed.imageUrl ? await fetchThumbnailFromUrl(parsed.imageUrl) : null;
+            const value = {
+                title: parsed.title,
+                description: parsed.description,
+                url: parsed.url,
+                domain: parsed.domain,
+                thumbnail: thumb?.dataUri || null,
+                jpegBuf: thumb?.jpegBuf || null,
+            };
+            linkPreviewCache.set(clean, { ts: Date.now(), ok: true, value });
+            return value;
+        } catch (_) {
+            linkPreviewCache.set(clean, { ts: Date.now(), ok: false, value: null });
+            return null;
+        }
+    }
+
+    async function hydrateLinkPreviews(dtos, canonJid) {
+        if (!Array.isArray(dtos) || !dtos.length) return;
+        const targets = []; // { dto, url, thumbDirectPath }
+        for (const d of dtos) {
+            if (!d || d.deleted || d.media || d.groupInvite || d.callLog || d.poll || d.statusMention || d.viewOnce) continue;
+            if (d.linkPreview) {
+                if (!d.linkPreview.thumbnail && d.linkPreview.thumbnailDirectPath) {
+                    targets.push({ dto: d, url: null, thumbDirectPath: d.linkPreview.thumbnailDirectPath });
+                }
+                continue;
+            }
+            const found = extractFirstLinkUrl(d.text);
+            if (found) targets.push({ dto: d, url: found.url, thumbDirectPath: null });
+        }
+        if (!targets.length) return;
+
+        // Prioritize newest messages on screen (last 6 link messages)
+        const slice = targets.slice(-6);
+        const uniqueUrls = Array.from(new Set(slice.map((t) => t.url).filter(Boolean)));
+        let timedOut = false;
+
+        const work = Promise.allSettled([
+            ...uniqueUrls.map(async (u) => {
+                const lp = await fetchUrlLinkPreview(u);
+                if (!lp) return;
+                const cleanLp = {
+                    title: lp.title,
+                    description: lp.description,
+                    url: lp.url,
+                    domain: lp.domain,
+                    thumbnail: lp.thumbnail || null,
+                };
+                let updatedAny = false;
+                for (const t of slice) {
+                    if (t.url !== u) continue;
+                    t.dto.linkPreview = cleanLp;
+                    if (canonJid && t.dto.id) {
+                        chatStore.setMsgMeta(canonJid, t.dto.id, { linkPreview: cleanLp });
+                        updatedAny = true;
+                    }
+                }
+                if (timedOut && updatedAny && canonJid) emitEvent('message', { jid: canonJid });
+            }),
+            ...slice.filter((t) => t.thumbDirectPath).map(async (t) => {
+                const thumbUrl = `https://mmg.whatsapp.net${t.thumbDirectPath}`;
+                const thumb = await fetchThumbnailFromUrl(thumbUrl);
+                if (!thumb?.dataUri) return;
+                t.dto.linkPreview = { ...t.dto.linkPreview, thumbnail: thumb.dataUri };
+                delete t.dto.linkPreview.thumbnailDirectPath;
+                if (canonJid && t.dto.id) {
+                    chatStore.setMsgMeta(canonJid, t.dto.id, { linkPreview: t.dto.linkPreview });
+                    if (timedOut) emitEvent('message', { jid: canonJid });
+                }
+            }),
+        ]);
+
+        await Promise.race([
+            work,
+            new Promise((r) => setTimeout(() => { timedOut = true; r(); }, 1800)),
+        ]);
+    }
+
     function resolvePinSenderLabel(chatJid, msg) {
         if (!msg) return '';
         if (msg.key?.fromMe || msg.fromMe) return 'You';
@@ -4176,7 +4635,10 @@ function attachChatUI(app, deps) {
         const chanMeta = jid.endsWith('@newsletter') ? (preloadedChanMeta || await loadChannelMeta(jid)) : null;
         applyDmStatusInference(dtos, canonJid);
         enrichQuotedNames(dtos, jids, canonJid, mine, chanMeta);
-        await hydrateGroupInvites(dtos);
+        await Promise.all([
+            hydrateGroupInvites(dtos),
+            hydrateLinkPreviews(dtos, canonJid),
+        ]);
         // Cursor = oldest message on screen. With nothing in memory, ask the
         // index for anything at all, so chats that only exist in SQLite still page.
         const cursorTs = dtos.length ? (dtos[0].ts || 0) : Number.MAX_SAFE_INTEGER;
@@ -5975,6 +6437,7 @@ function attachChatUI(app, deps) {
                 return res.status(400).json({ ok: false, error: `message too long (max ${MAX_TEXT_LEN})` });
             }
             let payload;
+            let outgoingLinkPreview = null;
             if (media && typeof media === 'object') {
                 const { mime, data, fileName } = media;
                 if (typeof mime !== 'string' || typeof data !== 'string') {
@@ -5999,6 +6462,29 @@ function attachChatUI(app, deps) {
                     return res.status(400).json({ ok: false, error: 'empty message' });
                 }
                 payload = { text: caption };
+                const foundLink = extractFirstLinkUrl(caption);
+                if (foundLink) {
+                    const lp = await Promise.race([
+                        fetchUrlLinkPreview(foundLink.url).catch(() => null),
+                        new Promise((r) => setTimeout(() => r(null), 2000)),
+                    ]);
+                    if (lp && lp.title) {
+                        payload.linkPreview = {
+                            'canonical-url': lp.url,
+                            'matched-text': foundLink.matchedText,
+                            title: lp.title,
+                            description: lp.description || '',
+                            ...(lp.jpegBuf ? { jpegThumbnail: lp.jpegBuf } : {}),
+                        };
+                        outgoingLinkPreview = {
+                            title: lp.title,
+                            description: lp.description || '',
+                            url: lp.url,
+                            domain: lp.domain || '',
+                            thumbnail: lp.thumbnail || null,
+                        };
+                    }
+                }
             }
             const sock = getSock();
             if (!sock || typeof sock.sendMessage !== 'function') {
@@ -6009,6 +6495,9 @@ function attachChatUI(app, deps) {
                 : [];
             if (mentions.length && payload && typeof payload === 'object') payload.mentions = mentions;
             const sent = await sock.sendMessage(jid, payload, quoted ? { quoted } : undefined);
+            if (outgoingLinkPreview && sent?.key?.id) {
+                chatStore.setMsgMeta(canonicalChat(jid), String(sent.key.id), { linkPreview: outgoingLinkPreview });
+            }
             // Keep our own outgoing message in the recent store + search index (under PN + LID aliases
             // so Baileys getMessage() always finds it if the recipient sends a <receipt type="retry">).
             const canonSend = canonicalChat(jid);
@@ -7012,6 +7501,7 @@ function attachChatUI(app, deps) {
         handleMemberTagUpdate,
         handleNewsletterReaction,
         handleNewsletterView,
+        handleRawNewsletterNotification,
         invalidateJoinRequests,
         bootstrapChats,
         onSocketOpen,
