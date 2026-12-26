@@ -169,7 +169,8 @@ function formatPreviewForRow(c) {
 }
 
 function patchTick(tickEl, c) {
-  const show = Boolean(!c.blocked && c.lastFromMe && !c.isReactionPreview && c.preview);
+  const isCallPreview = c.lastMediaKind === 'call' || c.lastMediaKind === 'missedCall' || /^📞\s/.test(String(c.preview || ''));
+  const show = Boolean(!c.blocked && c.lastFromMe && !c.isReactionPreview && !isCallPreview && c.preview);
   tickEl.hidden = !show;
   if (!show) return;
   const st = c.lastStatus;
