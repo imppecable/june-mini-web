@@ -95,7 +95,15 @@ function createConfig(overrides = {}) {
         clusterNodes,
         clusterSecret: overrides.clusterSecret ?? (process.env.CLUSTER_SECRET || ''),
         coordinatorOnly: overrides.coordinatorOnly ?? boolEnv('COORDINATOR_ONLY', false),
+
+        // Worker -> Render Hub (june-mini-hub) integration
+        coordinatorUrl: String(overrides.coordinatorUrl ?? (process.env.COORDINATOR_URL || '')).trim().replace(/\/+$/, ''),
+        internalUrl: String(overrides.internalUrl ?? (process.env.WORKER_INTERNAL_URL || process.env.PUBLIC_URL || '')).trim().replace(/\/+$/, ''),
+        directPublicUrl: String(overrides.directPublicUrl ?? (process.env.DIRECT_PUBLIC_URL || '')).trim().replace(/\/+$/, ''),
+        heartbeatIntervalMs: (overrides.heartbeatIntervalSec ?? numEnv('HEARTBEAT_INTERVAL_SEC', 30, 5)) * 1000,
     };
+
+    cfg.isWorkerMode = Boolean(cfg.coordinatorUrl) && !(overrides.standaloneMode ?? boolEnv('STANDALONE_MODE', false));
 
     cfg.saveRuntime = function saveRuntime() {
         try {

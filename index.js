@@ -8,11 +8,13 @@ const http = require('http');
 const express = require('express');
 
 const { createConfig } = require('./src/config');
-const { createAuthStore } = require('./src/authStore');
+const { createAuthStore, normalizePhone, isValidPhone } = require('./src/authStore');
 const { createSessionManager } = require('./src/sessionManager');
 const { createClusterManager } = require('./src/cluster');
+const { createWorkerAgent, verifySsoToken, safeEqual } = require('./src/workerAgent');
 const { createPublicRouter } = require('./src/routes/publicApi');
 const { createAdminRouter } = require('./src/routes/adminApi');
+const { createInternalRouter } = require('./src/routes/internalApi');
 
 const PUBLIC_PAGES_DIR = path.join(__dirname, 'public');
 const WEBCHAT_ASSETS_DIR = path.join(__dirname, 'src', 'webchat', 'public');
@@ -21,10 +23,19 @@ function createApp(overrides = {}) {
     const config = createConfig(overrides);
     const log = overrides.log || console.log;
     const authStore = createAuthStore(config);
+
+    let workerAgent = null;
     const sessionManager = createSessionManager({
         config,
         authStore,
         socketFactory: overrides.socketFactory,
+        onSessionChange: () => workerAgent?.sendHeartbeat?.().catch?.(() => {}),
+        log,
+    });
+    workerAgent = createWorkerAgent({
+        config,
+        sessionManager,
+        fetchImpl: overrides.fetchImpl,
         log,
     });
     const cluster = createClusterManager({
@@ -47,10 +58,11 @@ function createApp(overrides = {}) {
         }));
     }
 
-    // Health check endpoint (Pterodactyl / Render / Uptime monitors).
+    // Lightweight health check (Pterodactyl / VPS / Uptime monitors).
     app.get('/health', (req, res) => {
         res.json({
             ok: true,
+            role: config.isWorkerMode ? 'worker' : 'standalone',
             nodeId: config.nodeId,
             activeSessions: sessionManager.activeCount(),
             connectedSessions: sessionManager.connectedCount(),
@@ -59,44 +71,96 @@ function createApp(overrides = {}) {
         });
     });
 
-    // Landing / Pairing Page, Multi-User Login & Owner Admin Dashboard.
-    const sendHtml = (file) => (req, res) => {
-        res.setHeader('Cache-Control', 'no-store');
-        res.sendFile(path.join(PUBLIC_PAGES_DIR, file));
-    };
-    app.get('/', sendHtml('index.html'));
-    app.get('/login', sendHtml('login.html'));
-    app.get('/admin', sendHtml('admin.html'));
+    // Direct Mode SSO handoff from june-mini-hub (Render -> https://s1.yourdomain.com/sso?token=...)
+    app.get('/sso', (req, res) => {
+        const token = typeof req.query?.token === 'string' ? req.query.token : '';
+        const secret = config.clusterSecret || config.cookieSecret;
+        const verified = verifySsoToken(token, secret);
+        if (!verified) {
+            if (config.coordinatorUrl) return res.redirect(`${config.coordinatorUrl}/login`);
+            return res.status(401).send('Invalid or expired login link. Please sign in again.');
+        }
+        if (!authStore.getUser(verified.phone)) {
+            authStore.upsertUser(verified.phone, null);
+        }
+        authStore.issueUserCookie(req, res, verified.phone);
+        return res.redirect('/chat');
+    });
 
-    // Public Pairing / Hub / Cluster API & Admin API.
+    // Internal Coordinator <-> Worker API (/internal/*, protected by x-cluster-secret).
+    const internalRouter = createInternalRouter({ config, sessionManager, workerAgent });
+    app.use(internalRouter);
+
+    // Public pages & hub routes:
+    // - In Worker Mode (COORDINATOR_URL set): redirect public visitors to Render Hub and lock down raw /api/hub/*
+    // - In Standalone Mode: serve full public pairing, login, and admin UIs directly.
     const publicRouter = createPublicRouter({ config, authStore, sessionManager, cluster });
     const adminRouter = createAdminRouter({ config, authStore, sessionManager, cluster });
-    app.use(publicRouter);
-    app.use(adminRouter);
+
+    if (config.isWorkerMode) {
+        app.get('/', (req, res) => res.redirect(config.coordinatorUrl));
+        app.get('/login', (req, res) => res.redirect(`${config.coordinatorUrl}/login`));
+        app.get('/admin', (req, res) => res.redirect(`${config.coordinatorUrl}/admin`));
+        app.use('/api/hub', (req, res) => {
+            res.status(403).json({
+                ok: false,
+                error: 'Worker node only accepts pairing through the central Coordinator.',
+                coordinatorUrl: config.coordinatorUrl,
+            });
+        });
+    } else {
+        const sendHtml = (file) => (req, res) => {
+            res.setHeader('Cache-Control', 'no-store');
+            res.sendFile(path.join(PUBLIC_PAGES_DIR, file));
+        };
+        app.get('/', sendHtml('index.html'));
+        app.get('/login', sendHtml('login.html'));
+        app.get('/admin', sendHtml('admin.html'));
+        app.use(publicRouter);
+        app.use(adminRouter);
+    }
 
     // ─── Multi-Tenant June Web Dispatcher (/chat and all /api/* WebChat routes) ───
-    // Every authenticated user is strictly isolated to their own attachChatUI Express Router.
+    // Accepts EITHER:
+    //   1) Trusted Proxy headers from june-mini-hub (x-cluster-secret + x-tenant-phone)
+    //   2) Direct signed HttpOnly user cookie (Direct Mode after /sso, or Standalone Mode)
     app.use(async (req, res, next) => {
         const isWebChatPath =
             req.path === '/chat' ||
             (req.path.startsWith('/api/') && !req.path.startsWith('/api/hub/') && !req.path.startsWith('/api/admin/'));
         if (!isWebChatPath) return next();
 
-        const userSess = authStore.readUserSession(req);
-        if (!userSess) {
+        let tenantPhone = null;
+
+        // 1) Check trusted Coordinator proxy headers
+        const hdrPhone = normalizePhone(req.headers['x-tenant-phone']);
+        if (hdrPhone && isValidPhone(hdrPhone)) {
+            const secretOk = !config.clusterSecret || safeEqual(req.headers['x-cluster-secret'], config.clusterSecret);
+            if (secretOk) {
+                tenantPhone = hdrPhone;
+            }
+        }
+
+        // 2) Fall back to local signed user cookie (Direct Mode / Standalone Mode)
+        if (!tenantPhone) {
+            const userSess = authStore.readUserSession(req);
+            if (userSess) tenantPhone = userSess.phone;
+        }
+
+        if (!tenantPhone) {
             if (req.path.startsWith('/api/')) {
                 return res.status(401).json({ ok: false, error: 'unauthorized' });
             }
-            return res.redirect('/login');
+            return res.redirect(config.isWorkerMode ? `${config.coordinatorUrl}/login` : '/login');
         }
 
         try {
-            const tenant = await sessionManager.getOrMountWebChat(userSess.phone);
+            const tenant = await sessionManager.getOrMountWebChat(tenantPhone);
             if (!tenant || !tenant.webChatRouter) {
                 if (req.path.startsWith('/api/')) {
                     return res.status(404).json({ ok: false, error: 'session_not_found' });
                 }
-                return res.redirect('/login');
+                return res.redirect(config.isWorkerMode ? `${config.coordinatorUrl}/login` : '/login');
             }
             return tenant.webChatRouter(req, res, next);
         } catch (err) {
@@ -108,13 +172,14 @@ function createApp(overrides = {}) {
     });
 
     async function close() {
+        workerAgent.stop();
         publicRouter.destroyLimiters?.();
         adminRouter.destroyLimiters?.();
         await sessionManager.shutdown();
         authStore.destroy();
     }
 
-    return { app, config, authStore, sessionManager, cluster, close };
+    return { app, config, authStore, sessionManager, cluster, workerAgent, close };
 }
 
 async function startServer(overrides = {}) {
@@ -130,21 +195,31 @@ async function startServer(overrides = {}) {
     const port = typeof addr === 'object' && addr ? addr.port : ctx.config.port;
 
     if (!overrides.silent) {
-        console.log(`\n⚡ ${ctx.config.brandName} (${ctx.config.nodeId}) listening on http://${ctx.config.host}:${port}`);
-        console.log(`   • Pairing Page:    http://localhost:${port}/`);
-        console.log(`   • June Web Login:  http://localhost:${port}/login`);
-        console.log(`   • Admin Dashboard: http://localhost:${port}/admin`);
-        console.log(`   • Capacity:        ${ctx.config.maxSessions} max sessions (IP rate limit: ${ctx.config.pairRateIpMax}/${Math.round(ctx.config.pairRateIpWindowMs / 60000)}m)`);
-        if (ctx.config.generatedAdminPassword) {
-            console.log(`   • Generated ADMIN_PASSWORD: ${ctx.config.adminPassword}  (saved in data/runtime.json — set ADMIN_PASSWORD in .env to override)\n`);
+        const modeLabel = ctx.config.isWorkerMode ? 'WORKER NODE' : 'STANDALONE';
+        console.log(`\n⚡ ${ctx.config.brandName} [${modeLabel} · ${ctx.config.nodeId}] listening on http://${ctx.config.host}:${port}`);
+        if (ctx.config.isWorkerMode) {
+            console.log(`   • Coordinator Hub:  ${ctx.config.coordinatorUrl}`);
+            console.log(`   • Internal URL:     ${ctx.config.internalUrl || '(set WORKER_INTERNAL_URL!)'}`);
+            console.log(`   • Routing Mode:     ${ctx.config.directPublicUrl ? `DIRECT (${ctx.config.directPublicUrl})` : 'PROXY via Render Hub'}`);
         } else {
-            console.log('   • Admin auth:      loaded from ADMIN_PASSWORD\n');
+            console.log(`   • Pairing Page:     http://localhost:${port}/`);
+            console.log(`   • June Web Login:   http://localhost:${port}/login`);
+            console.log(`   • Admin Dashboard:  http://localhost:${port}/admin`);
+            if (ctx.config.generatedAdminPassword) {
+                console.log(`   • Generated ADMIN_PASSWORD: ${ctx.config.adminPassword}`);
+            }
         }
+        console.log(`   • Capacity:         ${ctx.config.maxSessions} max sessions\n`);
     }
 
-    // Staggered restore of saved sessions runs after HTTP server is live so health checks pass immediately.
+    if (ctx.config.isWorkerMode && overrides.startHeartbeat !== false) {
+        ctx.workerAgent.start();
+    }
+
     if (overrides.bootSaved !== false) {
-        ctx.sessionManager.bootSavedSessions().catch((e) => {
+        ctx.sessionManager.bootSavedSessions().then(() => {
+            if (ctx.config.isWorkerMode) ctx.workerAgent.sendHeartbeat().catch(() => {});
+        }).catch((e) => {
             console.error('[mini] Boot restore error:', e?.message);
         });
     }

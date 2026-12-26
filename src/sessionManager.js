@@ -68,8 +68,9 @@ function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
 }
 
-function createSessionManager({ config, authStore, socketFactory, log = console.log }) {
+function createSessionManager({ config, authStore, socketFactory, onSessionChange, log = console.log }) {
     const makeSocket = socketFactory || defaultSocketFactory();
+    const notifyChange = () => { try { onSessionChange?.(); } catch (_) {} };
 
     const sessions = new Map();       // phone -> ActiveSession
     const qrPairings = new Map();     // qrId -> { id, password, status, qr, qrDataUrl, phone, error, timer, sock, tempDir, createdAt }
@@ -206,6 +207,7 @@ function createSessionManager({ config, authStore, socketFactory, log = console.
                 sess.webChatHandle?.rememberMe?.(sock);
                 sess.webChatHandle?.onSocketOpen?.(sock);
                 sess.webChatHandle?.notifyStatus?.();
+                notifyChange();
 
                 if (isFreshPair && !sess.welcomeSent) {
                     sess.welcomeSent = true;
@@ -730,6 +732,7 @@ function createSessionManager({ config, authStore, socketFactory, log = console.
         if (deleteUser) {
             authStore.deleteUser(phone);
         }
+        notifyChange();
         return !!sess || deleteFiles;
     }
 
