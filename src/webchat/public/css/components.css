@@ -545,6 +545,15 @@
   color: var(--danger);
 }
 
+.call-card-ico.is-ringing {
+  animation: callRingPulse 1.35s ease-in-out infinite;
+}
+
+@keyframes callRingPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(0, 168, 132, 0.42); }
+  60% { box-shadow: 0 0 0 7px rgba(0, 168, 132, 0); }
+}
+
 .call-card-col {
   display: flex;
   flex-direction: column;
@@ -2022,6 +2031,13 @@
   background: var(--bg-composer);
   border-top: 1px solid var(--border);
   flex: none;
+}
+
+/* Flush tight composer directly above mobile keyboard — zero dead bottom gap */
+html.kb-open .composer,
+html.kb-open .rec-bar {
+  padding-top: 5px;
+  padding-bottom: 5px;
 }
 
 .composer-pill {

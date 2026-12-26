@@ -535,6 +535,13 @@ test('4. Persistent LID<->PN seeding, live incoming/outgoing call cards, no stal
             isVideo: false,
             date: new Date(t4 * 1000),
         }]);
+        // Immediately while ringing, in-chat "Voice call · Ringing" card MUST appear in web!
+        const msgsRinging = await reqJson(base, `/api/messages?jid=${encodeURIComponent(peerPn)}`, { cookie });
+        const liveCard = (msgsRinging.json.messages || []).find((m) => m.id === 'CALL-IN_CALL_2');
+        assert.ok(liveCard && liveCard.callLog, 'live ringing call card appears immediately on offer');
+        assert.equal(liveCard.callLog.outcome, 'ringing');
+        assert.equal(liveCard.callLog.missed, false);
+
         sock.ev.emit('call', [{
             id: 'IN_CALL_2',
             chatId: peerLid,

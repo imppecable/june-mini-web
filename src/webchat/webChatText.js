@@ -718,6 +718,9 @@ function messageText(msg, opts) {
         const info = callLogInfoOf(msg, inner);
         if (info) {
             const kind = info.isVideo ? 'video' : 'voice';
+            if (info.outcome === 'ringing') {
+                return `📞 ${info.isVideo ? 'Video' : 'Voice'} call · Ringing`;
+            }
             if (info.outcome === 'answered') {
                 return `📞 ${info.isVideo ? 'Video' : 'Voice'} call`;
             }
@@ -1078,6 +1081,9 @@ function callLogInfoOf(msg, innerOpt, fallbackText) {
         }
         if (lower.includes('unanswered') || lower.includes('no answer')) {
             return { isVideo, isGroup: groupHint, outcome: 'no answer', direction: 'outgoing', durationSecs: 0, missed: true };
+        }
+        if (lower.includes('ringing')) {
+            return { isVideo, isGroup: groupHint, outcome: 'ringing', direction: msg?.fromMe ? 'outgoing' : 'incoming', durationSecs: 0, missed: false };
         }
         if (lower.includes('voice call') || lower.includes('video call')) {
             return { isVideo, isGroup: groupHint, outcome: 'answered', direction: msg?.fromMe ? 'outgoing' : 'incoming', durationSecs: 0, missed: false };

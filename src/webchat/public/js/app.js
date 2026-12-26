@@ -350,13 +350,48 @@ $('logout')?.addEventListener('click', doLogout);
 $('mobile-logout-btn')?.addEventListener('click', doLogout);
 $('lo-reload')?.addEventListener('click', () => window.location.reload());
 
-/* ── Mobile Keyboard VisualViewport Stability ───────────────────────────── */
-if (window.visualViewport) {
+/* ── Mobile Keyboard VisualViewport Stability (Zero dead gap above keyboard) ─ */
+{
+  let maxH = window.innerHeight || 0;
   const syncViewport = () => {
-    document.documentElement.style.setProperty('--vvh', `${Math.round(window.visualViewport.height)}px`);
+    const ih = window.innerHeight || 0;
+    const vv = window.visualViewport;
+    const vvh = vv ? Math.round(vv.height) : ih;
+    const vvt = vv ? Math.max(0, Math.round(vv.offsetTop || 0)) : 0;
+    if (ih > maxH) maxH = ih;
+    if (vvh > maxH) maxH = vvh;
+
+    // On Android Chrome/WebView (with interactive-widget=resizes-content), window.innerHeight
+    // resizes flush to the top of the keyboard while visualViewport.height can lag ~48px shorter
+    // due to browser toolbars/nav-bar insets. Use Math.max(ih, vvh) when they are close; on iOS
+    // Safari (where innerHeight stays full-screen and ih - vvh > 100), use vvh + offsetTop.
+    const isIosOverlayKb = Boolean(vv && (ih - vvh) > 100);
+    const targetH = isIosOverlayKb ? vvh : Math.max(ih, vvh);
+    const targetTop = isIosOverlayKb ? vvt : 0;
+    const kbOpen = Boolean(maxH > 0 && targetH < maxH - 120);
+
+    const root = document.documentElement;
+    root.style.setProperty('--vvh', `${targetH}px`);
+    root.style.setProperty('--vvt', `${targetTop}px`);
+    root.classList.toggle('kb-open', kbOpen);
+    if (!isIosOverlayKb && window.scrollY !== 0) {
+      try { window.scrollTo(0, 0); } catch (_) {}
+    }
   };
   syncViewport();
-  window.visualViewport.addEventListener('resize', syncViewport);
+  window.addEventListener('resize', syncViewport);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncViewport);
+    window.visualViewport.addEventListener('scroll', syncViewport);
+  }
+  document.addEventListener('focusin', () => {
+    syncViewport();
+    setTimeout(syncViewport, 80);
+    setTimeout(syncViewport, 280);
+  });
+  document.addEventListener('focusout', () => {
+    setTimeout(syncViewport, 120);
+  });
 }
 
 /* ── Wire Submodules ────────────────────────────────────────────────────── */

@@ -616,6 +616,7 @@ function rowSignature(m, cont) {
     !!state.currentIsChannel,
     !!state.channelCanPost,
     m.statusMention ? [m.statusMention.posterLabel, m.statusMention.statusId, !!m.statusMention.thumbnail, !!m.statusMention.hasStatusMedia] : null,
+    m.callLog ? [m.callLog.outcome, m.callLog.durationSecs || 0, !!m.callLog.isVideo, !!m.callLog.missed] : null,
     m.groupInvite ? [m.groupInvite.code, m.groupInvite.name, !!m.groupInvite.urlOnly, !!m.groupInvite.thumbnail] : null,
     isJoinReqSys && state.groupAmAdmin && !state.currentSuspended ? 1 : 0,
   ]);
@@ -1748,15 +1749,16 @@ function formatCallDuration(secs) {
 function renderCallLogCard(m) {
   const cl = m.callLog || {};
   const missed = !!cl.missed;
+  const ringing = cl.outcome === 'ringing';
   const isVideo = !!cl.isVideo;
-  const card = el('div', 'call-log-card' + (missed ? ' is-missed' : ''));
-  const ico = el('div', 'call-card-ico' + (missed ? ' is-missed' : ''));
+  const card = el('div', 'call-log-card' + (missed ? ' is-missed' : '') + (ringing ? ' is-ringing' : ''));
+  const ico = el('div', 'call-card-ico' + (missed ? ' is-missed' : '') + (ringing ? ' is-ringing' : ''));
   ico.innerHTML = iconHtml(missed ? (isVideo ? 'callMissedVideo' : 'callMissed') : (isVideo ? 'mediaVideo' : 'calls'));
   const col = el('div', 'call-card-col');
 
   const kind = isVideo ? 'video' : 'voice';
   let title = '';
-  if (cl.outcome === 'answered') {
+  if (ringing || cl.outcome === 'answered') {
     title = isVideo ? 'Video call' : 'Voice call';
   } else if (cl.outcome === 'declined') {
     title = `Declined ${kind} call`;
@@ -1768,7 +1770,9 @@ function renderCallLogCard(m) {
   col.appendChild(el('div', 'call-card-title', title));
 
   let sub = '';
-  if (cl.durationSecs > 0) {
+  if (ringing) {
+    sub = 'Ringing';
+  } else if (cl.durationSecs > 0) {
     sub = formatCallDuration(cl.durationSecs);
   } else if (cl.outcome === 'missed') {
     sub = cl.direction === 'outgoing' ? 'No answer' : 'Incoming call';

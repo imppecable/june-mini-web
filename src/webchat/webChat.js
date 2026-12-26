@@ -7021,6 +7021,43 @@ function attachChatUI(app, deps) {
         return false;
     }
 
+    function upsertCallCard(peerJid, callId, outgoing, video, callOutcomeCode, durationSecs, ts) {
+        if (!peerJid || !callId) return;
+        const msgId = 'CALL-' + String(callId).replace(/^CALL-/, '');
+        const callMsg = {
+            key: { id: msgId, remoteJid: peerJid, fromMe: !!outgoing },
+            message: {
+                callLogMessage: {
+                    isVideo: !!video,
+                    callOutcome: callOutcomeCode,
+                    ...(durationSecs > 0 ? { durationSecs } : {}),
+                },
+            },
+            messageTimestamp: Math.floor((ts || Date.now()) / 1000),
+            pushName: '',
+        };
+        try {
+            // Update across every related LID/PN memory bucket so reopening either alias shows latest outcome.
+            const rel = getJidMap().related(peerJid);
+            store?.storeMessage?.(peerJid, callMsg, rel);
+            for (const rj of rel) {
+                const bucket = store?.messages?.get(rj);
+                if (bucket && bucket.has(msgId)) bucket.set(msgId, callMsg);
+            }
+        } catch (_) {}
+        logMessage(callMsg);
+        const previewTxt = messageText(callMsg);
+        if (previewTxt) {
+            try {
+                for (const rj of getJidMap().related(peerJid)) {
+                    chatStore.updateChatPreviewForMsg?.(rj, msgId, previewTxt);
+                }
+            } catch (_) {}
+        }
+        emitEvent('message', { jid: peerJid });
+        emitEvent('chats', { jid: peerJid });
+    }
+
     function logCall(call) {
         try {
             if (!call?.id) return;
@@ -7080,6 +7117,8 @@ function attachChatUI(app, deps) {
                 accepted: dbRow?.outcome === 'answered',
                 ts,
                 loggedMissed: false,
+                cardOutcome: null,
+                ringTimer: null,
             };
             entry.peerJid = peerJid;
             entry.isVideo = video;
@@ -7115,6 +7154,10 @@ function attachChatUI(app, deps) {
             }
 
             if (finalOutcome) {
+                if (entry.ringTimer) {
+                    clearTimeout(entry.ringTimer);
+                    entry.ringTimer = null;
+                }
                 chatStore.recordCall(callId, peerJid, dir, finalOutcome, video, ts, true);
             } else if (call.status === 'offer' || call.status === 'ringing') {
                 chatStore.recordCall(callId, peerJid, dir, 'ringing', video, ts, false);
@@ -7125,27 +7168,56 @@ function attachChatUI(app, deps) {
                 Promise.resolve(getJidMap().enrich?.(peerJid, getSock())).catch(() => {});
             }
 
-            // Create in-chat call cards for unanswered 1:1 calls (both incoming missed calls
-            // and outgoing unanswered/rejected calls — matching main WhatsApp!).
-            const shouldLogCard = !isGroup && !entry.loggedMissed && (
+            if (isGroup) return;
+
+            // 1) Live Ringing call card inside 1:1 chats (matches Main WhatsApp "Voice call · Ringing"!)
+            if (!finalOutcome && (call.status === 'offer' || call.status === 'ringing')) {
+                if (entry.cardOutcome == null && !hasCallMsgInChat(peerJid, callId)) {
+                    entry.cardOutcome = 'ringing';
+                    upsertCallCard(peerJid, callId, outgoing, video, 5, 0, entry.ts);
+                    // Safety net: if WhatsApp drops the terminate stanza, auto-settle after 75s so
+                    // a live card never stays stuck on "Ringing" indefinitely.
+                    if (!entry.ringTimer) {
+                        entry.ringTimer = setTimeout(() => {
+                            entry.ringTimer = null;
+                            if (entry.cardOutcome !== 'ringing') return;
+                            const settled = outgoing ? 'no answer' : 'missed';
+                            entry.cardOutcome = settled;
+                            entry.loggedMissed = true;
+                            chatStore.recordCall(callId, entry.peerJid, dir, settled, entry.isVideo, entry.ts, true);
+                            upsertCallCard(entry.peerJid, callId, outgoing, entry.isVideo, outgoing ? 2 : 1, 0, entry.ts);
+                            emitEvent('calls', { jid: entry.peerJid });
+                        }, 75 * 1000);
+                        entry.ringTimer.unref?.();
+                    }
+                }
+                return;
+            }
+
+            // 2) Transition the live card (or create a final card) when the call is answered / missed / declined.
+            if (!finalOutcome) return;
+            if (finalOutcome === 'answered') {
+                // Only update/create an answered card when a live ringing card already exists or duration arrived.
+                if (entry.cardOutcome === 'ringing' || entry.cardOutcome === 'answered' || durationSec > 0) {
+                    entry.cardOutcome = 'answered';
+                    upsertCallCard(peerJid, callId, outgoing, video, 0, durationSec, entry.ts);
+                }
+                return;
+            }
+            const shouldLogUnanswered = (
                 (!outgoing && finalOutcome === 'missed') ||
                 (outgoing && (finalOutcome === 'no answer' || finalOutcome === 'rejected'))
             );
-            if (!shouldLogCard) return;
-            if (hasCallMsgInChat(peerJid, callId)) {
+            if (!shouldLogUnanswered) return;
+            if (entry.loggedMissed) return;
+            if (entry.cardOutcome !== 'ringing' && hasCallMsgInChat(peerJid, callId)) {
                 entry.loggedMissed = true;
                 return;
             }
             entry.loggedMissed = true;
+            entry.cardOutcome = finalOutcome;
             const callOutcomeCode = !outgoing ? 1 : (finalOutcome === 'rejected' ? 3 : 2);
-            const callMsg = {
-                key: { id: 'CALL-' + callId, remoteJid: peerJid, fromMe: outgoing },
-                message: { callLogMessage: { isVideo: video, callOutcome: callOutcomeCode } },
-                messageTimestamp: Math.floor(ts / 1000),
-                pushName: '',
-            };
-            try { store?.storeMessage?.(peerJid, callMsg, getJidMap().related(peerJid)); } catch (_) {}
-            logMessage(callMsg);
+            upsertCallCard(peerJid, callId, outgoing, video, callOutcomeCode, 0, entry.ts);
         } catch (_) {}
     }
 

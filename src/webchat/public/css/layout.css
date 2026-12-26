@@ -1,6 +1,10 @@
 /* Responsive Desktop (3-pane WhatsApp Web) & Mobile (WhatsApp app) Layout */
 
 #app {
+  position: fixed;
+  top: var(--vvt, 0px);
+  left: 0;
+  right: 0;
   display: flex;
   width: 100%;
   height: 100vh;
