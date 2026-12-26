@@ -24,6 +24,7 @@ const rowNodes = new Map(); // key -> { row, sig, mediaKey }
 const threadCache = new Map(); // jid -> cached /api/messages snapshot
 const THREAD_CACHE_MAX = 30;
 let activeAudio = null; // ensures only one voice note plays at once
+let activeVideoNote = null; // ensures only one circular video note plays at once
 let unreadBelowCount = 0;
 
 function saveThreadCache(jid, snapshot) {
@@ -277,6 +278,10 @@ function stopActiveAudio() {
   if (activeAudio) {
     try { activeAudio.pause(); } catch (_) {}
     activeAudio = null;
+  }
+  if (activeVideoNote) {
+    try { activeVideoNote.pause(); } catch (_) {}
+    activeVideoNote = null;
   }
 }
 
@@ -607,7 +612,7 @@ function rowSignature(m, cont) {
     m.reactions || null, m.poll || null, m.quoted?.id || '', m.quoted?.pushName || '',
     m.quoted?.mediaSeconds || 0, m.quoted?.mediaFileName || '',
     !!m.quoted?.viewOnce, cont, !!m.system, m.viewOnce || null,
-    m.media?.kind || '', m.media?.size || 0, m.media?.pageCount || 0,
+    m.media?.kind || '', !!m.media?.ptv, m.media?.size || 0, m.media?.pageCount || 0,
     !!m.forwarded, m.channel?.jid || '',
     m.linkPreview ? [m.linkPreview.url, m.linkPreview.title, m.linkPreview.domain, !!m.linkPreview.thumbnail] : null,
     m.question ? [m.question.kind, m.question.questionText || '', m.question.responseText || '', m.question.targetMsgId || ''] : null,
@@ -862,13 +867,20 @@ function buildMessageRow(m, cont) {
   const isQuotedSticker = !!(
     m.media && m.media.kind === 'sticker' && !m.viewOnce && !m.text && !m.deleted && !isStandaloneSticker
   );
+  const isPtv = !!(
+    m.media && m.media.kind === 'video' && m.media.ptv && !m.viewOnce && !m.deleted
+  );
+  const isStandalonePtv = !!(
+    isPtv && !m.text && !m.quoted && !m.forwarded
+  );
   const bubble = el(
     'div',
     'bubble' +
       (m.deleted ? ' deleted' : '') +
       (m.notice ? ' notice-msg' : '') +
       (isStandaloneSticker ? ' sticker-bubble' : '') +
-      (isQuotedSticker ? ' quoted-sticker-bubble' : '')
+      (isQuotedSticker ? ' quoted-sticker-bubble' : '') +
+      (isStandalonePtv ? ' ptv-bubble' : '')
   );
   attachSwipeReply(row, bubble, m);
 
@@ -966,6 +978,9 @@ function buildMessageRow(m, cont) {
     bubble.appendChild(renderViewOnce(m));
   } else if (m.media && m.media.kind === 'audio' && !m.deleted) {
     bubble.appendChild(renderVoicePlayer(m));
+  } else if (isPtv) {
+    bubble.appendChild(renderVideoNote(m));
+    if (m.text) bubble.appendChild(renderBodyText(m.text, m.mentionMap));
   } else if (m.media && !m.deleted) {
     if (isStandaloneSticker && !m.pending) {
       const stStage = el('div', 'sticker-stage');
@@ -1666,6 +1681,161 @@ function mediaUrl(m) {
   return `/api/media?jid=${encodeURIComponent(jid)}&id=${encodeURIComponent(m.id)}`;
 }
 
+function renderVideoNote(m) {
+  const wrap = el('div', 'ptv-wrap');
+  const circle = el('div', 'ptv-circle');
+  circle.setAttribute('role', 'button');
+  circle.setAttribute('tabindex', '0');
+  circle.setAttribute('aria-label', 'Play video note');
+
+  // Circular SVG progress ring around perimeter (matches Main WhatsApp video notes)
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const RING_R = 48.2;
+  const RING_C = 2 * Math.PI * RING_R;
+  const ringSvg = document.createElementNS(SVG_NS, 'svg');
+  ringSvg.setAttribute('class', 'ptv-ring');
+  ringSvg.setAttribute('viewBox', '0 0 100 100');
+  ringSvg.setAttribute('aria-hidden', 'true');
+  const track = document.createElementNS(SVG_NS, 'circle');
+  track.setAttribute('class', 'ptv-ring-track');
+  track.setAttribute('cx', '50');
+  track.setAttribute('cy', '50');
+  track.setAttribute('r', String(RING_R));
+  const prog = document.createElementNS(SVG_NS, 'circle');
+  prog.setAttribute('class', 'ptv-ring-prog');
+  prog.setAttribute('cx', '50');
+  prog.setAttribute('cy', '50');
+  prog.setAttribute('r', String(RING_R));
+  prog.style.strokeDasharray = `${RING_C.toFixed(2)}`;
+  prog.style.strokeDashoffset = `${RING_C.toFixed(2)}`;
+  ringSvg.append(track, prog);
+
+  const clip = el('div', 'ptv-clip');
+  const v = el('video', 'ptv-video');
+  v.src = mediaUrl(m);
+  v.playsInline = true;
+  v.preload = 'metadata';
+  v.setAttribute('webkit-playsinline', '');
+  clip.appendChild(v);
+
+  const playOverlay = el('div', 'ptv-play-btn');
+  playOverlay.innerHTML = iconHtml('play');
+
+  const foot = el('div', 'ptv-foot');
+  const muteBtn = el('button', 'ptv-mute-btn');
+  muteBtn.type = 'button';
+  muteBtn.title = 'Mute / Unmute';
+  muteBtn.setAttribute('aria-label', 'Toggle video note audio');
+  muteBtn.innerHTML = iconHtml('volumeOn');
+  const knownSec = Number(m.media?.seconds) > 0 ? Number(m.media.seconds) : 0;
+  const durEl = el('span', 'ptv-dur', fmtDuration(knownSec));
+  foot.append(muteBtn, durEl);
+
+  clip.append(playOverlay, foot);
+  circle.append(ringSvg, clip);
+  wrap.appendChild(circle);
+
+  let rafId = 0;
+  const stopRaf = () => {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+  };
+  const setProgress = (pct) => {
+    const p = Math.max(0, Math.min(1, Number(pct) || 0));
+    prog.style.strokeDashoffset = `${(RING_C * (1 - p)).toFixed(2)}`;
+  };
+  const totalDur = () => (Number.isFinite(v.duration) && v.duration > 0 ? v.duration : knownSec);
+  const updateMuteIcon = () => {
+    muteBtn.innerHTML = iconHtml(v.muted ? 'volumeOff' : 'volumeOn');
+    circle.classList.toggle('is-muted', !!v.muted);
+  };
+  const syncPlayingFrame = () => {
+    const d = totalDur();
+    if (d > 0) setProgress(v.currentTime / d);
+    durEl.textContent = fmtDuration(v.currentTime);
+    if (!v.paused && !v.ended) {
+      rafId = requestAnimationFrame(syncPlayingFrame);
+    } else {
+      rafId = 0;
+    }
+  };
+
+  v.addEventListener('loadedmetadata', () => {
+    if (v.paused && totalDur() > 0) durEl.textContent = fmtDuration(totalDur());
+  });
+  v.addEventListener('play', () => {
+    if (activeAudio && !activeAudio.paused) {
+      try { activeAudio.pause(); } catch (_) {}
+    }
+    if (activeVideoNote && activeVideoNote !== v && !activeVideoNote.paused) {
+      try { activeVideoNote.pause(); } catch (_) {}
+    }
+    activeVideoNote = v;
+    circle.classList.add('is-playing');
+    circle.setAttribute('aria-label', 'Pause video note');
+    stopRaf();
+    rafId = requestAnimationFrame(syncPlayingFrame);
+  });
+  v.addEventListener('pause', () => {
+    stopRaf();
+    circle.classList.remove('is-playing');
+    circle.setAttribute('aria-label', 'Play video note');
+    if (v.currentTime <= 0.05 && totalDur() > 0) {
+      durEl.textContent = fmtDuration(totalDur());
+      setProgress(0);
+    }
+  });
+  v.addEventListener('ended', () => {
+    stopRaf();
+    circle.classList.remove('is-playing');
+    circle.setAttribute('aria-label', 'Play video note');
+    v.currentTime = 0;
+    setProgress(0);
+    if (totalDur() > 0) durEl.textContent = fmtDuration(totalDur());
+    if (activeVideoNote === v) activeVideoNote = null;
+  });
+  v.addEventListener('error', () => {
+    stopRaf();
+    circle.classList.remove('is-playing');
+    playOverlay.hidden = true;
+    foot.hidden = true;
+    if (!clip.querySelector('.ptv-fallback')) {
+      clip.appendChild(el('div', 'ptv-fallback', 'Video note unavailable'));
+    }
+  });
+
+  const togglePlay = (ev) => {
+    ev.stopPropagation();
+    if (state.selectMode) return;
+    if (v.paused || v.ended) {
+      v.play().catch(() => {
+        // Fallback if browser blocks unmuted autoplay: retry muted and show muted icon.
+        v.muted = true;
+        updateMuteIcon();
+        v.play().catch(() => {});
+      });
+    } else {
+      v.pause();
+    }
+  };
+  circle.addEventListener('click', togglePlay);
+  circle.addEventListener('keydown', (ev) => {
+    if (ev.key === ' ' || ev.key === 'Enter') {
+      ev.preventDefault();
+      togglePlay(ev);
+    }
+  });
+  muteBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    v.muted = !v.muted;
+    updateMuteIcon();
+  });
+
+  return wrap;
+}
+
 function renderMedia(m) {
   const kind = m.media.kind;
   const wrap = el('div', 'media-wrap' + (kind === 'sticker' ? ' sticker-wrap' : ''));
@@ -1761,7 +1931,7 @@ function renderCallLogCard(m) {
   const ico = el('div', 'call-card-ico' + (isIncomingMissed ? ' is-missed' : '') + (ringing ? ' is-ringing' : ''));
   const icoKey = isIncomingMissed
     ? (isVideo ? 'callMissedVideo' : 'callMissed')
-    : (isVideo ? 'callVideo' : (outgoing ? 'callOutgoing' : 'callIncoming'));
+    : (isVideo ? (outgoing ? 'callVideoOutgoing' : 'callVideoIncoming') : (outgoing ? 'callOutgoing' : 'callIncoming'));
   ico.innerHTML = iconHtml(icoKey);
   const col = el('div', 'call-card-col');
 
@@ -1915,6 +2085,7 @@ function renderVoicePlayer(m) {
     ev.stopPropagation();
     if (audio.paused) {
       if (activeAudio && activeAudio !== audio) activeAudio.pause();
+      if (activeVideoNote && !activeVideoNote.paused) { try { activeVideoNote.pause(); } catch (_) {} }
       activeAudio = audio;
       audio.play().catch(() => toast('Unable to play audio'));
     } else {

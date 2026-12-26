@@ -776,6 +776,7 @@ function extractMedia(inner) {
         if (content) {
             return {
                 kind,
+                ptv: key === 'ptvMessage' || Boolean(content.ptv),
                 mime: content.mimetype || DEFAULT_MIME[kind],
                 fileName: content.fileName || null,
                 caption: content.caption || '',
@@ -1309,6 +1310,7 @@ function slimMessage(m, meta, meJids, opts) {
         ts: msgTs(m) || null,
         media: exposeMedia ? {
             kind: media.kind,
+            ptv: !!media.ptv,
             mime: media.mime,
             fileName: media.fileName,
             size: toLongNumber(media.content?.fileLength) || null,

@@ -1549,6 +1549,182 @@
   float: right;
 }
 
+/* Circular WhatsApp Video Note (ptvMessage) player */
+.bubble.ptv-bubble {
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 2px 2px 0 !important;
+  max-width: none !important;
+}
+
+.bubble.ptv-bubble::before {
+  display: none !important;
+}
+
+.bubble.ptv-bubble .msg-sender-row {
+  display: inline-flex;
+  background: var(--bg-bubble-them);
+  padding: 4px 10px;
+  border-radius: 10px;
+  box-shadow: var(--shadow-bubble);
+  margin-bottom: 6px;
+}
+
+.bubble.ptv-bubble .msg-meta {
+  display: inline-flex;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--bg-date-pill);
+  color: var(--text-secondary);
+  box-shadow: var(--shadow-bubble);
+  margin-top: 6px;
+  float: right;
+}
+
+.ptv-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 2px 0;
+}
+
+.ptv-circle {
+  position: relative;
+  width: min(228px, 64vw);
+  height: min(228px, 64vw);
+  border-radius: 50%;
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.38);
+  background: #0b141a;
+  flex: none;
+}
+
+.ptv-ring {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.ptv-ring-track {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.16);
+  stroke-width: 2.6;
+}
+
+[data-theme="light"] .ptv-ring-track {
+  stroke: rgba(11, 20, 26, 0.16);
+}
+
+.ptv-ring-prog {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 3.1;
+  stroke-linecap: round;
+}
+
+.ptv-clip {
+  position: absolute;
+  inset: 3.5px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: #000;
+  z-index: 1;
+}
+
+.ptv-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+  background: #000;
+}
+
+.ptv-play-btn {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 54px;
+  height: 54px;
+  border-radius: 50%;
+  background: rgba(11, 20, 26, 0.56);
+  border: 1.5px solid rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-left: 3px;
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.ptv-play-btn svg {
+  width: 24px;
+  height: 24px;
+}
+
+.ptv-circle.is-playing .ptv-play-btn {
+  opacity: 0;
+  transform: translate(-50%, -50%) scale(0.84);
+}
+
+.ptv-foot {
+  position: absolute;
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(11, 20, 26, 0.56);
+  color: #ffffff;
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+  z-index: 2;
+}
+
+.ptv-mute-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.9);
+  cursor: pointer;
+}
+
+.ptv-dur {
+  white-space: nowrap;
+}
+
+.ptv-fallback {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  text-align: center;
+  font-size: 0.78rem;
+  font-style: italic;
+  color: rgba(255, 255, 255, 0.72);
+  background: #111b21;
+}
+
 .media-fallback {
   display: inline-flex;
   align-items: center;

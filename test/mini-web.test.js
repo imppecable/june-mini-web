@@ -709,6 +709,35 @@ test('4. Persistent LID<->PN seeding, live incoming/outgoing call cards, no stal
         assert.equal(modCalls[1].mod.archive, false);
         const chatsAfterUnarch = await reqJson(base, '/api/chats', { cookie });
         assert.equal((chatsAfterUnarch.json.chats || []).find((c) => c.jid === peerPn)?.archived, false);
+
+        // 5. Circular video note (ptvMessage) exposes media.ptv=true while regular videoMessage has ptv=false
+        const t7 = t6 + 100;
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [
+                {
+                    key: { id: 'M_PTV_1', remoteJid: peerPn, fromMe: false },
+                    message: { ptvMessage: { mimetype: 'video/mp4', seconds: 6, fileLength: 145000 } },
+                    messageTimestamp: t7,
+                    pushName: 'Brother Tosin',
+                },
+                {
+                    key: { id: 'M_VID_1', remoteJid: peerPn, fromMe: false },
+                    message: { videoMessage: { mimetype: 'video/mp4', seconds: 12, caption: 'Normal clip' } },
+                    messageTimestamp: t7 + 1,
+                    pushName: 'Brother Tosin',
+                },
+            ],
+        });
+        const msgsAfterPtv = await reqJson(base, `/api/messages?jid=${encodeURIComponent(peerPn)}`, { cookie });
+        const ptvRow = (msgsAfterPtv.json.messages || []).find((m) => m.id === 'M_PTV_1');
+        const vidRow = (msgsAfterPtv.json.messages || []).find((m) => m.id === 'M_VID_1');
+        assert.ok(ptvRow && ptvRow.media, 'video note row returned');
+        assert.equal(ptvRow.media.kind, 'video');
+        assert.equal(ptvRow.media.ptv, true, 'ptvMessage carries media.ptv === true for circular rendering');
+        assert.equal(ptvRow.media.seconds, 6);
+        assert.ok(vidRow && vidRow.media, 'regular video row returned');
+        assert.equal(vidRow.media.ptv, false, 'regular videoMessage carries media.ptv === false');
     } finally {
         await srv.stop();
         fs.rmSync(tmpDir, { recursive: true, force: true });
