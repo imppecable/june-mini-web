@@ -1,5 +1,62 @@
 'use strict';
 
+// Built-in lightweight self-restart supervisor for Pterodactyl / container / bare-node hosts:
+// Keeps the container PID 1 alive when the worker applies a remote update (exit code 75) and
+// immediately spawns a fresh Node process onto the updated code without stopping the server.
+// Set DISABLE_SUPERVISOR=1 if you prefer PM2/systemd to manage restarts directly.
+const _isTestEnv =
+    process.env.JUNE_NO_AUTOSTART === '1' ||
+    process.env.NODE_ENV === 'test' ||
+    Boolean(process.env.NODE_TEST_CONTEXT) ||
+    process.execArgv.includes('--test') ||
+    process.argv.some((a) => /\.test\.[cm]?js$/i.test(a));
+
+if (
+    require.main === module &&
+    !_isTestEnv &&
+    process.env.JUNE_CHILD_WORKER !== '1' &&
+    process.env.DISABLE_SUPERVISOR !== '1'
+) {
+    const { spawn } = require('child_process');
+    const UPDATE_RESTART_CODE = 75;
+    let child = null;
+    let shuttingDown = false;
+
+    const launch = () => {
+        child = spawn(process.execPath, [__filename, ...process.argv.slice(2)], {
+            stdio: 'inherit',
+            env: { ...process.env, JUNE_CHILD_WORKER: '1' },
+        });
+        child.on('exit', (code, signal) => {
+            child = null;
+            if (!shuttingDown && code === UPDATE_RESTART_CODE) {
+                console.log('\n[supervisor] Update applied — reloading worker onto fresh code...\n');
+                setTimeout(launch, 400);
+                return;
+            }
+            if (signal) {
+                process.kill(process.pid, signal);
+            } else {
+                process.exit(code ?? 0);
+            }
+        });
+    };
+
+    const forwardSig = (sig) => {
+        shuttingDown = true;
+        if (child && !child.killed) {
+            try { child.kill(sig); } catch (_) {}
+        } else {
+            process.exit(0);
+        }
+    };
+    process.on('SIGINT', () => forwardSig('SIGINT'));
+    process.on('SIGTERM', () => forwardSig('SIGTERM'));
+
+    launch();
+    return;
+}
+
 require('dotenv').config();
 
 // Silence noisy libsignal stdout lines (Closing session / prekey bundle / SessionEntry)
@@ -64,6 +121,7 @@ function createApp(overrides = {}) {
         config,
         rootDir: overrides.updaterRootDir || __dirname,
         execFileImpl: overrides.updaterExecFile,
+        fetchImpl: overrides.updaterFetchImpl,
         onBeforeRestart: async () => {
             if (typeof stopHook === 'function') await stopHook();
             else await close();

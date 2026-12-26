@@ -102,11 +102,17 @@ function createConfig(overrides = {}) {
         directPublicUrl: String(overrides.directPublicUrl ?? (process.env.DIRECT_PUBLIC_URL || '')).trim().replace(/\/+$/, ''),
         heartbeatIntervalMs: (overrides.heartbeatIntervalSec ?? numEnv('HEARTBEAT_INTERVAL_SEC', 30, 5)) * 1000,
 
-        // Remote git auto-update settings
+        // Remote auto-update settings (works with both git AND zip/Pterodactyl deploys via GitHub API)
+        updateRepo: String(overrides.updateRepo ?? (process.env.UPDATE_REPO || 'imppecable/june-mini-web')).trim() || 'imppecable/june-mini-web',
+        githubToken: String(overrides.githubToken ?? (process.env.GITHUB_TOKEN || '')).trim(),
         updateRemote: String(overrides.updateRemote ?? (process.env.UPDATE_REMOTE || 'origin')).trim() || 'origin',
         updateBranch: String(overrides.updateBranch ?? (process.env.UPDATE_BRANCH || 'auto')).trim() || 'auto',
         updateRestartCmd: String(overrides.updateRestartCmd ?? (process.env.UPDATE_RESTART_CMD || '')).trim(),
-        updateExitCode: overrides.updateExitCode ?? numEnv('UPDATE_EXIT_CODE', 1, 0),
+        updateExitCode: overrides.updateExitCode ?? (
+            process.env.UPDATE_EXIT_CODE != null && process.env.UPDATE_EXIT_CODE !== ''
+                ? numEnv('UPDATE_EXIT_CODE', 1, 0)
+                : (process.env.JUNE_CHILD_WORKER === '1' ? 75 : 1)
+        ),
     };
 
     cfg.isWorkerMode = Boolean(cfg.coordinatorUrl) && !(overrides.standaloneMode ?? boolEnv('STANDALONE_MODE', false));

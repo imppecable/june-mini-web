@@ -1417,5 +1417,180 @@ test('8. Worker Smart Updater: protects /internal/update/*, skips restart when u
     }
 });
 
+test('9. Pure-HTTPS GitHub Updater (NO .git / Pterodactyl zip mode): blob SHA-1 check, 304 ETag no-op, pure-Node tar.gz extract & protected data/.env', async () => {
+    const zlib = require('zlib');
+    const { gitBlobSha1 } = require('../src/updater');
+
+    const fakeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'june-ptero-root-'));
+    const dataDir = path.join(fakeRoot, 'data');
+    fs.mkdirSync(path.join(fakeRoot, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(dataDir, 'sessions', '2348011112222'), { recursive: true });
+
+    const pkgV1 = Buffer.from(JSON.stringify({ name: 'june-mini-web', version: '1.0.0' }, null, 2));
+    const helloV1 = Buffer.from('module.exports = "v1";\n');
+    const helloV2 = Buffer.from('module.exports = "v2-updated";\n');
+    fs.writeFileSync(path.join(fakeRoot, 'package.json'), pkgV1);
+    fs.writeFileSync(path.join(fakeRoot, 'src', 'hello.js'), helloV1);
+    fs.writeFileSync(path.join(fakeRoot, '.env'), 'ADMIN_PASSWORD=keep-secret\n');
+    fs.writeFileSync(path.join(dataDir, 'sessions', '2348011112222', 'creds.json'), '{"safe":true}');
+
+    // Build a real POSIX ustar .tar.gz archive (including protected .env & data/ paths that MUST be ignored!)
+    function buildTarGz(files) {
+        const blocks = [];
+        for (const { name, content } of files) {
+            const buf = Buffer.isBuffer(content) ? content : Buffer.from(content);
+            const hdr = Buffer.alloc(512, 0);
+            hdr.write(name, 0, Math.min(100, Buffer.byteLength(name)), 'utf8');
+            hdr.write('0000644\0', 100, 8, 'utf8');
+            hdr.write('0000000\0', 108, 8, 'utf8');
+            hdr.write('0000000\0', 116, 8, 'utf8');
+            hdr.write(buf.length.toString(8).padStart(11, '0') + '\0', 124, 12, 'utf8');
+            hdr.write('00000000000\0', 136, 12, 'utf8');
+            hdr.fill(0x20, 148, 156);
+            hdr[156] = '0'.charCodeAt(0);
+            hdr.write('ustar\0', 257, 6, 'utf8');
+            hdr.write('00', 263, 2, 'utf8');
+            let sum = 0;
+            for (let i = 0; i < 512; i++) sum += hdr[i];
+            hdr.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'utf8');
+            blocks.push(hdr);
+            blocks.push(buf);
+            const rem = buf.length % 512;
+            if (rem) blocks.push(Buffer.alloc(512 - rem, 0));
+        }
+        blocks.push(Buffer.alloc(1024, 0));
+        return zlib.gzipSync(Buffer.concat(blocks));
+    }
+
+    const remoteState = {
+        sha: 'aaaa111111111111111111111111111111111111',
+        treeSha: 'tree111',
+        etag: '"etag-v1"',
+        message: 'Initial zip deploy',
+        blobs: [
+            { path: 'package.json', type: 'blob', sha: gitBlobSha1(pkgV1) },
+            { path: 'src/hello.js', type: 'blob', sha: gitBlobSha1(helloV1) },
+        ],
+        tarGz: null,
+        etag304Hits: 0,
+    };
+
+    const fakeFetch = async (url, opts = {}) => {
+        const u = String(url);
+        if (u.includes('/commits/main')) {
+            if (opts?.headers?.['If-None-Match'] === remoteState.etag) {
+                remoteState.etag304Hits++;
+                return { status: 304, ok: false, headers: new Map() };
+            }
+            return {
+                status: 200,
+                ok: true,
+                headers: new Map([['etag', remoteState.etag]]),
+                json: async () => ({
+                    sha: remoteState.sha,
+                    commit: { message: remoteState.message, tree: { sha: remoteState.treeSha } },
+                }),
+            };
+        }
+        if (u.includes('/git/trees/')) {
+            return { status: 200, ok: true, json: async () => ({ tree: remoteState.blobs }) };
+        }
+        if (u.includes('/compare/')) {
+            return {
+                status: 200,
+                ok: true,
+                json: async () => ({
+                    status: 'ahead',
+                    ahead_by: 1,
+                    commits: [{ sha: remoteState.sha, commit: { message: remoteState.message } }],
+                    files: [{ filename: 'src/hello.js' }],
+                }),
+            };
+        }
+        if (u.includes('codeload.github.com')) {
+            return {
+                status: 200,
+                ok: true,
+                arrayBuffer: async () => remoteState.tarGz,
+            };
+        }
+        throw new Error('Unexpected fetch URL: ' + u);
+    };
+
+    const exits = [];
+    const srv = await startServer({
+        port: 0,
+        dataDir,
+        nodeId: 'Ptero-NoGit-1',
+        clusterSecret: 'ptero-key',
+        silent: true,
+        bootSaved: false,
+        startHeartbeat: false,
+        updaterRootDir: fakeRoot,
+        updaterFetchImpl: fakeFetch,
+        updateExitCode: 75,
+        onUpdateExit: (code) => exits.push(code),
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        // 1) First boot without .git AND without .update-state.json: blob SHA-1 matches -> NO update, NO restart!
+        const chk0 = await reqJson(base, '/internal/update/check', {
+            headers: { 'x-cluster-secret': 'ptero-key' },
+        });
+        assert.equal(chk0.status, 200);
+        assert.equal(chk0.json.mode, 'github');
+        assert.equal(chk0.json.supported, true);
+        assert.equal(chk0.json.hasUpdate, false);
+        assert.equal(chk0.json.status, 'up_to_date');
+        assert.equal(chk0.json.currentCommit, 'aaaa111');
+
+        // Apply while up-to-date hits 304 ETag and does NOT restart
+        const app0 = await reqJson(base, '/internal/update/apply', {
+            method: 'POST',
+            headers: { 'x-cluster-secret': 'ptero-key' },
+            body: {},
+        });
+        assert.equal(app0.json.updated, false);
+        assert.equal(app0.json.restarted, false);
+        assert.ok(remoteState.etag304Hits >= 1, 'Used conditional ETag 304 Not Modified (zero GitHub quota)');
+        assert.equal(exits.length, 0);
+
+        // 2) Push new commit on GitHub with updated src/hello.js (+ malicious .env/data paths that MUST be skipped!)
+        remoteState.sha = 'bbbb222222222222222222222222222222222222';
+        remoteState.etag = '"etag-v2"';
+        remoteState.message = 'Ship v2 media & updater fix';
+        remoteState.tarGz = buildTarGz([
+            { name: 'june-mini-web-bbbb222/src/hello.js', content: helloV2 },
+            { name: 'june-mini-web-bbbb222/.env', content: 'ADMIN_PASSWORD=HACKED\n' },
+            { name: 'june-mini-web-bbbb222/data/sessions/2348011112222/creds.json', content: '{"wiped":true}' },
+        ]);
+
+        const app1 = await reqJson(base, '/internal/update/apply', {
+            method: 'POST',
+            headers: { 'x-cluster-secret': 'ptero-key' },
+            body: { scheduleRestart: true },
+        });
+        assert.equal(app1.status, 200);
+        assert.equal(app1.json.mode, 'github');
+        assert.equal(app1.json.updated, true);
+        assert.equal(app1.json.restarted, true);
+        assert.equal(app1.json.fromCommit, 'aaaa111');
+        assert.equal(app1.json.toCommit, 'bbbb222');
+
+        // Verify src/hello.js updated, while .env & WhatsApp session creds were NEVER touched!
+        assert.equal(fs.readFileSync(path.join(fakeRoot, 'src', 'hello.js'), 'utf8'), 'module.exports = "v2-updated";\n');
+        assert.equal(fs.readFileSync(path.join(fakeRoot, '.env'), 'utf8'), 'ADMIN_PASSWORD=keep-secret\n');
+        assert.equal(fs.readFileSync(path.join(dataDir, 'sessions', '2348011112222', 'creds.json'), 'utf8'), '{"safe":true}');
+
+        // Wait for clean graceful exit with supervisor reload code 75
+        await new Promise((r) => setTimeout(r, 950));
+        assert.deepEqual(exits, [75], 'Cleanly flushed and signaled supervisor restart code 75');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(fakeRoot, { recursive: true, force: true });
+    }
+});
+
 
 
