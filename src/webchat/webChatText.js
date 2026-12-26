@@ -1291,6 +1291,7 @@ function slimMessage(m, meta, meJids, opts) {
         linkPreview,
         question,
         channelViews: typeof meta?.channelViews === 'number' && meta.channelViews > 0 ? meta.channelViews : null,
+        channelResponses: typeof meta?.channelResponses === 'number' && meta.channelResponses > 0 ? meta.channelResponses : null,
         serverId: rawSrvId ? String(rawSrvId) : null,
         status: (meta && meta.status != null) ? meta.status : extractMessageStatus(m),
         reactions: formatMetaReactions(meta),

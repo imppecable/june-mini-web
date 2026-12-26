@@ -1214,13 +1214,36 @@ test('7. Channel Owner/Admin posting, Link Previews (protobuf + OG crawl + send)
         assert.equal(pSsrf?.linkPreview, null);
         assert.ok(!fetchedUrls.some((u) => u.includes('127.0.0.1:9999')), 'SSRF guard blocks private loopback fetch');
 
-        // Question post & Question reply parsed cleanly!
+        // Question post & Question reply parsed cleanly (including targetMsgId jump resolution)!
         const qPost = msgs.find((m) => m.id === 'CH_Q_POST');
         assert.equal(qPost?.question?.kind, 'question');
         const qReply = msgs.find((m) => m.id === 'CH_Q_REPLY');
         assert.equal(qReply?.question?.kind, 'reply');
         assert.equal(qReply?.question?.questionText, 'Any issues? Reach help wa.me/June_Ultra');
         assert.equal(qReply?.question?.responseText, 'no just chilling');
+        assert.equal(qReply?.question?.targetMsgId, 'CH_Q_POST', 'Question Reply resolves targetMsgId to jump directly to original Question post');
+
+        // Verify live <responses_count> update on a Question post
+        sock.ws.emit('CB:notification,type:newsletter', {
+            tag: 'notification',
+            attrs: { type: 'newsletter', from: ownerChanJid },
+            content: [{
+                tag: 'live_updates',
+                attrs: {},
+                content: [{
+                    tag: 'messages',
+                    attrs: {},
+                    content: [{
+                        tag: 'message',
+                        attrs: { server_id: 'CH_Q_POST' },
+                        content: [{ tag: 'responses_count', attrs: { count: '19' } }],
+                    }],
+                }],
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 30));
+        const afterResp = await reqJson(base, `/api/messages?jid=${encodeURIComponent(ownerChanJid)}`, { cookie });
+        assert.equal((afterResp.json.messages || []).find((m) => m.id === 'CH_Q_POST')?.channelResponses, 19);
 
         // 2. OWNER can POST /api/send with a URL -> native payload.linkPreview attached for WhatsApp recipients!
         const ownerSend = await reqJson(base, '/api/send', {

@@ -94,9 +94,14 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 0 12px 10px;
+  padding: 2px 12px 10px;
   flex: none;
   overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.filter-chips::-webkit-scrollbar {
+  display: none;
 }
 
 .chip {
@@ -3722,6 +3727,19 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
+  transition: background 0.14s ease, transform 0.12s ease;
+}
+
+.question-reply-box.clickable {
+  cursor: pointer;
+}
+
+.question-reply-box.clickable:hover {
+  background: var(--bg-active);
+}
+
+.question-reply-box.clickable:active {
+  transform: scale(0.99);
 }
 
 .qr-question {
@@ -3761,30 +3779,53 @@
   word-break: break-word;
 }
 
-.question-footer {
-  margin-top: 6px;
-  padding-top: 7px;
+.question-footer-btn {
+  display: block;
+  width: 100%;
+  margin-top: 8px;
+  padding: 10px 8px 4px;
+  border: 0;
   border-top: 1px solid var(--border);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
+  background: transparent;
   color: var(--accent-text);
-  font-size: 0.82rem;
-  font-weight: 500;
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-align: center;
+  cursor: pointer;
+  transition: opacity 0.14s ease;
 }
 
-.question-footer-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: var(--accent-soft);
-  color: var(--accent-text);
-  font-size: 0.75rem;
-  font-weight: 700;
+.question-footer-btn:hover {
+  opacity: 0.85;
+}
+
+.qr-modal-title {
+  font-size: 0.96rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  padding: 6px 4px;
+}
+
+.qr-modal-question {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 10px 14px 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-quote-them);
+  font-size: 0.86rem;
+  line-height: 1.35;
+  color: var(--text-primary);
+}
+
+.qr-modal-section {
+  padding: 8px 16px 4px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
 }
 
 /* ── Channel Reactions Modal Summary ─────────────────────────────────────── */

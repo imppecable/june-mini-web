@@ -490,9 +490,11 @@ function rowSignature(m, cont) {
     m.media?.kind || '', m.media?.size || 0, m.media?.pageCount || 0,
     !!m.forwarded, m.channel?.jid || '',
     m.linkPreview ? [m.linkPreview.url, m.linkPreview.title, m.linkPreview.domain, !!m.linkPreview.thumbnail] : null,
-    m.question ? [m.question.kind, m.question.questionText || '', m.question.responseText || ''] : null,
+    m.question ? [m.question.kind, m.question.questionText || '', m.question.responseText || '', m.question.targetMsgId || ''] : null,
     m.channelViews || 0,
+    m.channelResponses || 0,
     !!state.currentIsChannel,
+    !!state.channelCanPost,
     m.statusMention ? [m.statusMention.posterLabel, m.statusMention.statusId, !!m.statusMention.thumbnail, !!m.statusMention.hasStatusMedia] : null,
     m.groupInvite ? [m.groupInvite.code, m.groupInvite.name, !!m.groupInvite.urlOnly, !!m.groupInvite.thumbnail] : null,
     isJoinReqSys && state.groupAmAdmin && !state.currentSuspended ? 1 : 0,
@@ -865,8 +867,15 @@ function buildMessageRow(m, cont) {
   bubble.appendChild(renderMeta(m));
 
   if (m.question && m.question.kind === 'question' && !m.deleted) {
-    const qFoot = el('div', 'question-footer');
-    qFoot.append(el('span', 'question-footer-badge', '?'), el('span', 'question-footer-label', 'Question · Open in WhatsApp to respond'));
+    const respLabel = m.channelResponses > 0
+      ? `View responses (${formatCompactCount(m.channelResponses)})`
+      : (state.channelCanPost ? 'View responses' : 'View question');
+    const qFoot = el('button', 'question-footer-btn', respLabel);
+    qFoot.type = 'button';
+    qFoot.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      openQuestionResponsesPopup(m);
+    });
     bubble.appendChild(qFoot);
   }
 
@@ -1101,8 +1110,126 @@ function renderLinkPreviewCard(lp) {
   return card;
 }
 
+function normQuestionText(s) {
+  return String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+async function jumpToQuestionMessage(q) {
+  if (!q) return;
+  if (q.targetMsgId) {
+    await jumpToMessage(q.targetMsgId);
+    return;
+  }
+  const srv = q.serverQuestionId ? String(q.serverQuestionId) : '';
+  const want = normQuestionText(q.questionText);
+  const findTarget = () => {
+    const all = combinedMessages();
+    if (srv) {
+      const bySrv = all.find((x) => x.serverId && String(x.serverId) === srv);
+      if (bySrv) return bySrv.id;
+    }
+    if (want) {
+      const exact = all.find((x) => x.question?.kind !== 'reply' && normQuestionText(x.text) === want);
+      if (exact) return exact.id;
+      const prefix = want.slice(0, 28);
+      if (prefix.length >= 6) {
+        const fuzzy = all.find((x) => x.question?.kind === 'question' && normQuestionText(x.text).includes(prefix))
+          || all.find((x) => x.question?.kind !== 'reply' && normQuestionText(x.text).includes(prefix));
+        if (fuzzy) return fuzzy.id;
+      }
+    }
+    return null;
+  };
+  let targetId = findTarget();
+  let tries = 0;
+  while (!targetId && state.hasMore && tries < 6) {
+    const ok = await loadOlder();
+    if (!ok) break;
+    targetId = findTarget();
+    tries++;
+  }
+  if (!targetId) {
+    toast('Original question not loaded in recent history');
+    return;
+  }
+  await jumpToMessage(targetId);
+}
+
+function openQuestionResponsesPopup(qMsg) {
+  const modal = $('rx-list-modal');
+  const tabsEl = $('rx-list-tabs');
+  const bodyEl = $('rx-list-body');
+  if (!modal || !tabsEl || !bodyEl) return;
+
+  rxModalState = { jid: state.currentJid, msgId: qMsg.id, data: null, tab: 'all', gen: ++rxModalState.gen };
+
+  tabsEl.textContent = '';
+  const head = el('div', 'qr-modal-title', qMsg.channelResponses > 0
+    ? `Responses (${formatCompactCount(qMsg.channelResponses)})`
+    : 'Question responses');
+  tabsEl.appendChild(head);
+
+  bodyEl.textContent = '';
+  if (qMsg.text) {
+    const qBox = el('div', 'qr-modal-question');
+    qBox.append(el('span', 'qr-q-badge', '?'), el('span', '', qMsg.text));
+    bodyEl.appendChild(qBox);
+  }
+
+  // Collect public replies in this channel that reference this question post
+  const qSrv = qMsg.serverId ? String(qMsg.serverId) : '';
+  const qNorm = normQuestionText(qMsg.text);
+  const replies = combinedMessages().filter((x) => {
+    if (!x || x.deleted || x.question?.kind !== 'reply') return false;
+    if (x.question.targetMsgId && x.question.targetMsgId === qMsg.id) return true;
+    if (qSrv && x.question.serverQuestionId && String(x.question.serverQuestionId) === qSrv) return true;
+    if (qNorm && x.question.questionText && normQuestionText(x.question.questionText) === qNorm) return true;
+    return false;
+  });
+
+  if (replies.length) {
+    bodyEl.appendChild(el('div', 'qr-modal-section', `Replied in channel (${replies.length})`));
+    for (const rep of replies) {
+      const item = el('button', 'rx-list-row qr-modal-item');
+      item.type = 'button';
+      const col = el('div', 'rx-list-col');
+      col.appendChild(el('div', 'rx-list-name', rep.question.responseText || 'Follower response'));
+      if (rep.text) {
+        col.appendChild(el('div', 'rx-list-sub', `Reply: ${rep.text} · ${fmtTime(rep.ts)}`));
+      }
+      item.appendChild(col);
+      item.addEventListener('click', () => {
+        closeReactionsPopup();
+        jumpToMessage(rep.id);
+      });
+      bodyEl.appendChild(item);
+    }
+  }
+
+  const noteText = state.channelCanPost
+    ? 'WhatsApp keeps private follower responses on your primary phone. Open WhatsApp on your phone to view all responses and reply to new ones.'
+    : 'Open this channel in WhatsApp on your phone to submit a response to this question.';
+  bodyEl.appendChild(el('div', 'rx-ch-note', noteText));
+  modal.hidden = false;
+}
+
 function renderQuestionReplyBox(q) {
-  const box = el('div', 'question-reply-box');
+  const box = el('div', 'question-reply-box clickable');
+  box.setAttribute('role', 'button');
+  box.tabIndex = 0;
+  box.title = 'Jump to question';
+  box.setAttribute('aria-label', 'Jump to question');
+  const go = (ev) => {
+    ev.stopPropagation();
+    jumpToQuestionMessage(q);
+  };
+  box.addEventListener('click', go);
+  box.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      go(ev);
+    }
+  });
   if (q.questionText) {
     const qHead = el('div', 'qr-question');
     qHead.append(el('span', 'qr-q-badge', '?'), el('span', 'qr-q-text', q.questionText));

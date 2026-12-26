@@ -77,14 +77,16 @@
         </div>
       </div>
 
-      <div class="filter-chips" id="filter-chips" role="tablist" aria-label="Chat filters">
-        <button class="chip active" type="button" data-filter="all" role="tab" aria-selected="true">All</button>
-        <button class="chip" type="button" data-filter="unread" role="tab" aria-selected="false">Unread</button>
-        <button class="chip" type="button" data-filter="favorites" role="tab" aria-selected="false">Favorites</button>
-        <button class="chip" type="button" data-filter="groups" role="tab" aria-selected="false">Groups</button>
-      </div>
+      <div id="chats-scroll" class="pane-scroll">
+        <div class="filter-chips" id="filter-chips" role="tablist" aria-label="Chat filters">
+          <button class="chip active" type="button" data-filter="all" role="tab" aria-selected="true">All</button>
+          <button class="chip" type="button" data-filter="unread" role="tab" aria-selected="false">Unread</button>
+          <button class="chip" type="button" data-filter="favorites" role="tab" aria-selected="false">Favorites</button>
+          <button class="chip" type="button" data-filter="groups" role="tab" aria-selected="false">Groups</button>
+        </div>
 
-      <div id="chat-list" class="pane-scroll" role="list"></div>
+        <div id="chat-list" role="list"></div>
+      </div>
     </div>
 
     <div id="updates-list" class="side-pane pane-scroll" hidden></div>

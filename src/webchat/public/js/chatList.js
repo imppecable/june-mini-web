@@ -453,6 +453,9 @@ export function renderChats() {
     desiredNodes.push(archRow);
   }
 
+  const chipsEl = $('filter-chips');
+  if (chipsEl) chipsEl.hidden = !!state.showArchived;
+
   const shown = state.showArchived ? archived : active;
   if (!shown.length) {
     const msg = state.showArchived
@@ -533,6 +536,8 @@ function bindSearch() {
     const q = input.value;
     state.searchQuery = q;
     if (clearBtn) clearBtn.hidden = !q;
+    const chipsEl = $('filter-chips');
+    if (chipsEl) chipsEl.hidden = !!q.trim() || !!state.showArchived;
     clearTimeout(searchTimer);
     if (!q.trim()) {
       renderChats();
@@ -546,6 +551,8 @@ function bindSearch() {
     input.value = '';
     state.searchQuery = '';
     clearBtn.hidden = true;
+    const chipsEl = $('filter-chips');
+    if (chipsEl) chipsEl.hidden = !!state.showArchived;
     renderChats();
     input.focus();
   });

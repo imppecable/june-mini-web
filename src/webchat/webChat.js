@@ -2688,6 +2688,16 @@ function attachChatUI(app, deps) {
         return best;
     }
 
+    function parseNewsletterResponses(node) {
+        let best = 0;
+        for (const rn of getBinaryNodeChildren(node, 'responses_count')) {
+            const rawR = rn?.attrs?.count ?? (typeof rn?.content === 'string' ? rn.content : (Buffer.isBuffer(rn?.content) ? rn.content.toString('utf8') : null));
+            const n = Number(rawR);
+            if (Number.isFinite(n) && n > best) best = Math.round(n);
+        }
+        return best;
+    }
+
     function parseNewsletterReactions(node) {
         const rxNode = getBinaryNodeChild(node, 'reactions');
         if (!rxNode) return null;
@@ -2723,6 +2733,8 @@ function attachChatUI(app, deps) {
                 if (curMeta.serverId !== serverId) patch.serverId = serverId;
                 const viewsCount = parseNewsletterViews(mn);
                 if (viewsCount > 0 && viewsCount !== curMeta.channelViews) patch.channelViews = viewsCount;
+                const respCount = parseNewsletterResponses(mn);
+                if (respCount > 0 && respCount !== curMeta.channelResponses) patch.channelResponses = respCount;
                 const rxList = parseNewsletterReactions(mn);
                 if (rxList !== null) {
                     const myEmoji = typeof curMeta.myChannelReaction === 'string' ? curMeta.myChannelReaction : '';
@@ -2830,9 +2842,10 @@ function attachChatUI(app, deps) {
                             const sid = String(un?.attrs?.server_id || '').trim();
                             if (!sid) continue;
                             const vc = parseNewsletterViews(un);
+                            const rc = parseNewsletterResponses(un);
                             const rx = parseNewsletterReactions(un);
-                            if (vc > 0 || rx !== null) {
-                                counterOverrides.set(sid, { viewsCount: vc, channelReactions: rx });
+                            if (vc > 0 || rc > 0 || rx !== null) {
+                                counterOverrides.set(sid, { viewsCount: vc, responsesCount: rc, channelReactions: rx });
                             }
                         }
                     } catch (_) {}
@@ -2891,6 +2904,7 @@ function attachChatUI(app, deps) {
 
                     const ov = serverId ? counterOverrides.get(serverId) : null;
                     const viewsCount = Math.max(parseNewsletterViews(node), ov?.viewsCount || 0);
+                    const responsesCount = Math.max(parseNewsletterResponses(node), ov?.responsesCount || 0);
                     const rxPrimary = parseNewsletterReactions(node);
                     const channelReactions = (ov?.channelReactions && ov.channelReactions.length)
                         ? ov.channelReactions
@@ -2940,6 +2954,7 @@ function attachChatUI(app, deps) {
                     const patch = {};
                     if (serverId && curMeta.serverId !== serverId) patch.serverId = serverId;
                     if (viewsCount > 0 && viewsCount !== curMeta.channelViews) patch.channelViews = viewsCount;
+                    if (responsesCount > 0 && responsesCount !== curMeta.channelResponses) patch.channelResponses = responsesCount;
                     if (channelReactions !== null) {
                         const myEmoji = typeof curMeta.myChannelReaction === 'string' ? curMeta.myChannelReaction : '';
                         patch.channelReactions = channelReactions.map((r) => ({
@@ -3825,6 +3840,7 @@ function attachChatUI(app, deps) {
             linkPreview: (!groupInvite && meta.linkPreview) ? meta.linkPreview : null,
             question: meta.question || null,
             channelViews: typeof meta.channelViews === 'number' && meta.channelViews > 0 ? meta.channelViews : null,
+            channelResponses: typeof meta.channelResponses === 'number' && meta.channelResponses > 0 ? meta.channelResponses : null,
             serverId: meta.serverId ? String(meta.serverId) : null,
             memberLabel: meta.memberLabel || null,
             status: meta.status ?? null,
@@ -4501,6 +4517,38 @@ function attachChatUI(app, deps) {
                 }
                 if (d.quoted.text && d.quoted.text.includes('@')) {
                     d.quoted.text = replaceMentionsInText(d.quoted.text, [], mine);
+                }
+            }
+            if (d.question && d.question.kind === 'reply' && isChannel && !d.question.targetMsgId) {
+                let targetId = null;
+                if (d.question.serverQuestionId) {
+                    const srv = String(d.question.serverQuestionId);
+                    targetId = resolveChannelMsgIdByServerId(canon, srv);
+                    if (!targetId) {
+                        const hit = dtos.find((x) => x.serverId && String(x.serverId) === srv);
+                        if (hit) targetId = hit.id;
+                    }
+                }
+                if (!targetId && d.question.questionText) {
+                    const normQ = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    const want = normQ(d.question.questionText);
+                    if (want) {
+                        const hitDto = dtos.find((x) => x.id !== d.id && normQ(x.text) === want)
+                            || dtos.find((x) => x.id !== d.id && x.question?.kind === 'question' && normQ(x.text).includes(want.slice(0, 28)));
+                        if (hitDto) {
+                            targetId = hitDto.id;
+                        } else {
+                            try {
+                                const recentRows = chatStore.pageBefore([canon], Number.MAX_SAFE_INTEGER, 200);
+                                const hitRow = recentRows.find((r) => r.id !== d.id && normQ(r.text) === want)
+                                    || recentRows.find((r) => r.id !== d.id && normQ(r.text).includes(want.slice(0, 28)));
+                                if (hitRow) targetId = hitRow.id;
+                            } catch (_) {}
+                        }
+                    }
+                }
+                if (targetId) {
+                    d.question = { ...d.question, targetMsgId: targetId };
                 }
             }
             if (d.deleted) { d.text = 'This message was deleted'; d.media = null; d.viewOnce = null; d.poll = null; }
