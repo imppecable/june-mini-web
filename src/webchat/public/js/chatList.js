@@ -165,7 +165,13 @@ function formatPreviewForRow(c) {
       kind = 'link';
     }
   }
-  return { text: cleanPreviewText(text), icon: kind ? (MEDIA_ICON_MAP[kind] || '') : '', italic: false };
+  if (kind === 'call' && /\bvideo\b/i.test(text)) {
+    kind = 'video';
+  }
+  if ((kind === 'call' || kind === 'video') && c.lastFromMe && /^unanswered\s+(voice|video)\s+call$/i.test(text)) {
+    text = /\bvideo\b/i.test(text) ? 'Video call' : 'Voice call';
+  }
+  return { text: cleanPreviewText(text), icon: kind ? (MEDIA_ICON_MAP[kind] || '') : '', italic: false, isCall: kind === 'call' || /^📞\s/.test(String(c.preview || '')) };
 }
 
 function patchTick(tickEl, c) {
@@ -234,7 +240,7 @@ function patchChatRow(entry, c) {
   }
   if (prev.icon) {
     entry.mediaEl.hidden = false;
-    entry.mediaEl.classList.toggle('is-missed-call', prev.icon === 'mediaCall' && /\b(missed|declined|unanswered)\b/i.test(prev.text));
+    entry.mediaEl.classList.toggle('is-missed-call', !!prev.isCall && !c.lastFromMe && /\bmissed\b/i.test(prev.text));
     if (entry.mediaEl.dataset.icon !== prev.icon) {
       entry.mediaEl.dataset.icon = prev.icon;
       entry.mediaEl.innerHTML = iconHtml(prev.icon);

@@ -1751,29 +1751,24 @@ function formatCallDuration(secs) {
 
 function renderCallLogCard(m) {
   const cl = m.callLog || {};
-  const missed = !!cl.missed;
   const ringing = cl.outcome === 'ringing';
   const isVideo = !!cl.isVideo;
   const outgoing = cl.direction === 'outgoing' || !!m.fromMe;
-  const card = el('div', 'call-log-card' + (missed ? ' is-missed' : '') + (ringing ? ' is-ringing' : ''));
-  const ico = el('div', 'call-card-ico' + (missed ? ' is-missed' : '') + (ringing ? ' is-ringing' : ''));
-  const icoKey = missed
+  // On WhatsApp (Web & Mobile), ONLY incoming missed calls use the red missed styling/title;
+  // outgoing unanswered/declined calls render as neutral "Voice call / No answer" or "Video call / No answer".
+  const isIncomingMissed = !outgoing && !!cl.missed;
+  const card = el('div', 'call-log-card' + (isIncomingMissed ? ' is-missed' : '') + (ringing ? ' is-ringing' : ''));
+  const ico = el('div', 'call-card-ico' + (isIncomingMissed ? ' is-missed' : '') + (ringing ? ' is-ringing' : ''));
+  const icoKey = isIncomingMissed
     ? (isVideo ? 'callMissedVideo' : 'callMissed')
-    : (isVideo ? 'mediaVideo' : (outgoing ? 'callOutgoing' : 'callIncoming'));
+    : (isVideo ? 'callVideo' : (outgoing ? 'callOutgoing' : 'callIncoming'));
   ico.innerHTML = iconHtml(icoKey);
   const col = el('div', 'call-card-col');
 
   const kind = isVideo ? 'video' : 'voice';
-  let title = '';
-  if (ringing || cl.outcome === 'answered') {
-    title = isVideo ? 'Video call' : 'Voice call';
-  } else if (cl.outcome === 'declined') {
-    title = `Declined ${kind} call`;
-  } else if (cl.outcome === 'no answer') {
-    title = `Unanswered ${kind} call`;
-  } else {
-    title = cl.isGroup ? `Missed group ${kind} call` : `Missed ${kind} call`;
-  }
+  const title = isIncomingMissed
+    ? (cl.isGroup ? `Missed group ${kind} call` : `Missed ${kind} call`)
+    : (isVideo ? 'Video call' : 'Voice call');
   col.appendChild(el('div', 'call-card-title', title));
 
   let sub = '';
@@ -1781,11 +1776,11 @@ function renderCallLogCard(m) {
     sub = 'Ringing';
   } else if (cl.durationSecs > 0) {
     sub = formatCallDuration(cl.durationSecs);
-  } else if (cl.outcome === 'missed') {
-    sub = outgoing ? 'No answer' : 'Tap to call back';
+  } else if (isIncomingMissed) {
+    sub = 'Tap to call back';
   } else if (cl.outcome === 'declined') {
-    sub = outgoing ? 'Declined' : 'Incoming call';
-  } else if (cl.outcome === 'no answer') {
+    sub = 'Declined';
+  } else if (cl.outcome === 'no answer' || (outgoing && cl.outcome === 'missed')) {
     sub = 'No answer';
   } else {
     sub = outgoing ? 'Outgoing call' : 'Incoming call';
