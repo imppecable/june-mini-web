@@ -103,6 +103,8 @@ function createConfig(overrides = {}) {
         heartbeatIntervalMs: (overrides.heartbeatIntervalSec ?? numEnv('HEARTBEAT_INTERVAL_SEC', 30, 5)) * 1000,
 
         // Remote auto-update settings (works with both git AND zip/Pterodactyl deploys via GitHub API)
+        autoUpdate: overrides.autoUpdate ?? boolEnv('AUTO_UPDATE', false),
+        autoUpdateIntervalMs: (overrides.autoUpdateIntervalSec ?? numEnv('AUTO_UPDATE_INTERVAL_SEC', 60, 15)) * 1000,
         updateRepo: String(overrides.updateRepo ?? (process.env.UPDATE_REPO || 'imppecable/june-mini-web')).trim() || 'imppecable/june-mini-web',
         githubToken: String(overrides.githubToken ?? (process.env.GITHUB_TOKEN || '')).trim(),
         updateRemote: String(overrides.updateRemote ?? (process.env.UPDATE_REMOTE || 'origin')).trim() || 'origin',

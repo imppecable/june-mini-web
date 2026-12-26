@@ -28,7 +28,12 @@ function verifySsoToken(token, secret) {
 function createWorkerAgent({ config, sessionManager, updater, fetchImpl, log = console.log }) {
     const doFetch = fetchImpl || global.fetch;
     let timer = null;
+    let autoUpdateTimer = null;
     let stopped = false;
+    let startedAt = 0;
+    let hubAutoUpdate = Boolean(config.autoUpdate);
+    let hubAutoUpdateIntervalMs = Math.max(15000, Number(config.autoUpdateIntervalMs) || 60000);
+    let selfCheckBusy = false;
 
     function buildPayload() {
         const mem = process.memoryUsage();
@@ -70,29 +75,91 @@ function createWorkerAgent({ config, sessionManager, updater, fetchImpl, log = c
                 body: JSON.stringify(buildPayload()),
                 signal: AbortSignal.timeout(8000),
             });
-            return r.ok;
+            if (!r.ok) return false;
+            const data = await r.json().catch(() => null);
+            if (data && typeof data === 'object') {
+                if (typeof data.autoUpdate === 'boolean') {
+                    hubAutoUpdate = data.autoUpdate;
+                }
+                if (Number(data.autoUpdateIntervalSec) >= 15) {
+                    hubAutoUpdateIntervalMs = Math.floor(Number(data.autoUpdateIntervalSec)) * 1000;
+                }
+            }
+            return true;
         } catch (err) {
             return false;
         }
     }
 
+    // Autonomous fallback auto-updater on the worker:
+    // - When connected to Hub with Auto-Update ON, if Hub hasn't checked this node within
+    //   (interval + 15s) (e.g. Hub is redeploying, sleeping on Render, or offline), the worker
+    //   automatically checks & applies updates itself once cleanly.
+    // - In standalone mode with AUTO_UPDATE=true, checks every autoUpdateIntervalMs.
+    async function runSelfAutoUpdateCheck({ force = false, scheduleRestart = true } = {}) {
+        if (stopped || selfCheckBusy || !updater) return { skipped: true };
+        const enabled = Boolean(hubAutoUpdate || config.autoUpdate);
+        if (!enabled) return { skipped: true };
+
+        if (!force) {
+            const last = Math.max(startedAt, Number(updater.getLastCheckedAt?.() || 0));
+            const graceMs = config.coordinatorUrl ? 15000 : 0;
+            if (Date.now() - last < hubAutoUpdateIntervalMs + graceMs) {
+                return { skipped: true };
+            }
+        }
+
+        selfCheckBusy = true;
+        try {
+            const res = await updater.applyUpdate({ scheduleRestart });
+            if (res?.updated) {
+                log(`[worker-updater] Autonomous auto-update applied on ${config.nodeId}: ${res.message}`);
+            } else if (res && res.ok === false) {
+                log(`[worker-updater] Autonomous auto-update check warning on ${config.nodeId}: ${res.message || res.error}`);
+            }
+            return res;
+        } catch (err) {
+            log(`[worker-updater] Autonomous auto-update error on ${config.nodeId}: ${err?.message || err}`);
+            return { ok: false, error: err?.message || 'error' };
+        } finally {
+            selfCheckBusy = false;
+        }
+    }
+
     function start() {
-        if (!config.coordinatorUrl) return;
         stopped = false;
-        sendHeartbeat().then((ok) => {
-            if (ok) log(`[worker] Registered with Coordinator (${config.coordinatorUrl}) as ${config.nodeId}`);
-            else log(`[worker] Coordinator (${config.coordinatorUrl}) not reachable yet — will retry every ${Math.round(config.heartbeatIntervalMs / 1000)}s`);
-        });
-        timer = setInterval(() => { sendHeartbeat().catch(() => {}); }, config.heartbeatIntervalMs);
-        timer.unref?.();
+        startedAt = Date.now();
+        if (config.coordinatorUrl) {
+            sendHeartbeat().then((ok) => {
+                if (ok) log(`[worker] Registered with Coordinator (${config.coordinatorUrl}) as ${config.nodeId}`);
+                else log(`[worker] Coordinator (${config.coordinatorUrl}) not reachable yet — will retry every ${Math.round(config.heartbeatIntervalMs / 1000)}s`);
+            });
+            timer = setInterval(() => { sendHeartbeat().catch(() => {}); }, config.heartbeatIntervalMs);
+            timer.unref?.();
+        }
+        if (updater && (config.coordinatorUrl || config.autoUpdate)) {
+            const watchdogMs = Math.min(20000, hubAutoUpdateIntervalMs);
+            autoUpdateTimer = setInterval(() => {
+                runSelfAutoUpdateCheck().catch(() => {});
+            }, watchdogMs);
+            autoUpdateTimer.unref?.();
+        }
     }
 
     function stop() {
         stopped = true;
         if (timer) { clearInterval(timer); timer = null; }
+        if (autoUpdateTimer) { clearInterval(autoUpdateTimer); autoUpdateTimer = null; }
     }
 
-    return { start, stop, sendHeartbeat, buildPayload };
+    function getAutoUpdateState() {
+        return {
+            enabled: Boolean(hubAutoUpdate || config.autoUpdate),
+            intervalMs: hubAutoUpdateIntervalMs,
+        };
+    }
+
+    return { start, stop, sendHeartbeat, buildPayload, runSelfAutoUpdateCheck, getAutoUpdateState };
 }
 
 module.exports = { createWorkerAgent, verifySsoToken, safeEqual };

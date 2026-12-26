@@ -336,7 +336,11 @@ function createUpdater({
         }
         if (!r.ok) {
             const errTxt = await r.text().catch(() => '');
-            throw new Error(`GitHub API HTTP ${r.status}${errTxt ? `: ${errTxt.slice(0, 140)}` : ''}`);
+            const rem = r.headers?.get?.('x-ratelimit-remaining');
+            const rateHint = (r.status === 403 || r.status === 429) && rem === '0'
+                ? ' (GitHub API rate limit reached — set GITHUB_TOKEN in .env to raise limit to 5000/hr)'
+                : '';
+            throw new Error(`GitHub API HTTP ${r.status}${rateHint}${errTxt ? `: ${errTxt.slice(0, 140)}` : ''}`);
         }
         const etag = r.headers?.get?.('etag');
         if (etag) lastCommitEtag = etag;
@@ -800,6 +804,7 @@ function createUpdater({
     return {
         readLocalVersion,
         getVersionSync,
+        getLastCheckedAt: () => lastCheckedAt,
         checkForUpdates,
         applyUpdate,
     };

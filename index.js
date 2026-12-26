@@ -330,7 +330,7 @@ async function startServer(overrides = {}) {
         console.log(`   • Capacity:         ${ctx.config.maxSessions} max sessions\n`);
     }
 
-    if (ctx.config.isWorkerMode && overrides.startHeartbeat !== false) {
+    if ((ctx.config.isWorkerMode || ctx.config.autoUpdate) && overrides.startHeartbeat !== false) {
         ctx.workerAgent.start();
     }
 
