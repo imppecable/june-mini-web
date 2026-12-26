@@ -1200,9 +1200,32 @@
   font-size: 0.74rem;
   line-height: 1.22;
   color: var(--text-secondary);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.quote-text-body {
+  min-width: 0;
+  flex: 1;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.quote-text-body strong,
+.reply-text strong,
+.pinned-msg-text strong,
+.chat-preview-txt strong {
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.quote-text-body .wa-code,
+.reply-text .wa-code,
+.pinned-msg-text .wa-code,
+.chat-preview-txt .wa-code {
+  font-size: 0.92em;
+  padding: 0 3px;
 }
 
 .quote-vo-ico {
@@ -2018,21 +2041,97 @@
   height: 38px;
 }
 
-#send-text {
+.compose-input-wrap {
+  position: relative;
   flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+}
+
+.send-preview,
+#send-text {
+  width: 100%;
   min-width: 0;
   border: 0;
   outline: 0;
-  background: transparent;
-  resize: none;
   padding: 10px 6px;
   max-height: 120px;
-  line-height: 1.35;
+  font-family: inherit;
   font-size: 0.95rem;
+  font-weight: 400;
+  line-height: 1.35;
+  letter-spacing: normal;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+  box-sizing: border-box;
+}
+
+.send-preview {
+  display: none;
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
   color: var(--text-primary);
+  z-index: 0;
+}
+
+.compose-input-wrap.has-live-fmt .send-preview {
+  display: block;
+}
+
+#send-text {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  background: transparent;
+  resize: none;
+  color: var(--text-primary);
+  caret-color: var(--accent);
+}
+
+.compose-input-wrap.has-live-fmt #send-text {
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+.compose-input-wrap.has-live-fmt #send-text::selection {
+  background: rgba(0, 168, 132, 0.32);
+  color: transparent;
+  -webkit-text-fill-color: transparent;
 }
 
 #send-text::placeholder {
+  color: var(--text-secondary);
+  -webkit-text-fill-color: var(--text-secondary);
+}
+
+/* Live WhatsApp composer formatting — zero-width-delta styling so textarea caret never drifts! */
+.send-preview .fmt-mark {
+  opacity: 0.42;
+}
+
+.send-preview .fmt-bold {
+  -webkit-text-stroke: 0.55px currentColor;
+  text-shadow: 0.35px 0 0 currentColor;
+}
+
+.send-preview .fmt-italic {
+  font-style: italic;
+}
+
+.send-preview .fmt-strike {
+  text-decoration: line-through;
+}
+
+.send-preview .fmt-code {
+  background: rgba(134, 150, 160, 0.22);
+  border-radius: 3px;
+}
+
+.send-preview .fmt-quote {
   color: var(--text-secondary);
 }
 

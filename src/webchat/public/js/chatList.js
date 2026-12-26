@@ -3,6 +3,7 @@
 import { api, postJson } from './api.js';
 import { $, el, fmtChatTime, fmtTime, createAvatar, updateAvatar, preloadAvatar, toast } from './dom.js';
 import { iconHtml } from './icons.js';
+import { setFormattedSingleLine } from './format.js';
 import { state } from './state.js';
 
 let callbacks = {
@@ -134,9 +135,6 @@ const PREVIEW_URL_RE = /(?:^|\s)(?:https?:\/\/|www\.)\S+/i;
 function cleanPreviewText(s) {
   return String(s || '')
     .replace(/\r?\n+/g, ' ')
-    .replace(/\*([^*\n]+)\*/g, '$1')
-    .replace(/(^|\s)_([^_\n]+)_(?=\s|$)/g, '$1$2')
-    .replace(/~([^~\n]+)~/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -245,7 +243,7 @@ function patchChatRow(entry, c) {
     entry.mediaEl.classList.remove('is-missed-call');
   }
   entry.previewEl.classList.toggle('is-italic', !!prev.italic);
-  if (entry.previewEl.textContent !== prev.text) entry.previewEl.textContent = prev.text;
+  setFormattedSingleLine(entry.previewEl, prev.text);
 
   entry.muteEl.hidden = !c.muted;
   entry.pinEl.hidden = !c.pinned;
@@ -745,7 +743,9 @@ export function renderUpdates(force = false) {
         ico.innerHTML = iconHtml(pv.icon);
         prevEl.appendChild(ico);
       }
-      prevEl.appendChild(el('span', 'chat-preview-txt', pv.text || ''));
+      const chPrevTxt = el('span', 'chat-preview-txt');
+      setFormattedSingleLine(chPrevTxt, pv.text || '');
+      prevEl.appendChild(chPrevTxt);
       r2.appendChild(prevEl);
       if (unread > 0) {
         const badges = el('span', 'chat-badges');

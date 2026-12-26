@@ -2,6 +2,7 @@
 
 import { api, postJson } from './api.js';
 import { $, el, fmtDuration, toast } from './dom.js';
+import { setFormattedSingleLine, renderComposerPreview } from './format.js';
 import { state, MEDIA_LABELS, isTouchDevice } from './state.js';
 
 let callbacks = {
@@ -71,11 +72,22 @@ export function syncSendOrMicButton() {
   micBtn.hidden = hasText;
 }
 
+function syncComposerPreview() {
+  const wrap = $('compose-input-wrap');
+  const preview = $('send-preview');
+  const ta = $('send-text');
+  if (!wrap || !preview || !ta) return;
+  const hasFmt = renderComposerPreview(preview, ta.value);
+  wrap.classList.toggle('has-live-fmt', hasFmt);
+  if (hasFmt) preview.scrollTop = ta.scrollTop;
+}
+
 function autoResizeInput() {
   const ta = $('send-text');
   if (!ta) return;
   ta.style.height = 'auto';
   ta.style.height = Math.min(ta.scrollHeight, 120) + 'px';
+  syncComposerPreview();
 }
 
 export function setReply(m) {
@@ -104,7 +116,7 @@ function updateReplyBar() {
   if (state.editing) {
     bar.hidden = false;
     $('reply-name').textContent = 'Editing message';
-    $('reply-text').textContent = state.editing.text || '';
+    setFormattedSingleLine($('reply-text'), state.editing.text || '');
   } else if (state.replyTo) {
     bar.hidden = false;
     const m = state.replyTo;
@@ -115,7 +127,7 @@ function updateReplyBar() {
     const voText = m.viewOnce
       ? (m.viewOnce.opened ? '① Opened' : `① ${MEDIA_LABELS[m.viewOnce.kind] || 'View once'}`)
       : '';
-    $('reply-text').textContent = voText || m.text || (m.media ? MEDIA_LABELS[m.media.kind] || 'Media' : '');
+    setFormattedSingleLine($('reply-text'), voText || m.text || (m.media ? MEDIA_LABELS[m.media.kind] || 'Media' : ''), m.mentionMap);
   } else {
     bar.hidden = true;
   }
@@ -152,6 +164,11 @@ function bindComposerInput() {
     if (wasEdit) { ta.value = ''; autoResizeInput(); syncSendOrMicButton(); }
     updateReplyBar();
   });
+
+  ta.addEventListener('scroll', () => {
+    const preview = $('send-preview');
+    if (preview) preview.scrollTop = ta.scrollTop;
+  }, { passive: true });
 
   ta.addEventListener('input', () => {
     autoResizeInput();
@@ -267,6 +284,8 @@ function insertAtCaret(str) {
   const e = ta.selectionEnd ?? ta.value.length;
   ta.value = ta.value.slice(0, s) + str + ta.value.slice(e);
   ta.selectionStart = ta.selectionEnd = s + str.length;
+  autoResizeInput();
+  syncSendOrMicButton();
   ta.focus();
 }
 

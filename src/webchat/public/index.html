@@ -195,7 +195,10 @@
           <button id="emoji-btn" class="icon-btn comp-btn" type="button" title="Emoji" aria-label="Emoji" disabled data-icon="emoji"></button>
           <button id="attach-btn" class="icon-btn comp-btn" type="button" title="Attach file" aria-label="Attach file" disabled data-icon="attach"></button>
           <input id="attach-input" type="file" hidden>
-          <textarea id="send-text" rows="1" placeholder="Type a message" maxlength="4000" disabled></textarea>
+          <div id="compose-input-wrap" class="compose-input-wrap">
+            <div id="send-preview" class="send-preview" aria-hidden="true"></div>
+            <textarea id="send-text" rows="1" placeholder="Type a message" maxlength="4000" disabled></textarea>
+          </div>
         </div>
         <button id="mic-btn" class="send-circle mic-mode" type="button" title="Voice note" aria-label="Record voice note" disabled data-icon="mic"></button>
         <button id="send-btn" class="send-circle" type="submit" title="Send" aria-label="Send message" hidden disabled data-icon="send"></button>

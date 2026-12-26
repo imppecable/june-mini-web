@@ -3,6 +3,7 @@
 import { api, postJson } from './api.js';
 import { $, el, fmtTime, fmtLastSeen, fmtDuration, fmtBytes, dayLabel, senderColor, createAvatar, toast, isInteractiveTarget } from './dom.js';
 import { iconHtml } from './icons.js';
+import { appendInlineFormatted, setFormattedSingleLine } from './format.js';
 import { state, MY_EDIT_MS, MY_DELETE_MS, MEDIA_LABELS, saveLocalSet } from './state.js';
 
 let callbacks = {
@@ -496,7 +497,7 @@ export function renderPinnedBanner() {
     if (senderEl.textContent !== senderLabel) senderEl.textContent = senderLabel;
   }
   const bodyText = pm.text || 'Pinned message';
-  if (txt.textContent !== bodyText) txt.textContent = bodyText;
+  setFormattedSingleLine(txt, bodyText);
 }
 
 export function renderJoinRequestsBanner() {
@@ -940,7 +941,10 @@ function buildMessageRow(m, cont) {
       || (m.quoted.mediaKind === 'document' && m.quoted.mediaFileName ? m.quoted.mediaFileName : '')
       || MEDIA_LABELS[m.quoted.mediaKind]
       || (m.quoted.viewOnce ? 'View once' : '');
-    qText.appendChild(document.createTextNode(qBodyText));
+    const qBodySpan = el('span', 'quote-text-body');
+    const qSingle = String(qBodyText || '').replace(/\r?\n+/g, ' ').replace(/\s+/g, ' ').trim();
+    appendInlineFormatted(qBodySpan, qSingle, m.mentionMap, 0, { plainLinks: true });
+    qText.appendChild(qBodySpan);
     q.appendChild(qText);
     bubble.appendChild(q);
   }
@@ -1075,83 +1079,6 @@ function buildMessageRow(m, cont) {
     row.appendChild(renderChannelActionBar(m, bubble));
   }
   return row;
-}
-
-// XSS-safe WhatsApp rich-text renderer: clickable links, > blockquotes,
-// ```code blocks```, `inline code`, *bold*, _italic_, ~strike~, and @mentions.
-const INLINE_TOKEN_RE = /(https?:\/\/[^\s<>"'`]+|www\.[^\s<>"'`]+)|`([^`\n]+)`|(@\d{6,15})|(?<=^|[\s([{"'.,!?;:\-])(\*([^\s*](?:[^*\n]*[^\s*])?)\*|_([^\s_](?:[^_\n]*[^\s_])?)_|~([^\s~](?:[^~\n]*[^\s~])?)~)(?=$|[\s)\]}"'.,!?;:\-])/g;
-
-function trimUrlTrailing(rawUrl) {
-  let url = rawUrl;
-  let trail = '';
-  while (url.length > 0) {
-    const last = url[url.length - 1];
-    if ('.,;:!?'.includes(last)) {
-      trail = last + trail;
-      url = url.slice(0, -1);
-    } else if (last === ')' && (url.split('(').length - 1) < (url.split(')').length - 1)) {
-      trail = last + trail;
-      url = url.slice(0, -1);
-    } else if (last === ']' && (url.split('[').length - 1) < (url.split(']').length - 1)) {
-      trail = last + trail;
-      url = url.slice(0, -1);
-    } else {
-      break;
-    }
-  }
-  return { url, trail };
-}
-
-function appendInlineFormatted(parent, text, mentionMap = null, depth = 0) {
-  if (!text) return;
-  if (depth > 3) {
-    parent.appendChild(document.createTextNode(text));
-    return;
-  }
-  const re = new RegExp(INLINE_TOKEN_RE.source, 'g');
-  let lastIdx = 0;
-  let match;
-  while ((match = re.exec(text)) !== null) {
-    if (match.index > lastIdx) {
-      parent.appendChild(document.createTextNode(text.slice(lastIdx, match.index)));
-    }
-    if (match[1]) {
-      const { url, trail } = trimUrlTrailing(match[1]);
-      const href = /^https?:\/\//i.test(url) ? url : `https://${url}`;
-      const a = document.createElement('a');
-      a.className = 'msg-link';
-      a.href = href;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      a.textContent = url;
-      a.addEventListener('click', (ev) => ev.stopPropagation());
-      parent.appendChild(a);
-      if (trail) parent.appendChild(document.createTextNode(trail));
-    } else if (match[2] != null) {
-      parent.appendChild(el('code', 'wa-code', match[2]));
-    } else if (match[3]) {
-      const d = match[3].slice(1);
-      const info = mentionMap && mentionMap[d];
-      const label = info?.name ? `@${info.name}` : match[3];
-      parent.appendChild(el('span', info?.isMe ? 'mention mention-me' : 'mention', label));
-    } else if (match[5] != null) {
-      const strong = document.createElement('strong');
-      appendInlineFormatted(strong, match[5], mentionMap, depth + 1);
-      parent.appendChild(strong);
-    } else if (match[6] != null) {
-      const em = document.createElement('em');
-      appendInlineFormatted(em, match[6], mentionMap, depth + 1);
-      parent.appendChild(em);
-    } else if (match[7] != null) {
-      const del = document.createElement('del');
-      appendInlineFormatted(del, match[7], mentionMap, depth + 1);
-      parent.appendChild(del);
-    }
-    lastIdx = re.lastIndex;
-  }
-  if (lastIdx < text.length) {
-    parent.appendChild(document.createTextNode(text.slice(lastIdx)));
-  }
 }
 
 function appendTextBlock(parent, blockText, mentionMap = null) {
@@ -1356,11 +1283,15 @@ function renderQuestionReplyBox(q) {
   });
   if (q.questionText) {
     const qHead = el('div', 'qr-question');
-    qHead.append(el('span', 'qr-q-badge', '?'), el('span', 'qr-q-text', q.questionText));
+    const qTxt = el('span', 'qr-q-text');
+    appendInlineFormatted(qTxt, q.questionText, null, 0, { plainLinks: true });
+    qHead.append(el('span', 'qr-q-badge', '?'), qTxt);
     box.appendChild(qHead);
   }
   if (q.responseText) {
-    box.appendChild(el('div', 'qr-response', q.responseText));
+    const rEl = el('div', 'qr-response');
+    appendInlineFormatted(rEl, q.responseText, null, 0, { plainLinks: true });
+    box.appendChild(rEl);
   }
   return box;
 }
