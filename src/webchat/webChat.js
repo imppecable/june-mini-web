@@ -2649,14 +2649,29 @@ function attachChatUI(app, deps) {
                     existing.lastSender = row.lastSender;
                 }
                 if ((existing.lastTs || 0) < (row.lastTs || 0)) {
+                    const prevExistingTs = existing.lastTs || 0;
                     existing.lastTs = row.lastTs;
                     if (row.preview) {
-                        existing.preview = String(row.preview).slice(0, 120);
-                        existing.lastFromMe = !!row.lastFromMe;
-                        existing.lastMsgId = row.lastMsgId || existing.lastMsgId;
-                        existing.lastStatus = rowStatus;
-                        existing.lastMediaKind = row.lastMedia || null;
-                        existing.lastSender = (isGroup && !row.lastFromMe && !isSystemNoticeText(row.preview)) ? (row.lastSender || null) : null;
+                        // Guard against stale chat-directory preview (e.g. a preview-less chats.update
+                        // bumped row.lastTs while leaving an older message's preview in webchat_chats).
+                        let staleRowPreview = false;
+                        if (prevExistingTs > 0 && row.lastMsgId && existing.lastMsgId && row.lastMsgId !== existing.lastMsgId) {
+                            for (const rj of getJidMap().related(canon)) {
+                                const idxRow = chatStore.getIndexed?.(rj, row.lastMsgId);
+                                if (idxRow && idxRow.ts && idxRow.ts < prevExistingTs) {
+                                    staleRowPreview = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!staleRowPreview) {
+                            existing.preview = String(row.preview).slice(0, 120);
+                            existing.lastFromMe = !!row.lastFromMe;
+                            existing.lastMsgId = row.lastMsgId || existing.lastMsgId;
+                            existing.lastStatus = rowStatus;
+                            existing.lastMediaKind = row.lastMedia || null;
+                            existing.lastSender = (isGroup && !row.lastFromMe && !isSystemNoticeText(row.preview)) ? (row.lastSender || null) : null;
+                        }
                     }
                 }
                 if (row.unreadMentions > existing.unreadMentions) {
@@ -5656,20 +5671,30 @@ function attachChatUI(app, deps) {
             }
             emitEvent('calls', { jid: peerJid });
 
-            // Only unanswered incoming 1:1 calls create a "Missed voice/video call" card in the chat.
-            if (outgoing || isGroup || finalOutcome !== 'missed' || entry.loggedMissed) return;
+            if (peerJid.endsWith('@lid')) {
+                Promise.resolve(getJidMap().enrich?.(peerJid, getSock())).catch(() => {});
+            }
+
+            // Create in-chat call cards for unanswered 1:1 calls (both incoming missed calls
+            // and outgoing unanswered/rejected calls — matching main WhatsApp!).
+            const shouldLogCard = !isGroup && !entry.loggedMissed && (
+                (!outgoing && finalOutcome === 'missed') ||
+                (outgoing && (finalOutcome === 'no answer' || finalOutcome === 'rejected'))
+            );
+            if (!shouldLogCard) return;
             if (hasCallMsgInChat(peerJid, callId)) {
                 entry.loggedMissed = true;
                 return;
             }
             entry.loggedMissed = true;
+            const callOutcomeCode = !outgoing ? 1 : (finalOutcome === 'rejected' ? 3 : 2);
             const callMsg = {
-                key: { id: 'CALL-' + callId, remoteJid: peerJid, fromMe: false },
-                message: { callLogMessage: { isVideo: video, callOutcome: 1 } },
+                key: { id: 'CALL-' + callId, remoteJid: peerJid, fromMe: outgoing },
+                message: { callLogMessage: { isVideo: video, callOutcome: callOutcomeCode } },
                 messageTimestamp: Math.floor(ts / 1000),
                 pushName: '',
             };
-            try { store?.storeMessage?.(peerJid, callMsg); } catch (_) {}
+            try { store?.storeMessage?.(peerJid, callMsg, getJidMap().related(peerJid)); } catch (_) {}
             logMessage(callMsg);
         } catch (_) {}
     }

@@ -115,6 +115,7 @@ function createSessionManager({ config, authStore, socketFactory, onSessionChang
             authDir: path.join(root, 'auth'),
             dbPath: path.join(root, 'webchat.db'),
             phonebookPath: path.join(root, 'phonebook.json'),
+            lidMapPath: path.join(root, 'lid_map.json'),
         };
     }
 
@@ -171,7 +172,10 @@ function createSessionManager({ config, authStore, socketFactory, onSessionChang
             maxChats: config.maxRamChatsPerUser,
             maxPerChat: config.maxRamMsgsPerChat,
         });
-        const jidMap = createJidMap();
+        const jidMap = createJidMap({
+            filePath: paths.lidMapPath,
+            authDir: paths.authDir,
+        });
         const router = express.Router();
 
         const handle = attachChatUI(router, {
@@ -212,8 +216,11 @@ function createSessionManager({ config, authStore, socketFactory, onSessionChang
     function wireSocketEvents(sess, sock, saveCreds, { isFreshPair = false } = {}) {
         const isCurrent = () => sess.sock === sock && !sess.destroyed && !shuttingDown;
 
-        sock.ev.on('creds.update', () => {
+        sock.ev.on('creds.update', (creds) => {
             if (!isCurrent()) return;
+            if (creds?.me) {
+                try { sess.webChatHandle?.rememberMe?.(creds.me); } catch (_) {}
+            }
             Promise.resolve(saveCreds()).catch(() => {});
         });
 
@@ -228,9 +235,9 @@ function createSessionManager({ config, authStore, socketFactory, onSessionChang
                 sess.connectedAt = Date.now();
                 sess.reconnectAttempts = 0;
                 sess.displayName = sock.user?.name || sess.displayName || '';
-                sess.webChatHandle?.rememberMe?.(sock);
+                sess.webChatHandle?.rememberMe?.(sock.authState?.creds?.me || sock.user);
                 sess.webChatHandle?.onSocketOpen?.(sock);
-                sess.webChatHandle?.notifyStatus?.();
+                sess.webChatHandle?.notifyStatus?.('connected');
                 notifyChange();
 
                 if (isFreshPair && !sess.welcomeSent) {
@@ -269,7 +276,7 @@ function createSessionManager({ config, authStore, socketFactory, onSessionChang
                     lastDisconnect?.error?.statusCode ??
                     0
                 );
-                sess.webChatHandle?.notifyStatus?.();
+                sess.webChatHandle?.notifyStatus?.('connecting');
 
                 // 401 loggedOut / device removed -> clean up session & auth completely.
                 if (statusCode === 401 || statusCode === 405) {
@@ -293,7 +300,7 @@ function createSessionManager({ config, authStore, socketFactory, onSessionChang
                 sess.reconnectAttempts = (sess.reconnectAttempts || 0) + 1;
                 if (sess.reconnectAttempts > 12) {
                     sess.state = 'disconnected';
-                    sess.webChatHandle?.notifyStatus?.();
+                    sess.webChatHandle?.notifyStatus?.('disconnected');
                     return;
                 }
                 const backoff = Math.min(60000, 2000 * Math.pow(1.6, sess.reconnectAttempts - 1) + Math.floor(Math.random() * 1000));
@@ -304,19 +311,29 @@ function createSessionManager({ config, authStore, socketFactory, onSessionChang
         sock.ev.on('messaging-history.set', (payload) => {
             if (!isCurrent()) return;
             try {
-                for (const m of payload?.messages || []) {
-                    if (m?.key?.remoteJid) sess.store?.storeMessage(m.key.remoteJid, m);
-                }
+                // Feed handleHistorySync FIRST so LID <-> PN mappings are linked before storing!
                 sess.webChatHandle?.handleHistorySync?.(payload);
+                for (const m of payload?.messages || []) {
+                    if (m?.key?.remoteJid) {
+                        sess.store?.storeMessage(m.key.remoteJid, m, sess.jidMap?.related?.(m.key.remoteJid));
+                    }
+                }
             } catch (_) {}
+        });
+
+        sock.ev.on('messaging-history.status', (st) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleHistoryStatus?.(st); } catch (_) {}
         });
 
         sock.ev.on('messages.upsert', ({ messages } = {}) => {
             if (!isCurrent()) return;
             for (const m of messages || []) {
                 try {
-                    if (m?.key?.remoteJid) sess.store?.storeMessage(m.key.remoteJid, m);
                     sess.webChatHandle?.logMessage?.(m);
+                    if (m?.key?.remoteJid) {
+                        sess.store?.storeMessage(m.key.remoteJid, m, sess.jidMap?.related?.(m.key.remoteJid));
+                    }
                     Promise.resolve(sess.miniBot?.onMessage?.(m)).catch(() => {});
                 } catch (_) {}
             }
@@ -352,29 +369,54 @@ function createSessionManager({ config, authStore, socketFactory, onSessionChang
             try { sess.webChatHandle?.handleChats?.(list, 'chats.update'); } catch (_) {}
         });
 
+        sock.ev.on('chats.set', ({ chats } = {}) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleChats?.(chats, 'chats.set'); } catch (_) {}
+        });
+
         sock.ev.on('contacts.upsert', (list) => {
             if (!isCurrent()) return;
-            try { sess.webChatHandle?.handleContacts?.(list); } catch (_) {}
+            try { sess.webChatHandle?.handleContacts?.(list, 'event'); } catch (_) {}
         });
 
         sock.ev.on('contacts.update', (list) => {
             if (!isCurrent()) return;
-            try { sess.webChatHandle?.handleContacts?.(list); } catch (_) {}
+            try { sess.webChatHandle?.handleContacts?.(list, 'event'); } catch (_) {}
         });
 
         sock.ev.on('groups.upsert', (list) => {
             if (!isCurrent()) return;
-            try { sess.webChatHandle?.handleGroups?.(list); } catch (_) {}
+            try { sess.webChatHandle?.handleGroups?.(list, 'groups.upsert'); } catch (_) {}
         });
 
         sock.ev.on('groups.update', (list) => {
             if (!isCurrent()) return;
-            try { sess.webChatHandle?.handleGroups?.(list); } catch (_) {}
+            try { sess.webChatHandle?.handleGroups?.(list, 'groups.update'); } catch (_) {}
         });
 
-        sock.ev.on('presence.update', (upd) => {
+        sock.ev.on('group.member-tag.update', (update) => {
             if (!isCurrent()) return;
-            try { sess.webChatHandle?.handlePresenceUpdate?.(upd); } catch (_) {}
+            try { sess.webChatHandle?.handleMemberTagUpdate?.(update); } catch (_) {}
+        });
+
+        for (const evName of ['group.join-request', 'groups.join-request', 'group-join-request']) {
+            sock.ev.on(evName, (update) => {
+                if (!isCurrent()) return;
+                try {
+                    const items = Array.isArray(update) ? update : [update];
+                    for (const entry of items) {
+                        const gid = entry?.id || entry?.groupJid || entry?.groupId || entry?.jid || entry?.remoteJid;
+                        if (gid && String(gid).endsWith('@g.us')) {
+                            sess.webChatHandle?.invalidateJoinRequests?.(gid);
+                        }
+                    }
+                } catch (_) {}
+            });
+        }
+
+        sock.ev.on('presence.update', ({ id, presences } = {}) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handlePresenceUpdate?.(id, presences); } catch (_) {}
         });
 
         sock.ev.on('lid-mapping.update', (mapping) => {
@@ -382,14 +424,14 @@ function createSessionManager({ config, authStore, socketFactory, onSessionChang
             try { sess.webChatHandle?.handleLidMapping?.(mapping); } catch (_) {}
         });
 
-        sock.ev.on('blocklist.set', (ev) => {
+        sock.ev.on('blocklist.set', ({ blocklist } = {}) => {
             if (!isCurrent()) return;
-            try { sess.webChatHandle?.handleBlocklist?.(ev, 'set'); } catch (_) {}
+            try { sess.webChatHandle?.handleBlocklist?.(blocklist, 'set'); } catch (_) {}
         });
 
-        sock.ev.on('blocklist.update', (ev) => {
+        sock.ev.on('blocklist.update', ({ blocklist, type } = {}) => {
             if (!isCurrent()) return;
-            try { sess.webChatHandle?.handleBlocklist?.(ev, 'update'); } catch (_) {}
+            try { sess.webChatHandle?.handleBlocklist?.(blocklist, type === 'remove' ? 'remove' : 'add'); } catch (_) {}
         });
 
         sock.ev.on('call', (calls) => {
@@ -407,6 +449,19 @@ function createSessionManager({ config, authStore, socketFactory, onSessionChang
         sock.ws?.on?.('CB:call', (node) => {
             if (!isCurrent()) return;
             try { sess.webChatHandle?.handleRawCall?.(node); } catch (_) {}
+        });
+
+        sock.ws?.on?.('CB:notification,type:account_sync', (node) => {
+            if (!isCurrent()) return;
+            try {
+                const children = Array.isArray(node?.content) ? node.content : [];
+                const bl = children.find((c) => c?.tag === 'blocklist');
+                if (!bl) return;
+                const items = Array.isArray(bl.content) ? bl.content.filter((c) => c?.tag === 'item') : [];
+                if (items.length === 0 || children[0] !== bl) {
+                    Promise.resolve(sess.webChatHandle?.refreshBlocklist?.(sock, { force: true })).catch(() => {});
+                }
+            } catch (_) {}
         });
 
         sock.ws?.on?.('CB:notification,type:blocklist', () => {

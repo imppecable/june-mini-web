@@ -454,3 +454,125 @@ test('3. QR pairing promotion, Mini-Bot commands (.ping, .menu, .mode, .autostat
         fs.rmSync(dirCoord, { recursive: true, force: true });
     }
 });
+
+test('4. Persistent LID<->PN seeding, live incoming/outgoing call cards, no stale preview & presence/blocklist parity', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-calls-'));
+    const phone = '2349127747465';
+    const peerPn = '2347055334594@s.whatsapp.net';
+    const peerLid = '199887766554433@lid';
+
+    // Pre-seed Baileys' auth/lid-mapping file to simulate a panel restart with an existing session!
+    const authDir = path.join(tmpDir, 'sessions', phone, 'auth');
+    fs.mkdirSync(authDir, { recursive: true });
+    fs.writeFileSync(path.join(authDir, 'creds.json'), JSON.stringify({ registered: true, me: { id: `${phone}:1@s.whatsapp.net`, lid: '111222333444@lid' } }));
+    fs.writeFileSync(path.join(authDir, 'lid-mapping-199887766554433_reverse.json'), JSON.stringify('2347055334594'));
+
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir: tmpDir,
+        maxSessions: 10,
+        socketFactory: mock.factory,
+        silent: true,
+        bootSaved: true,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        srv.authStore.upsertUser(phone, 'calltest123');
+        const login = await reqJson(base, '/api/hub/login', {
+            method: 'POST',
+            body: { phone, password: 'calltest123' },
+        });
+        assert.equal(login.status, 200);
+        const cookie = login.cookie;
+
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock, 'saved session booted');
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, lid: '111222333444@lid', name: 'Israel' };
+        sock.authState.creds.me = sock.user;
+        sock.authState.creds.registered = true;
+        sock.ev.emit('connection.update', { connection: 'open' });
+
+        const t1 = Math.floor(Date.now() / 1000) - 600;
+        const t2 = Math.floor(Date.now() / 1000) - 300;
+        const t3 = Math.floor(Date.now() / 1000) - 60;
+        const t4 = Math.floor(Date.now() / 1000);
+
+        // Older message "Pele" + newer message "Call me" under PN
+        sock.ev.emit('messages.upsert', {
+            messages: [
+                { key: { id: 'M_PELE', remoteJid: peerPn, fromMe: false }, message: { conversation: 'Pele' }, messageTimestamp: t1, pushName: 'Brother Tosin' },
+                { key: { id: 'M_CALLME', remoteJid: peerPn, fromMe: false }, message: { conversation: 'Call me' }, messageTimestamp: t2, pushName: 'Brother Tosin' },
+            ],
+        });
+
+        // Outgoing unanswered voice call (green "Voice call · No answer" card!)
+        sock.ev.emit('call', [{
+            id: 'OUT_CALL_1',
+            chatId: peerLid,
+            from: `${phone}@s.whatsapp.net`,
+            status: 'offer',
+            isVideo: false,
+            date: new Date(t3 * 1000),
+        }]);
+        sock.ev.emit('call', [{
+            id: 'OUT_CALL_1',
+            chatId: peerLid,
+            from: `${phone}@s.whatsapp.net`,
+            status: 'timeout',
+            isVideo: false,
+            date: new Date(t3 * 1000),
+        }]);
+
+        // Live incoming missed voice call arriving ONLY under @lid (no callerPn!)
+        sock.ev.emit('call', [{
+            id: 'IN_CALL_2',
+            chatId: peerLid,
+            from: peerLid,
+            status: 'offer',
+            isVideo: false,
+            date: new Date(t4 * 1000),
+        }]);
+        sock.ev.emit('call', [{
+            id: 'IN_CALL_2',
+            chatId: peerLid,
+            from: peerLid,
+            status: 'terminate',
+            isVideo: false,
+            date: new Date(t4 * 1000),
+        }]);
+
+        // Preview-less chats.update (must NOT revert preview back to stale "Pele"!)
+        sock.ev.emit('chats.update', [{ id: peerLid, conversationTimestamp: t4 + 1 }]);
+
+        // Verify presence & blocklist event shapes work cleanly
+        sock.ev.emit('presence.update', { id: peerPn, presences: { [peerPn]: { lastKnownPresence: 'available' } } });
+        sock.ev.emit('blocklist.set', { blocklist: [] });
+
+        // 1. Inside Brother Tosin's PN chat, BOTH call cards appear!
+        const msgs = await reqJson(base, `/api/messages?jid=${encodeURIComponent(peerPn)}`, { cookie });
+        assert.equal(msgs.status, 200);
+        const callCards = (msgs.json.messages || []).filter((m) => m.callLog);
+        assert.equal(callCards.length, 2, 'both outgoing unanswered and incoming missed call cards appear inside PN chat');
+        assert.ok(callCards.some((m) => m.callLog.outcome === 'missed' && m.callLog.direction === 'incoming'));
+        assert.ok(callCards.some((m) => m.callLog.outcome === 'no answer' && m.callLog.direction === 'outgoing'));
+
+        // 2. Chat list shows ONE merged Brother Tosin row with "📞 Missed voice call" (never stale "Pele"!)
+        const chats = await reqJson(base, '/api/chats', { cookie });
+        assert.equal(chats.status, 200);
+        const tosinRows = (chats.json.chats || []).filter((c) => c.jid === peerPn || c.jid === peerLid);
+        assert.equal(tosinRows.length, 1, 'LID and PN merged into a single chat row');
+        assert.equal(tosinRows[0].jid, peerPn);
+        assert.ok(tosinRows[0].preview.includes('Missed voice call'), `chat preview shows missed call, got: ${tosinRows[0].preview}`);
+
+        // 3. Calls tab lists both calls under peerPn!
+        const calls = await reqJson(base, '/api/calls', { cookie });
+        assert.equal(calls.status, 200);
+        assert.ok((calls.json.calls || []).filter((c) => c.jid === peerPn).length >= 2);
+    } finally {
+        await srv.stop();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
