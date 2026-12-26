@@ -19,8 +19,110 @@ let callbacks = {
 
 // Keyed DOM cache for the active conversation — zero media flicker on updates!
 const rowNodes = new Map(); // key -> { row, sig, mediaKey }
+// Per-chat LRU cache so switching/reopening chats renders in 0ms with zero blank screen!
+const threadCache = new Map(); // jid -> cached /api/messages snapshot
+const THREAD_CACHE_MAX = 30;
 let activeAudio = null; // ensures only one voice note plays at once
 let unreadBelowCount = 0;
+
+function saveThreadCache(jid, snapshot) {
+  if (!jid || !snapshot) return;
+  if (threadCache.has(jid)) threadCache.delete(jid);
+  threadCache.set(jid, snapshot);
+  while (threadCache.size > THREAD_CACHE_MAX) {
+    threadCache.delete(threadCache.keys().next().value);
+  }
+}
+
+export function hydrateCachedThread(jid) {
+  const cached = threadCache.get(jid);
+  if (!cached) return false;
+  state.memory = cached.msgs.slice();
+  state.hasMore = !!cached.hasMore;
+  state.currentBlocked = !!cached.blocked;
+  state.currentIsBusiness = !!cached.isBusiness;
+  state.currentSuspended = !!cached.suspended;
+  state.groupAnnounce = !!cached.groupAnnounce;
+  state.groupAmAdmin = !!cached.groupAmAdmin;
+  state.groupParticipantsPreview = cached.groupParticipantsPreview || '';
+  state.groupCanSend = cached.groupCanSend;
+  state.pinnedMessage = cached.pinnedMessage || null;
+  state.pendingRequestsCount = cached.pendingRequestsCount || 0;
+  state.presence = cached.presence || null;
+  state.lastSeen = cached.lastSeen || null;
+  if (state.currentIsChannel && cached.channelInfo) {
+    if (cached.channelInfo.name) state.currentName = cached.channelInfo.name;
+    if (cached.channelInfo.subscribers > 0) state.channelSubscribers = cached.channelInfo.subscribers;
+    state.channelCanPost = !!cached.channelInfo.canPost;
+    state.readOnly = !state.channelCanPost;
+  }
+  renderPresence();
+  renderPinnedBanner();
+  renderJoinRequestsBanner();
+  callbacks.onComposerUpdate();
+  renderMessages(true);
+  return true;
+}
+
+export function renderThreadSkeleton() {
+  const box = $('messages');
+  if (!box || box.childNodes.length > 0) return;
+  const wrap = el('div', 'msg-skeleton-wrap');
+  for (const [me, w] of [[false, '56%'], [true, '42%'], [false, '68%']]) {
+    const r = el('div', 'msg-skeleton-row' + (me ? ' me' : ''));
+    const b = el('div', 'msg-skeleton-bubble');
+    b.style.width = w;
+    r.appendChild(b);
+    wrap.appendChild(r);
+  }
+  box.appendChild(wrap);
+}
+
+function applyOptimisticReaction(jid, msgId, emoji) {
+  if (!msgId || state.currentJid !== jid) return null;
+  const target = state.memory.find((x) => x.id === msgId) || state.history.find((x) => x.id === msgId);
+  if (!target) return null;
+  const prev = Array.isArray(target.reactions) ? target.reactions.map((r) => ({ ...r })) : [];
+  const next = prev.map((r) => ({ ...r }));
+  if (state.currentIsChannel) {
+    const mineIdx = next.findIndex((r) => r.byMe);
+    if (mineIdx >= 0) {
+      const prevEmo = next[mineIdx].emoji;
+      next[mineIdx].byMe = false;
+      next[mineIdx].count = Math.max(0, (Number(next[mineIdx].count) || 1) - 1);
+      if (next[mineIdx].count <= 0) next.splice(mineIdx, 1);
+      if (!emoji || emoji === prevEmo) {
+        target.reactions = next;
+        lastMemorySig = '';
+        renderMessages(false);
+        return () => { target.reactions = prev; lastMemorySig = ''; renderMessages(false); };
+      }
+    }
+    if (emoji) {
+      const idx = next.findIndex((r) => r.emoji === emoji);
+      if (idx >= 0) {
+        next[idx].count = (Number(next[idx].count) || 0) + 1;
+        next[idx].byMe = true;
+      } else {
+        next.push({ emoji, count: 1, byMe: true });
+      }
+    }
+  } else {
+    const myKey = state.myNumber || 'me';
+    const filtered = next.filter((r) => !r.fromMe && r.sender !== 'me' && (!state.myNumber || !String(r.sender || '').includes(myKey)));
+    if (emoji) {
+      filtered.push({ emoji, sender: 'me', fromMe: true, count: 1, byMe: true });
+    }
+    target.reactions = filtered;
+    lastMemorySig = '';
+    renderMessages(false);
+    return () => { target.reactions = prev; lastMemorySig = ''; renderMessages(false); };
+  }
+  target.reactions = next;
+  lastMemorySig = '';
+  renderMessages(false);
+  return () => { target.reactions = prev; lastMemorySig = ''; renderMessages(false); };
+}
 
 export function initMessages(cbs) {
   callbacks = { ...callbacks, ...cbs };
@@ -297,6 +399,23 @@ export async function loadMessages(force = false) {
     state.presence = r.presence || null;
     state.lastSeen = r.lastSeen || null;
 
+    saveThreadCache(jid, {
+      msgs,
+      hasMore: !!r.hasMore,
+      blocked,
+      isBusiness,
+      suspended,
+      groupAnnounce,
+      groupAmAdmin,
+      groupParticipantsPreview,
+      groupCanSend: r.groupAccess ? r.groupAccess.canSend !== false : state.groupCanSend,
+      pinnedMessage,
+      pendingRequestsCount,
+      channelInfo: r.channelInfo || null,
+      presence: r.presence || null,
+      lastSeen: r.lastSeen || null,
+    });
+
     renderPresence();
     renderPinnedBanner();
     renderJoinRequestsBanner();
@@ -506,7 +625,8 @@ export function renderMessages(scrollToBottomIfNear = true) {
   if (!box) return;
   box.classList.toggle('is-channel-thread', !!state.currentIsChannel);
 
-  const wasEmpty = box.children.length === 0;
+  const wasEmpty = box.children.length === 0 ||
+    (box.children.length === 1 && box.firstElementChild?.classList.contains('msg-skeleton-wrap'));
   const distFromBottom = box.scrollHeight - box.scrollTop - box.clientHeight;
   const nearBottom = wasEmpty || distFromBottom < 100;
   const prevScrollHeight = box.scrollHeight;
@@ -737,12 +857,16 @@ function buildMessageRow(m, cont) {
   const isStandaloneSticker = !!(
     m.media && m.media.kind === 'sticker' && !m.viewOnce && !m.text && !m.quoted && !m.forwarded && !m.deleted
   );
+  const isQuotedSticker = !!(
+    m.media && m.media.kind === 'sticker' && !m.viewOnce && !m.text && !m.deleted && !isStandaloneSticker
+  );
   const bubble = el(
     'div',
     'bubble' +
       (m.deleted ? ' deleted' : '') +
       (m.notice ? ' notice-msg' : '') +
-      (isStandaloneSticker ? ' sticker-bubble' : '')
+      (isStandaloneSticker ? ' sticker-bubble' : '') +
+      (isQuotedSticker ? ' quoted-sticker-bubble' : '')
   );
   attachSwipeReply(row, bubble, m);
 
@@ -1470,14 +1594,17 @@ function renderReactionsPopupContent() {
       row.append(emBadge, col);
       row.addEventListener('click', async () => {
         row.disabled = true;
+        const nextEmo = c.byMe ? '' : c.emoji;
+        const rollback = applyOptimisticReaction(rxModalState.jid, rxModalState.msgId, nextEmo);
         try {
-          await postJson('/api/react', { jid: rxModalState.jid, msgId: rxModalState.msgId, emoji: c.byMe ? '' : c.emoji });
+          await postJson('/api/react', { jid: rxModalState.jid, msgId: rxModalState.msgId, emoji: nextEmo });
           loadMessages(true);
           const updated = await api(`/api/reactions?jid=${encodeURIComponent(rxModalState.jid)}&msgId=${encodeURIComponent(rxModalState.msgId)}`);
           if (!updated?.total) { closeReactionsPopup(); return; }
           rxModalState.data = updated;
           renderReactionsPopupContent();
         } catch (err) {
+          rollback?.();
           row.disabled = false;
           toast(err?.message || 'Could not update reaction');
         }
@@ -2016,10 +2143,15 @@ function openMessageContext(m, bubble) {
         b.addEventListener('click', async (ev) => {
           ev.stopPropagation();
           closeMenus();
+          const jid = state.currentJid;
+          const rollback = applyOptimisticReaction(jid, m.id, emo);
           try {
-            await postJson('/api/react', { jid: state.currentJid, msgId: m.id, emoji: emo });
+            await postJson('/api/react', { jid, msgId: m.id, emoji: emo });
             loadMessages(true);
-          } catch (err) { toast(err.message || 'Reaction failed'); }
+          } catch (err) {
+            rollback?.();
+            toast(err.message || 'Reaction failed');
+          }
         });
         rxBar.appendChild(b);
       }

@@ -1276,16 +1276,71 @@
   background: rgba(0, 0, 0, 0.14);
 }
 
-.bubble:has(.msg-text) > .media-wrap {
+.bubble:has(.msg-text) > .media-wrap,
+.bubble:has(.quote-card) > .media-wrap {
   width: 100%;
 }
 
 .bubble:has(.msg-text) > .media-wrap .media-img:not(.sticker),
-.bubble:has(.msg-text) > .media-wrap .media-video {
+.bubble:has(.msg-text) > .media-wrap .media-video,
+.bubble:has(.quote-card) > .media-wrap .media-img:not(.sticker),
+.bubble:has(.quote-card) > .media-wrap .media-video {
   width: 100%;
   max-width: 100%;
   height: auto;
   max-height: 380px;
+}
+
+.bubble.quoted-sticker-bubble {
+  max-width: min(215px, 60vw);
+}
+
+.bubble.quoted-sticker-bubble > .media-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 4px 0 2px;
+  background: transparent;
+}
+
+.bubble.quoted-sticker-bubble .media-img.sticker {
+  max-width: 132px;
+  max-height: 132px;
+  margin: 0 auto;
+}
+
+/* Subtle WhatsApp shimmer skeleton for cold first-time chat opens (never blank screen) */
+.msg-skeleton-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px 8px;
+}
+
+.msg-skeleton-row {
+  display: flex;
+}
+
+.msg-skeleton-row.me {
+  justify-content: flex-end;
+}
+
+.msg-skeleton-bubble {
+  height: 44px;
+  border-radius: 12px;
+  background: linear-gradient(90deg, var(--bg-bubble-them) 25%, rgba(255, 255, 255, 0.06) 50%, var(--bg-bubble-them) 75%);
+  background-size: 200% 100%;
+  animation: juneShimmer 1.2s ease-in-out infinite;
+  opacity: 0.72;
+}
+
+.msg-skeleton-row.me .msg-skeleton-bubble {
+  background: linear-gradient(90deg, var(--bg-bubble-me) 25%, rgba(255, 255, 255, 0.09) 50%, var(--bg-bubble-me) 75%);
+  background-size: 200% 100%;
+}
+
+@keyframes juneShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
 }
 
 .media-img.sticker {

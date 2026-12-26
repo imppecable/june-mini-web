@@ -5,7 +5,7 @@ import { $, createAvatar, toast } from './dom.js';
 import { hydrateIcons, iconHtml } from './icons.js';
 import { state, getTheme, setTheme, isTouchDevice } from './state.js';
 import { initChatList, loadChats, renderChats, highlightActiveChat, loadUpdates, renderUpdates, loadCalls, renderCalls, applyLiveChatStatus } from './chatList.js';
-import { initMessages, loadMessages, renderMessages, renderPresence, resetThreadDom, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup, applyLiveStatusUpdate } from './messages.js';
+import { initMessages, loadMessages, renderMessages, renderPresence, resetThreadDom, hydrateCachedThread, renderThreadSkeleton, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup, applyLiveStatusUpdate } from './messages.js';
 import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
 import { initModals, openForwardModal, openInfoModal, openStatusViewer, closeNewChat, closeStatusViewer } from './modals.js';
 import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
@@ -34,16 +34,24 @@ async function loadStatus() {
 
     const dot = $('conn-dot');
     const txt = $('conn-text');
+    const phoneEl = $('conn-phone');
+    const meName = typeof s.meName === 'string' ? s.meName.trim() : '';
+    const phoneText = s.number ? '+' + s.number : '';
     if (dot) {
       dot.className = 'conn-dot ' + (loggedOut ? 'offline' : (state.connected ? 'online' : ''));
     }
     if (txt) {
       if (loggedOut) txt.textContent = 'Logged out';
       else if (state.connected && isSyncing) txt.textContent = 'Syncing chats…';
-      else if (state.connected) txt.textContent = s.number ? '+' + s.number : 'Connected';
+      else if (state.connected) txt.textContent = meName || phoneText || 'Connected';
       else if (state.botState === 'connecting') txt.textContent = 'Connecting…';
       else if (state.botState === 'disconnected') txt.textContent = 'Offline';
       else txt.textContent = String(state.botState || 'Connecting…');
+    }
+    if (phoneEl) {
+      const showPhone = state.connected && !loggedOut && !isSyncing && Boolean(meName && phoneText);
+      phoneEl.hidden = !showPhone;
+      if (showPhone) phoneEl.textContent = phoneText;
     }
     updateComposerState();
 
@@ -106,13 +114,16 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
     state.currentName = name || jid.split('@')[0];
     state.currentIsGroup = !!isGroup;
     state.currentIsChannel = String(jid).endsWith('@newsletter');
-    state.channelCanPost = false;
-    state.channelSubscribers = 0;
+    const chanSummary = state.currentIsChannel
+      ? (state.updates?.channels || []).find((c) => c.jid === jid)
+      : null;
+    state.channelCanPost = !!chanSummary?.canPost;
+    state.channelSubscribers = Number(chanSummary?.subscribers) || 0;
     const chatSummary = state.chats.find((c) => c.jid === jid);
     state.currentBlocked = !!chatSummary?.blocked;
     state.currentIsBusiness = !!chatSummary?.isBusiness;
     state.currentSuspended = !!chatSummary?.suspended;
-    state.readOnly = state.currentIsChannel;
+    state.readOnly = state.currentIsChannel && !state.channelCanPost;
     state.historyGen++;
     state.groupCanSend = null;
     state.groupAnnounce = false;
@@ -154,8 +165,17 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
   avWrap.appendChild(headAv);
   syncHeadStatusRing();
 
-  renderPresence();
-  updateComposerState();
+  // Instant 0ms render from LRU cache (or subtle shimmer skeleton on cold first open — never blank!)
+  if (switching) {
+    if (!hydrateCachedThread(jid)) {
+      renderPresence();
+      updateComposerState();
+      renderThreadSkeleton();
+    }
+  } else {
+    renderPresence();
+    updateComposerState();
+  }
   highlightActiveChat();
 
   // Push mobile browser history state so hardware/gesture Back returns to chat list
@@ -266,11 +286,11 @@ function closeChat(fromPopState = false) {
   }
 }
 
-/* ── Tabs (Chats / Updates / Calls) ─────────────────────────────────────── */
+/* ── Tabs (June Chat / Updates / Calls) ─────────────────────────────────── */
 function setTab(tab) {
   state.tab = tab;
-  const titles = { chats: 'Chats', updates: 'Updates', calls: 'Calls' };
-  $('side-title').textContent = titles[tab] || 'Chats';
+  const titles = { chats: 'June Chat', updates: 'Updates', calls: 'Calls' };
+  $('side-title').textContent = titles[tab] || 'June Chat';
 
   for (const id of ['tab-chats', 'tab-updates', 'tab-calls']) {
     const btn = $(id);
@@ -456,14 +476,31 @@ setInterval(() => {
   if (!state.sseConnected || state.pending.length > 0) loadMessages();
 }, 2500);
 
+let lastResumeAt = 0;
+function triggerResumeSync(forceSse = true) {
+  if (document.hidden) return;
+  const now = Date.now();
+  if (now - lastResumeAt < 600) return;
+  lastResumeAt = now;
+  if (forceSse) sse.reconnect();
+  loadStatus();
+  loadChats(true);
+  loadUpdates();
+  if (state.tab === 'calls') loadCalls();
+  if (state.currentJid) loadMessages(true);
+}
+
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) {
-    loadStatus();
-    loadChats();
-    loadUpdates();
-    if (state.tab === 'calls') loadCalls();
-    if (state.currentJid) loadMessages();
-  }
+  if (!document.hidden) triggerResumeSync(true);
+});
+window.addEventListener('pageshow', (ev) => {
+  if (ev.persisted || !document.hidden) triggerResumeSync(true);
+});
+window.addEventListener('focus', () => {
+  triggerResumeSync(false);
+});
+window.addEventListener('online', () => {
+  triggerResumeSync(true);
 });
 
 // Initial boot

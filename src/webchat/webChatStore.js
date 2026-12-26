@@ -116,6 +116,16 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             ts         INTEGER NOT NULL,
             expires_ts INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS webchat_channels (
+            chat_jid    TEXT PRIMARY KEY,
+            name        TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            picture_url TEXT NOT NULL DEFAULT '',
+            subscribers INTEGER NOT NULL DEFAULT 0,
+            role        TEXT NOT NULL DEFAULT '',
+            can_post    INTEGER NOT NULL DEFAULT 0,
+            updated_ts  INTEGER NOT NULL DEFAULT 0
+        );
     `);
     // Reaction rows and silent-control "· Unsupported message ·" rows written by earlier builds
     // show up as ghost bubbles that do not exist on WhatsApp. Remove them.
@@ -1491,6 +1501,72 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         try { if (typeof db.flush === 'function') db.flush(); else db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch (_) {}
     }
 
+    function getChannelMeta(jid) {
+        if (!jid) return null;
+        try {
+            const r = db.prepare(
+                `SELECT chat_jid, name, description, picture_url, subscribers, role, can_post, updated_ts
+                   FROM webchat_channels WHERE chat_jid = ?`
+            ).get(String(jid));
+            if (!r) return null;
+            return {
+                jid: r.chat_jid,
+                name: r.name || '',
+                description: r.description || '',
+                pictureUrl: r.picture_url || '',
+                subscribers: Number(r.subscribers) || 0,
+                role: r.role || '',
+                canPost: !!r.can_post,
+                ts: Number(r.updated_ts) || 0,
+            };
+        } catch (_) { return null; }
+    }
+
+    function setChannelMeta(jid, meta) {
+        if (!jid || !meta) return;
+        try {
+            db.prepare(
+                `INSERT INTO webchat_channels (chat_jid, name, description, picture_url, subscribers, role, can_post, updated_ts)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(chat_jid) DO UPDATE SET
+                   name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE name END,
+                   description = CASE WHEN excluded.description <> '' THEN excluded.description ELSE description END,
+                   picture_url = CASE WHEN excluded.picture_url <> '' THEN excluded.picture_url ELSE picture_url END,
+                   subscribers = CASE WHEN excluded.subscribers > 0 THEN excluded.subscribers ELSE subscribers END,
+                   role = CASE WHEN excluded.role <> '' THEN excluded.role ELSE role END,
+                   can_post = CASE WHEN excluded.role <> '' THEN excluded.can_post ELSE can_post END,
+                   updated_ts = excluded.updated_ts`
+            ).run(
+                String(jid),
+                String(meta.name || ''),
+                String(meta.description || ''),
+                String(meta.pictureUrl || ''),
+                Math.max(0, Number(meta.subscribers) || 0),
+                String(meta.role || ''),
+                meta.canPost ? 1 : 0,
+                Number(meta.ts) || Date.now()
+            );
+        } catch (_) {}
+    }
+
+    function listChannelMetas() {
+        try {
+            return db.prepare(
+                `SELECT chat_jid, name, description, picture_url, subscribers, role, can_post, updated_ts
+                   FROM webchat_channels`
+            ).all().map((r) => ({
+                jid: r.chat_jid,
+                name: r.name || '',
+                description: r.description || '',
+                pictureUrl: r.picture_url || '',
+                subscribers: Number(r.subscribers) || 0,
+                role: r.role || '',
+                canPost: !!r.can_post,
+                ts: Number(r.updated_ts) || 0,
+            }));
+        } catch (_) { return []; }
+    }
+
     function close() {
         flush();
         try { db.close(); } catch (_) {}
@@ -1510,6 +1586,9 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         statusItems,
         countStatusesSince,
         channelList,
+        getChannelMeta,
+        setChannelMeta,
+        listChannelMetas,
         countSince,
         senderName,
         phonebookName,

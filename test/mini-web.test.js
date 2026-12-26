@@ -1623,5 +1623,150 @@ test('9. Pure-HTTPS GitHub Updater (NO .git / Pterodactyl zip mode): blob SHA-1 
     }
 });
 
+test('10. Status ghost-row filtering & LID dedup (exact count) + persistent SQLite channelMeta (canPost)', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-10-'));
+    const mock = createMockSocketFactory();
+    const phone = '2348088899900';
+    const wifeyPn = '2348122233344@s.whatsapp.net';
+    const wifeyLid = '188776655443322@lid';
+    const chanJid = '120363999000111222@newsletter';
+
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        socketFactory: mock.factory,
+        silent: true,
+        bootSaved: false,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'status-chan-pass' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'June Owner' };
+        sock.authState.creds.me = sock.user;
+        sock.authState.creds.registered = true;
+        sock.newsletterMetadata = async () => ({
+            id: chanJid,
+            thread_metadata: { name: { text: 'June Official' }, subscribers_count: 9120 },
+            viewer_metadata: { role: 'OWNER' },
+        });
+        sock.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 60));
+
+        // Link Wifey's LID <-> PN
+        sock.ev.emit('contacts.upsert', [{ id: wifeyPn, lid: wifeyLid, name: 'Wifey' }]);
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        // Emit 2 REAL statuses + 1 decryption stub + 1 unsupported protocol frame + 1 LID echo duplicate!
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [
+                {
+                    key: { remoteJid: 'status@broadcast', id: 'ST_REAL_1', participant: wifeyPn, fromMe: false },
+                    messageTimestamp: nowSec - 600,
+                    pushName: 'Wifey',
+                    message: { conversation: 'Morning vibes!' },
+                },
+                {
+                    // Duplicate LID echo of ST_REAL_1 within 1 second -> MUST collapse!
+                    key: { remoteJid: 'status@broadcast', id: 'ST_DUP_LID_1', participant: wifeyLid, fromMe: false },
+                    messageTimestamp: nowSec - 599,
+                    pushName: 'Wifey',
+                    message: { conversation: 'Morning vibes!' },
+                },
+                {
+                    // CIPHERTEXT decryption stub -> MUST NOT enter status count!
+                    key: { remoteJid: 'status@broadcast', id: 'ST_GHOST_STUB', participant: wifeyPn, fromMe: false },
+                    messageTimestamp: nowSec - 400,
+                    messageStubType: 2,
+                },
+                {
+                    // Unsupported non-content frame -> MUST NOT enter status count!
+                    key: { remoteJid: 'status@broadcast', id: 'ST_GHOST_UNSUP', participant: wifeyPn, fromMe: false },
+                    messageTimestamp: nowSec - 300,
+                    message: { statusNotificationMessage: { type: 1 } },
+                },
+                {
+                    // Second REAL status (image media)
+                    key: { remoteJid: 'status@broadcast', id: 'ST_REAL_2', participant: wifeyLid, fromMe: false },
+                    messageTimestamp: nowSec - 120,
+                    pushName: 'Wifey',
+                    message: { imageMessage: { mimetype: 'image/jpeg', caption: 'Dinner time' } },
+                },
+            ],
+        });
+
+        // Also seed a legacy ghost row directly in SQLite (simulating pre-upgrade DB!)
+        const inst = srv.sessionManager.getSession(phone);
+        inst.chatStore.logMessage({
+            chatJid: 'status@broadcast',
+            id: 'ST_LEGACY_GHOST',
+            ts: (nowSec - 200) * 1000,
+            fromMe: false,
+            sender: wifeyPn,
+            pushName: 'Wifey',
+            text: '· Unsupported message ·',
+        });
+
+        // Also seed a channel post so /api/updates sees the channel
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { remoteJid: chanJid, id: 'CH_POST_1', fromMe: true },
+                messageTimestamp: nowSec - 60,
+                message: { conversation: 'Welcome to June Chat!' },
+            }],
+        });
+
+        // Fetch /api/messages once to populate channelMeta into SQLite
+        const m1 = await reqJson(base, `/api/messages?jid=${encodeURIComponent(chanJid)}`, { cookie });
+        assert.equal(m1.status, 200);
+        assert.equal(m1.json.channelInfo?.canPost, true);
+        assert.equal(m1.json.channelInfo?.subscribers, 9120);
+
+        // Verify persisted SQLite channelMeta row exists directly in store
+        const dbChan = inst.chatStore.getChannelMeta(chanJid);
+        assert.ok(dbChan, 'channelMeta persisted to webchat_channels SQLite table');
+        assert.equal(dbChan.canPost, true);
+        assert.equal(dbChan.role, 'OWNER');
+        assert.equal(dbChan.subscribers, 9120);
+        assert.equal(dbChan.name, 'June Official');
+
+        // Verify /api/updates reports EXACTLY 2 statuses for Wifey (not 5 or 6!) + instant canPost on channel
+        const upd = await reqJson(base, '/api/updates', { cookie });
+        assert.equal(upd.status, 200);
+        assert.equal(upd.json.statuses.length, 1);
+        assert.equal(upd.json.statuses[0].count, 2, 'Ghost stubs, legacy unsupported rows, and LID dupes filtered out');
+        assert.equal(upd.json.statuses[0].unread, 2);
+
+        const st = await reqJson(base, `/api/updates/status?sender=${encodeURIComponent(wifeyPn)}`, { cookie });
+        assert.equal(st.status, 200);
+        assert.equal(st.json.items.length, 2, 'Status viewer shows exact 2 real bars matching main WhatsApp');
+
+        const chRow = upd.json.channels.find((c) => c.jid === chanJid);
+        assert.ok(chRow);
+        assert.equal(chRow.canPost, true, '/api/updates exposes persisted canPost immediately');
+        assert.equal(chRow.subscribers, 9120);
+
+        // Verify /api/status returns user real name (meName) + phone number for June Chat header branding
+        const stInfo = await reqJson(base, '/api/status', { cookie });
+        assert.equal(stInfo.json.meName, 'June Owner');
+        assert.equal(stInfo.json.number, phone);
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+
 
 

@@ -113,9 +113,8 @@
 }
 
 .side-header {
-  height: var(--header-h);
   min-height: var(--header-h);
-  padding: 0 16px;
+  padding: 6px 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -134,15 +133,26 @@
 #side-title {
   font-size: 1.32rem;
   font-weight: 700;
-  line-height: 1.15;
-  letter-spacing: -0.01em;
+  line-height: 1.12;
+  letter-spacing: -0.015em;
 }
 
 .side-status {
-  font-size: 0.72rem;
+  font-size: 0.78rem;
+  font-weight: 500;
   color: var(--text-secondary);
-  line-height: 1.25;
-  height: 16px;
+  line-height: 1.2;
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.side-phone {
+  font-size: 0.67rem;
+  color: var(--text-muted, var(--text-secondary));
+  opacity: 0.78;
+  line-height: 1.2;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

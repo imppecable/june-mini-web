@@ -103,7 +103,7 @@ const MEDIA_PREFIX_RULES = [
   { re: /^📞\s*/u, kind: 'call', fallback: 'Voice call' },
   { re: /^🖼️\s*(Photo|Album)(?::\s*)?/u, kind: 'image', fallback: 'Photo' },
   { re: /^🎬\s*(Video note|Video)(?::\s*)?/u, kind: 'video', fallback: 'Video' },
-  { re: /^🎵\s*Audio(?::\s*)?/u, kind: 'audio', fallback: 'Audio' },
+  { re: /^🎵\s*(Voice message|Audio)(?::\s*)?/u, kind: 'audio', fallback: 'Audio' },
   { re: /^🩹\s*Sticker(?::\s*)?/u, kind: 'sticker', fallback: 'Sticker' },
   { re: /^📄\s*Document(?::\s*)?/u, kind: 'document', fallback: 'Document' },
   { re: /^📍\s*(Live location|Location)(?::\s*)?/u, kind: 'location', fallback: 'Location' },
@@ -120,6 +120,7 @@ const MEDIA_ICON_MAP = {
   audio: 'mediaAudio',
   ptt: 'mediaVoice',
   sticker: 'mediaSticker',
+  link: 'mediaLink',
   document: 'mediaDoc',
   location: 'mediaLocation',
   contact: 'mediaContact',
@@ -127,6 +128,18 @@ const MEDIA_ICON_MAP = {
   joinRequest: 'userPlus',
   suspended: 'block',
 };
+
+const PREVIEW_URL_RE = /(?:^|\s)(?:https?:\/\/|www\.)\S+/i;
+
+function cleanPreviewText(s) {
+  return String(s || '')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\*([^*\n]+)\*/g, '$1')
+    .replace(/(^|\s)_([^_\n]+)_(?=\s|$)/g, '$1$2')
+    .replace(/~([^~\n]+)~/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 function formatPreviewForRow(c) {
   if (c.blocked) {
@@ -150,8 +163,11 @@ function formatPreviewForRow(c) {
     if (!kind && !c.lastFromMe && /requested to join\.?$/i.test(text)) {
       kind = 'joinRequest';
     }
+    if (!kind && PREVIEW_URL_RE.test(text)) {
+      kind = 'link';
+    }
   }
-  return { text, icon: kind ? (MEDIA_ICON_MAP[kind] || '') : '', italic: false };
+  return { text: cleanPreviewText(text), icon: kind ? (MEDIA_ICON_MAP[kind] || '') : '', italic: false };
 }
 
 function patchTick(tickEl, c) {
@@ -281,10 +297,32 @@ function closeSwipe(wrap) {
 }
 
 async function doChatAction(c, action) {
+  const target = state.chats.find((x) => x.jid === c.jid) || c;
+  const snapshot = {
+    archived: target.archived,
+    pinned: target.pinned,
+    unread: target.unread,
+    favorite: target.favorite,
+  };
+  // 0ms Optimistic UI update so archive/pin/unread/favorite feel instantaneous!
+  if (action === 'archive') target.archived = true;
+  else if (action === 'unarchive') target.archived = false;
+  else if (action === 'pin') target.pinned = true;
+  else if (action === 'unpin') target.pinned = false;
+  else if (action === 'markRead') target.unread = 0;
+  else if (action === 'markUnread') target.unread = Math.max(1, Number(target.unread) || 0);
+  else if (action === 'favorite') target.favorite = true;
+  else if (action === 'unfavorite') target.favorite = false;
+  lastChatsSig = '';
+  renderChats();
+
   try {
     await postJson('/api/chat/action', { jid: c.jid, action });
-    await loadChats(true);
+    loadChats(true);
   } catch (err) {
+    Object.assign(target, snapshot);
+    lastChatsSig = '';
+    renderChats();
     toast(err.message || 'Action failed');
   }
 }
@@ -628,7 +666,8 @@ export async function loadUpdates() {
   try {
     const r = await api('/api/updates');
     state.updates = r;
-    const unreadStatuses = (r.statuses || []).reduce((n, s) => n + (s.unread || 0), 0);
+    // Count contacts with unviewed status updates (never sum raw status slides like 46/48).
+    const unreadStatuses = (r.statuses || []).filter((s) => (s.unread || 0) > 0).length;
     const badge = $('updates-badge');
     if (badge) {
       badge.hidden = unreadStatuses <= 0;
@@ -653,7 +692,7 @@ export function renderUpdates(force = false) {
   const sig = JSON.stringify([
     state.currentJid || '',
     (data.statuses || []).map((s) => [s.sender, s.name, s.unread, s.lastTs, s.count]),
-    (data.channels || []).map((c) => [c.jid, c.name, c.lastTs, c.preview, c.unread]),
+    (data.channels || []).map((c) => [c.jid, c.name, c.lastTs, c.preview, c.unread, c.canPost]),
   ]);
   if (!force && sig === lastUpdatesSig && box.childNodes.length > 0) {
     return; // Nothing changed — zero flicker and zero scroll jump!
@@ -686,13 +725,33 @@ export function renderUpdates(force = false) {
     box.appendChild(el('div', 'list-empty', 'No WhatsApp channels seen yet.'));
   } else {
     for (const ch of channels) {
-      const row = el('div', 'chat-item' + (ch.jid === state.currentJid ? ' active' : ''));
+      const unread = Number(ch.unread) || 0;
+      const row = el(
+        'div',
+        'chat-item' + (ch.jid === state.currentJid ? ' active' : '') + (unread > 0 ? ' has-unread' : '')
+      );
       const av = createAvatar(ch.jid, ch.name || ch.jid.split('@')[0]);
       const col = el('div', 'chat-col');
       const r1 = el('div', 'chat-row1');
-      r1.append(el('span', 'chat-name', ch.name || ch.jid.split('@')[0]), el('span', 'chat-time', fmtChatTime(ch.lastTs)));
+      r1.append(
+        el('span', 'chat-name', ch.name || ch.jid.split('@')[0]),
+        el('span', 'chat-time', fmtChatTime(ch.lastTs))
+      );
       const r2 = el('div', 'chat-row2');
-      r2.appendChild(el('span', 'chat-preview', ch.preview || ''));
+      const prevEl = el('span', 'chat-preview');
+      const pv = formatPreviewForRow(ch);
+      if (pv.icon) {
+        const ico = el('span', 'chat-media-ico');
+        ico.innerHTML = iconHtml(pv.icon);
+        prevEl.appendChild(ico);
+      }
+      prevEl.appendChild(el('span', 'chat-preview-txt', pv.text || ''));
+      r2.appendChild(prevEl);
+      if (unread > 0) {
+        const badges = el('span', 'chat-badges');
+        badges.appendChild(el('span', 'unread-pill', unread > 99 ? '99+' : String(unread)));
+        r2.appendChild(badges);
+      }
       col.append(r1, r2);
       row.append(av, col);
       row.addEventListener('click', () => callbacks.onOpenChat(ch.jid, ch.name, false));
