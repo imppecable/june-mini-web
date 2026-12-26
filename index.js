@@ -2,6 +2,31 @@
 
 require('dotenv').config();
 
+// Silence noisy libsignal stdout lines (Closing session / prekey bundle / SessionEntry)
+// that otherwise flood multi-session worker logs when 25-100+ users run simultaneously.
+if (!global.__juneMiniLogFilterInstalled && process.env.DEBUG_SIGNAL !== '1') {
+    global.__juneMiniLogFilterInstalled = true;
+    const SIGNAL_NOISE_RE = /^(Closing (?:stale )?open session|Closing session:|Closing session\b|Opening session:|SessionEntry\s*\{|Removing old closed session|Migrating session|Decrypted message with closed session|Failed to decrypt message with any known session)/i;
+    const isSignalNoise = (val) => {
+        const s = (Buffer.isBuffer(val) ? val.toString('utf8') : String(val || '')).trim();
+        return s.length > 0 && SIGNAL_NOISE_RE.test(s);
+    };
+    const origLog = console.log;
+    console.log = function filteredLog(first, ...rest) {
+        if (isSignalNoise(first)) return;
+        return origLog.call(this, first, ...rest);
+    };
+    const origStdoutWrite = process.stdout.write.bind(process.stdout);
+    process.stdout.write = function filteredStdout(chunk, encoding, cb) {
+        if (isSignalNoise(chunk)) {
+            const done = typeof encoding === 'function' ? encoding : cb;
+            if (typeof done === 'function') done();
+            return true;
+        }
+        return origStdoutWrite(chunk, encoding, cb);
+    };
+}
+
 const fs = require('fs');
 const path = require('path');
 const http = require('http');

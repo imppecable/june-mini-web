@@ -5429,8 +5429,8 @@ function attachChatUI(app, deps) {
                     persisted++;
                 }
             }
-            // Counts only (no chat IDs) so the log shows whether WhatsApp sends archive flags.
-            console.log(`[webchat] ${source || 'chats'} event: ${items.length} chats, ${persisted} synced, ${flagged} with archive flag, ${archived} archived`);
+            // Counts only (no chat IDs) routed through injectable logger (silent in multi-tenant worker).
+            log(`[webchat] ${source || 'chats'} event: ${items.length} chats, ${persisted} synced, ${flagged} with archive flag, ${archived} archived`);
             if (items.length) emitEvent('chats', { count: items.length });
         } catch (_) {}
     }
@@ -5473,7 +5473,7 @@ function attachChatUI(app, deps) {
                 }
             }
             if (rep && (rep.removedCalls || rep.removedSelfMsgs || rep.backfilledCalls)) {
-                console.log(`[webchat] Call history repair: removed ${rep.removedCalls} self calls, ${rep.removedSelfMsgs} self-chat call rows, backfilled ${rep.backfilledCalls} historical calls`);
+                log(`[webchat] Call history repair: removed ${rep.removedCalls} self calls, ${rep.removedSelfMsgs} self-chat call rows, backfilled ${rep.backfilledCalls} historical calls`);
             }
         } catch (_) {}
     }

@@ -214,7 +214,7 @@ function createMiniBot({ phone, config, authStore, store, getSock, getConnectedA
                 return;
             }
 
-            if (cmd === 'alive') {
+            if (cmd === 'alive' || cmd === 'up' || cmd === 'uptime') {
                 const memMB = Math.round(process.memoryUsage().rss / 1024 / 1024);
                 await reply(
                     `⚡ *${config.brandName}* is online!\n` +
@@ -228,7 +228,8 @@ function createMiniBot({ phone, config, authStore, store, getSock, getConnectedA
             }
 
             if (cmd === 'web') {
-                const url = config.publicUrl ? `${config.publicUrl}/login` : 'Open your June Mini Web URL and log in with your number & password.';
+                const base = config.publicUrl || config.coordinatorUrl || '';
+                const url = base ? `${base}/login` : 'Open your June Mini Web URL and log in with your number & password.';
                 await reply(`🌐 *Your June Web Dashboard*\n${url}\n\nLog in with:\n• *Number:* ${phone}\n• *Password:* the password you chose while pairing`);
                 return;
             }

@@ -34,6 +34,23 @@ async function resolveWaVersion() {
     return [2, 3000, 1025190524];
 }
 
+function createRetryCounterCache(maxEntries = 300) {
+    const map = new Map();
+    return {
+        get: (key) => map.get(key),
+        set: (key, val) => {
+            if (map.has(key)) map.delete(key);
+            map.set(key, val);
+            if (map.size > maxEntries) {
+                const oldest = map.keys().next().value;
+                if (oldest !== undefined) map.delete(oldest);
+            }
+        },
+        del: (key) => { map.delete(key); },
+        flushAll: () => { map.clear(); },
+    };
+}
+
 function defaultSocketFactory() {
     const {
         default: makeWASocket,
@@ -46,7 +63,9 @@ function defaultSocketFactory() {
         fs.mkdirSync(authDir, { recursive: true });
         const { state, saveCreds } = await useMultiFileAuthState(authDir);
         const version = await resolveWaVersion();
+        const msgRetryCounterCache = createRetryCounterCache(300);
         const sock = makeWASocket({
+            waVersion: version,
             version,
             logger: SILENT_LOGGER,
             printQRInTerminal: false,
@@ -57,7 +76,12 @@ function defaultSocketFactory() {
             },
             markOnlineOnConnect: false,
             syncFullHistory: true,
+            shouldSyncHistoryMessage: (hist) => hist?.syncType !== 2,
             generateHighQualityLinkPreview: false,
+            msgRetryCounterCache,
+            defaultQueryTimeoutMs: 60000,
+            connectTimeoutMs: 60000,
+            keepAliveIntervalMs: 10000,
             getMessage: async (key) => store?.loadMessage?.(key)?.message || undefined,
         });
         return { sock, state, saveCreds };
@@ -211,17 +235,24 @@ function createSessionManager({ config, authStore, socketFactory, onSessionChang
 
                 if (isFreshPair && !sess.welcomeSent) {
                     sess.welcomeSent = true;
-                    const selfJid = `${sess.phone}@s.whatsapp.net`;
-                    const loginUrl = config.publicUrl ? `${config.publicUrl}/login` : '/login';
-                    const prefix = authStore.getUser(sess.phone)?.botSettings?.prefix || config.botPrefix || '.';
-                    sock.sendMessage(selfJid, {
-                        text:
-                            `✅ *Connected to ${config.brandName}!*\n\n` +
-                            `• *June Web:* ${loginUrl}\n` +
-                            `• *Login Number:* ${sess.phone}\n` +
-                            `• *Bot Menu:* type *${prefix}menu*\n` +
-                            `• *Node:* ${config.nodeId}`,
-                    }).catch(() => {});
+                    // Wait 5s after fresh device link so primary phone finishes Signal prekey sync
+                    // before receiving the welcome message (prevents "Waiting for this message").
+                    setTimeout(() => {
+                        if (!isCurrent()) return;
+                        const rawSelf = String(sock.user?.id || `${sess.phone}@s.whatsapp.net`).replace(/:[0-9]+(?=@)/, '');
+                        const selfJid = rawSelf.includes('@') ? rawSelf : `${sess.phone}@s.whatsapp.net`;
+                        const base = config.publicUrl || config.coordinatorUrl || '';
+                        const loginUrl = base ? `${base}/login` : '/login';
+                        const prefix = authStore.getUser(sess.phone)?.botSettings?.prefix || config.botPrefix || '.';
+                        sock.sendMessage(selfJid, {
+                            text:
+                                `✅ *Connected to ${config.brandName}!*\n\n` +
+                                `• *June Web:* ${loginUrl}\n` +
+                                `• *Login Number:* ${sess.phone}\n` +
+                                `• *Bot Menu:* type *${prefix}menu*\n` +
+                                `• *Node:* ${config.nodeId}`,
+                        }).catch(() => {});
+                    }, 5000).unref?.();
                 }
 
                 // Hydrate groups/contacts/blocklist softly in background.
@@ -411,6 +442,22 @@ function createSessionManager({ config, authStore, socketFactory, onSessionChang
             authDir: paths.authDir,
             store: sess.store,
         });
+        // Cache every outgoing message in sess.store so Baileys getMessage(key) can
+        // immediately fulfill WhatsApp Signal decryption retry receipts (prevents
+        // "Waiting for this message. This may take a while." on the primary phone).
+        if (sock && typeof sock.sendMessage === 'function' && !sock.__juneWrappedSend) {
+            const origSend = sock.sendMessage.bind(sock);
+            sock.sendMessage = async function wrappedSendMessage(jid, content, options) {
+                const sent = await origSend(jid, content, options);
+                try {
+                    if (sent?.key?.id) {
+                        sess.store?.storeMessage?.(sent.key.remoteJid || jid, sent);
+                    }
+                } catch (_) {}
+                return sent;
+            };
+            sock.__juneWrappedSend = true;
+        }
         sess.sock = sock;
         wireSocketEvents(sess, sock, saveCreds, { isFreshPair });
         return { sock, state, saveCreds };
