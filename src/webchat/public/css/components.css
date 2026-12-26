@@ -519,13 +519,29 @@
 
 .chat-media-ico.is-missed-call { color: var(--danger); }
 
-/* In-chat WhatsApp-style Call Log Card */
+/* In-chat WhatsApp-style Call Log Card (compact pill shape, inline time, zero ticks) */
+.bubble.call-bubble {
+  padding: 9px 11px 9px 10px;
+  border-radius: 13px;
+  min-width: 212px;
+  max-width: min(260px, 72vw);
+}
+
+.msg-row.me .bubble.call-bubble {
+  border-top-right-radius: 3px;
+}
+
+.msg-row.them .bubble.call-bubble {
+  border-top-left-radius: 3px;
+}
+
 .call-log-card {
   display: flex;
   align-items: center;
-  gap: 12px;
-  min-width: 210px;
-  padding: 4px 4px 2px 2px;
+  gap: 11px;
+  min-width: 0;
+  width: 100%;
+  padding: 0;
 }
 
 .call-card-ico {
@@ -536,27 +552,39 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(0, 168, 132, 0.14);
-  color: var(--accent);
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--text-primary);
 }
 
-.call-card-ico.is-missed {
-  background: rgba(241, 92, 109, 0.15);
-  color: var(--danger);
+[data-theme="light"] .call-card-ico {
+  background: rgba(11, 20, 26, 0.07);
+  color: var(--text-primary);
 }
 
 .msg-row.me .call-card-ico:not(.is-missed) {
-  background: rgba(255, 255, 255, 0.16);
-  color: #e9edef;
+  background: rgba(0, 0, 0, 0.22);
+  color: rgba(233, 237, 239, 0.92);
 }
 
 [data-theme="light"] .msg-row.me .call-card-ico:not(.is-missed) {
-  background: rgba(0, 128, 105, 0.14);
-  color: #008069;
+  background: rgba(0, 0, 0, 0.08);
+  color: #111b21;
+}
+
+.call-card-ico.is-missed {
+  background: rgba(241, 92, 109, 0.16);
+  color: var(--danger);
 }
 
 .call-card-ico.is-ringing {
+  background: rgba(0, 168, 132, 0.18);
+  color: var(--accent);
   animation: callRingPulse 1.35s ease-in-out infinite;
+}
+
+.msg-row.me .call-card-ico.is-ringing {
+  background: rgba(0, 0, 0, 0.22);
+  color: #e9edef;
 }
 
 @keyframes callRingPulse {
@@ -567,21 +595,57 @@
 .call-card-col {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
   min-width: 0;
   gap: 2px;
 }
 
 .call-card-title {
-  font-size: 0.93rem;
+  font-size: 0.91rem;
   font-weight: 600;
   color: var(--text-primary);
-  line-height: 1.25;
+  line-height: 1.22;
+}
+
+.call-card-sub-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+  min-width: 0;
 }
 
 .call-card-sub {
   font-size: 0.79rem;
   color: var(--text-secondary);
-  line-height: 1.25;
+  line-height: 1.22;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.msg-row.me .call-card-sub {
+  color: rgba(233, 237, 239, 0.76);
+}
+
+[data-theme="light"] .msg-row.me .call-card-sub {
+  color: var(--text-secondary);
+}
+
+.call-card-time {
+  flex: none;
+  font-size: 0.68rem;
+  color: var(--text-muted);
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.msg-row.me .call-card-time {
+  color: rgba(233, 237, 239, 0.68);
+}
+
+[data-theme="light"] .msg-row.me .call-card-time {
+  color: var(--text-muted);
 }
 
 /* ── Notices, Pinned Message, Join Requests Banner & In-Chat Search ─────── */

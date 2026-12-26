@@ -953,6 +953,7 @@ function buildMessageRow(m, cont) {
   if (m.poll) {
     bubble.appendChild(renderPoll(m));
   } else if (m.callLog && !m.deleted) {
+    bubble.classList.add('call-bubble');
     bubble.appendChild(renderCallLogCard(m));
   } else if (m.statusMention && !m.deleted) {
     bubble.appendChild(renderStatusMentionCard(m));
@@ -993,7 +994,9 @@ function buildMessageRow(m, cont) {
     bubble.appendChild(renderBodyText(m.deleted ? 'This message was deleted' : (m.text || ''), m.deleted ? null : m.mentionMap));
   }
 
-  bubble.appendChild(renderMeta(m));
+  if (!(m.callLog && !m.deleted)) {
+    bubble.appendChild(renderMeta(m));
+  }
 
   if (m.question && m.question.kind === 'question' && !m.deleted) {
     const respLabel = m.channelResponses > 0
@@ -1360,7 +1363,7 @@ function renderMeta(m) {
   }
   if (m.edited) meta.appendChild(el('span', 'edited-tag', 'Edited'));
   meta.appendChild(document.createTextNode(fmtTime(m.ts)));
-  if (m.fromMe && !m.deleted && !state.currentIsChannel) {
+  if (m.fromMe && !m.deleted && !state.currentIsChannel && !m.callLog) {
     meta.appendChild(renderTicks(m.pending ? 1 : m.status));
   }
   return meta;
@@ -1742,7 +1745,7 @@ function formatCallDuration(secs) {
   const m = Math.floor((s % 3600) / 60);
   const rem = s % 60;
   if (h > 0) return m > 0 ? `${h} hr ${m} min` : `${h} hr`;
-  if (m > 0) return rem > 0 ? `${m} min ${rem} sec` : `${m} min`;
+  if (m > 0) return `${m} min`;
   return `${rem} sec`;
 }
 
@@ -1751,9 +1754,13 @@ function renderCallLogCard(m) {
   const missed = !!cl.missed;
   const ringing = cl.outcome === 'ringing';
   const isVideo = !!cl.isVideo;
+  const outgoing = cl.direction === 'outgoing' || !!m.fromMe;
   const card = el('div', 'call-log-card' + (missed ? ' is-missed' : '') + (ringing ? ' is-ringing' : ''));
   const ico = el('div', 'call-card-ico' + (missed ? ' is-missed' : '') + (ringing ? ' is-ringing' : ''));
-  ico.innerHTML = iconHtml(missed ? (isVideo ? 'callMissedVideo' : 'callMissed') : (isVideo ? 'mediaVideo' : 'calls'));
+  const icoKey = missed
+    ? (isVideo ? 'callMissedVideo' : 'callMissed')
+    : (isVideo ? 'mediaVideo' : (outgoing ? 'callOutgoing' : 'callIncoming'));
+  ico.innerHTML = iconHtml(icoKey);
   const col = el('div', 'call-card-col');
 
   const kind = isVideo ? 'video' : 'voice';
@@ -1775,15 +1782,19 @@ function renderCallLogCard(m) {
   } else if (cl.durationSecs > 0) {
     sub = formatCallDuration(cl.durationSecs);
   } else if (cl.outcome === 'missed') {
-    sub = cl.direction === 'outgoing' ? 'No answer' : 'Incoming call';
+    sub = outgoing ? 'No answer' : 'Tap to call back';
   } else if (cl.outcome === 'declined') {
-    sub = cl.direction === 'outgoing' ? 'Declined' : 'Incoming call';
+    sub = outgoing ? 'Declined' : 'Incoming call';
   } else if (cl.outcome === 'no answer') {
     sub = 'No answer';
   } else {
-    sub = cl.direction === 'outgoing' ? 'Outgoing call' : 'Incoming call';
+    sub = outgoing ? 'Outgoing call' : 'Incoming call';
   }
-  col.appendChild(el('div', 'call-card-sub', sub));
+
+  const subRow = el('div', 'call-card-sub-row');
+  subRow.appendChild(el('div', 'call-card-sub', sub));
+  subRow.appendChild(el('span', 'call-card-time', fmtTime(m.ts)));
+  col.appendChild(subRow);
   card.append(ico, col);
   return card;
 }

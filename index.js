@@ -154,6 +154,24 @@ function createApp(overrides = {}) {
             index: false,
             setHeaders: (res) => res.setHeader('Cache-Control', 'no-cache'),
         }));
+        const ROOT_ICON_FILES = new Map([
+            ['/favicon.ico', ['favicon.ico', 'image/x-icon']],
+            ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
+            ['/favicon-32x32.png', ['favicon-32x32.png', 'image/png']],
+            ['/apple-touch-icon.png', ['apple-touch-icon.png', 'image/png']],
+            ['/icon-192.png', ['icon-192.png', 'image/png']],
+            ['/icon-512.png', ['icon-512.png', 'image/png']],
+            ['/manifest.webmanifest', ['manifest.webmanifest', 'application/manifest+json']],
+        ]);
+        for (const [routePath, [fileName, contentType]] of ROOT_ICON_FILES.entries()) {
+            const fullPath = path.join(WEBCHAT_ASSETS_DIR, fileName);
+            if (!fs.existsSync(fullPath)) continue;
+            app.get(routePath, (_req, res) => {
+                res.setHeader('Content-Type', contentType);
+                res.setHeader('Cache-Control', 'public, max-age=86400');
+                res.sendFile(fullPath);
+            });
+        }
     }
 
     // Lightweight health check (Pterodactyl / VPS / Uptime monitors).
