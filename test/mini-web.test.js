@@ -571,6 +571,37 @@ test('4. Persistent LID<->PN seeding, live incoming/outgoing call cards, no stal
         const calls = await reqJson(base, '/api/calls', { cookie });
         assert.equal(calls.status, 200);
         assert.ok((calls.json.calls || []).filter((c) => c.jid === peerPn).length >= 2);
+
+        // 4. Archive & Unarchive resumed safely: skips synthetic call_* IDs, matches canon remoteJid, omits participant on 1:1 DM
+        const modCalls = [];
+        sock.chatModify = async (mod, jid) => { modCalls.push({ mod, jid }); };
+
+        const archRes = await reqJson(base, '/api/chat/action', {
+            method: 'POST',
+            cookie,
+            body: { jid: peerPn, action: 'archive' },
+        });
+        assert.equal(archRes.status, 200);
+        assert.equal(archRes.json.ok, true);
+        assert.equal(modCalls.length, 1);
+        assert.equal(modCalls[0].jid, peerPn);
+        assert.equal(modCalls[0].mod.archive, true);
+        assert.equal(modCalls[0].mod.lastMessages[0].key.remoteJid, peerPn, 'lastMessages remoteJid matches canon JID');
+        assert.ok(!/^call_/i.test(modCalls[0].mod.lastMessages[0].key.id), 'skips synthetic call_* IDs in app-state sync');
+        assert.equal(modCalls[0].mod.lastMessages[0].key.participant, undefined, 'no participant on 1:1 DM');
+
+        const chatsAfterArch = await reqJson(base, '/api/chats', { cookie });
+        assert.equal((chatsAfterArch.json.chats || []).find((c) => c.jid === peerPn)?.archived, true);
+
+        const unarchRes = await reqJson(base, '/api/chat/action', {
+            method: 'POST',
+            cookie,
+            body: { jid: peerPn, action: 'unarchive' },
+        });
+        assert.equal(unarchRes.status, 200);
+        assert.equal(modCalls[1].mod.archive, false);
+        const chatsAfterUnarch = await reqJson(base, '/api/chats', { cookie });
+        assert.equal((chatsAfterUnarch.json.chats || []).find((c) => c.jid === peerPn)?.archived, false);
     } finally {
         await srv.stop();
         fs.rmSync(tmpDir, { recursive: true, force: true });

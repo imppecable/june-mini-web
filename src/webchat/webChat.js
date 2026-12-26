@@ -5219,11 +5219,17 @@ function attachChatUI(app, deps) {
     // Builds the lastMessages entry chatModify needs, or null when a field is missing.
     function lastMessageForSync(chatJid, id, fromMe, participant, tsMs) {
         if (!chatJid || !id || typeof fromMe !== 'boolean' || !tsMs || !Number.isFinite(Number(tsMs))) return null;
+        const idStr = String(id).trim();
+        // Never send synthetic local-only IDs (call logs / system placeholders) to WhatsApp app-state sync.
+        if (!idStr || /^(call_|sys_|local_)/i.test(idStr)) return null;
+        const sec = Math.floor(Number(tsMs) / 1000);
+        if (!Number.isFinite(sec) || sec <= 0) return null;
         const isGroup = String(chatJid).endsWith('@g.us');
         if (isGroup && !fromMe && !participant) return null;
-        const key = { remoteJid: String(chatJid), id: String(id), fromMe };
-        if (participant) key.participant = String(participant);
-        return [{ key, messageTimestamp: Math.floor(Number(tsMs) / 1000) }];
+        const key = { remoteJid: String(chatJid), id: idStr, fromMe };
+        // Only attach participant on incoming group messages (WhatsApp rejects participant on 1:1 DMs).
+        if (isGroup && !fromMe && participant) key.participant = String(participant);
+        return [{ key, messageTimestamp: sec }];
     }
 
     // Calls tab: newest first, with canonical peer JIDs, names, group flag, and status rings.
@@ -5339,38 +5345,50 @@ function attachChatUI(app, deps) {
                 emitEvent('chats', { jid: canonFav, action });
                 return res.json({ ok: true, favorite: action === 'favorite' });
             }
-            // Archive and unarchive from the web are paused: they coincided with session conflicts that force a relink.
-            if (action === 'archive' || action === 'unarchive') {
-                return res.status(501).json({ ok: false, error: 'Archive and unarchive from the web are paused while a session conflict is investigated. Nothing was changed.' });
-            }
             const sock = getSock();
             if (!sock) return res.status(503).json({ ok: false, error: 'bot is not connected' });
             if (typeof sock.chatModify !== 'function') return res.status(501).json({ ok: false, error: 'chat actions are not supported by this bot version' });
 
             const canon = getJidMap().canonical(jid);
-            // WhatsApp needs the newest message to sync archive and read state.
+            if (!canon || canon.endsWith('@newsletter') || canon === 'status@broadcast') {
+                return res.status(400).json({ ok: false, error: 'this action is not supported for channels or status' });
+            }
+            const relatedJids = getJidMap().related(canon);
+            // WhatsApp needs the newest real message (matching canon remoteJid) to sync archive and read state safely.
             let lastMessages = null;
             if (['archive', 'unarchive', 'markRead', 'markUnread'].includes(action)) {
-                // WhatsApp can log every linked device out if chatModify gets incomplete data
-                // (Baileys docs). So the last message must be complete, or the action is skipped.
-                for (const k of getJidMap().related(canon)) {
+                // Pick the globally newest valid real message across all LID/PN aliases (memory + SQLite).
+                let bestTs = -1;
+                let bestCand = null;
+                for (const k of relatedJids) {
                     const msgs = store?.messages?.get(k);
-                    if (!msgs || !msgs.size) continue;
-                    const last = Array.from(msgs.values()).filter((m) => m?.key).pop();
-                    const lastPart = last?.key?.participant || last?.participant || last?.key?.participantAlt || null;
-                    lastMessages = lastMessageForSync(k, last?.key?.id, last?.key?.fromMe, lastPart, msgTs(last));
-                    if (lastMessages) break;
-                }
-                // Archived chats are often not in memory any more; use the newest stored message.
-                if (!lastMessages) {
-                    for (const k of getJidMap().related(canon)) {
-                        const lk = chatStore.latestKey(k);
-                        if (!lk) continue;
+                    if (msgs && msgs.size) {
+                        const arr = Array.from(msgs.values());
+                        for (let i = arr.length - 1; i >= 0; i--) {
+                            const m = arr[i];
+                            if (!m?.key?.id || typeof m.key.fromMe !== 'boolean') continue;
+                            const ts = msgTs(m);
+                            if (ts <= bestTs) continue;
+                            const part = m.key.participant || m.participant || m.key.participantAlt || null;
+                            const cand = lastMessageForSync(canon, m.key.id, m.key.fromMe, part, ts);
+                            if (cand) {
+                                bestTs = ts;
+                                bestCand = cand;
+                                break;
+                            }
+                        }
+                    }
+                    const lk = chatStore.latestKey(k);
+                    if (lk && lk.ts > bestTs) {
                         const participant = lk.sender && lk.sender !== k && !String(lk.sender).endsWith('@g.us') ? lk.sender : null;
-                        lastMessages = lastMessageForSync(k, lk.id, lk.fromMe, participant, lk.ts);
-                        if (lastMessages) break;
+                        const cand = lastMessageForSync(canon, lk.id, lk.fromMe, participant, lk.ts);
+                        if (cand) {
+                            bestTs = lk.ts;
+                            bestCand = cand;
+                        }
                     }
                 }
+                lastMessages = bestCand;
                 if (!lastMessages) return res.status(409).json({ ok: false, error: 'not enough stored message data to sync this chat safely, so nothing was changed' });
             }
 
@@ -5383,18 +5401,17 @@ function attachChatUI(app, deps) {
                 markUnread: { markRead: false, lastMessages },
             }[action];
             global.lastWebChatAction = `${action} @ ${new Date().toISOString()}`;
-            try {
-                await sock.chatModify(modify, canon);
-            } catch (err) {
-                throw err;
-            }
+            await sock.chatModify(modify, canon);
 
             // Local state follows only after WhatsApp accepted the change.
-            if (action === 'archive' || action === 'unarchive') chatStore.setArchived(canon, action === 'archive');
+            if (action === 'archive' || action === 'unarchive') {
+                for (const k of relatedJids) chatStore.setArchived(k, action === 'archive');
+                chatStore.setArchived(canon, action === 'archive');
+            }
             if (action === 'pin' || action === 'unpin') chatStore.setFlag(canon, 'pinned', action === 'pin');
             if (action === 'markRead') {
                 chatStore.setRead(canon, Date.now());
-                chatStore.clearSyncedUnread?.(getJidMap().related(canon));
+                chatStore.clearSyncedUnread?.(relatedJids);
                 chatStore.setFlag(canon, 'manual_unread', false);
             }
             if (action === 'markUnread') chatStore.setFlag(canon, 'manual_unread', true);
