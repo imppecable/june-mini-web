@@ -1,0 +1,799 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const express = require('express');
+const pino = require('pino');
+const QRCode = require('qrcode');
+
+const { createWebChatStore } = require('./webchat/webChatStore');
+const { attachChatUI } = require('./webchat/webChat');
+const { createMessageStore } = require('./messageStore');
+const { createJidMap } = require('./jidMap');
+const { createMiniBot } = require('./miniBot');
+const { normalizePhone, isValidPhone } = require('./authStore');
+
+const SILENT_LOGGER = pino({ level: 'silent' });
+let cachedWaVersion = null;
+let cachedWaVersionAt = 0;
+
+async function resolveWaVersion() {
+    if (cachedWaVersion && Date.now() - cachedWaVersionAt < 6 * 60 * 60 * 1000) {
+        return cachedWaVersion;
+    }
+    try {
+        const { fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
+        const res = await fetchLatestBaileysVersion();
+        if (Array.isArray(res?.version)) {
+            cachedWaVersion = res.version;
+            cachedWaVersionAt = Date.now();
+            return cachedWaVersion;
+        }
+    } catch (_) {}
+    return [2, 3000, 1025190524];
+}
+
+function defaultSocketFactory() {
+    const {
+        default: makeWASocket,
+        useMultiFileAuthState,
+        makeCacheableSignalKeyStore,
+        Browsers,
+    } = require('@whiskeysockets/baileys');
+
+    return async function createBaileysSocket({ authDir, store }) {
+        fs.mkdirSync(authDir, { recursive: true });
+        const { state, saveCreds } = await useMultiFileAuthState(authDir);
+        const version = await resolveWaVersion();
+        const sock = makeWASocket({
+            version,
+            logger: SILENT_LOGGER,
+            printQRInTerminal: false,
+            browser: Browsers.ubuntu('Chrome'),
+            auth: {
+                creds: state.creds,
+                keys: makeCacheableSignalKeyStore(state.keys, SILENT_LOGGER),
+            },
+            markOnlineOnConnect: false,
+            syncFullHistory: true,
+            generateHighQualityLinkPreview: false,
+            getMessage: async (key) => store?.loadMessage?.(key)?.message || undefined,
+        });
+        return { sock, state, saveCreds };
+    };
+}
+
+function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+}
+
+function createSessionManager({ config, authStore, socketFactory, log = console.log }) {
+    const makeSocket = socketFactory || defaultSocketFactory();
+
+    const sessions = new Map();       // phone -> ActiveSession
+    const qrPairings = new Map();     // qrId -> { id, password, status, qr, qrDataUrl, phone, error, timer, sock, tempDir, createdAt }
+    let shuttingDown = false;
+
+    // Periodic SQLite pruning so disk stays small across 100+ users.
+    const pruneTimer = setInterval(() => {
+        for (const sess of sessions.values()) {
+            try { sess.chatStore?.prune?.(config.dbPruneDays); } catch (_) {}
+        }
+    }, 6 * 60 * 60 * 1000);
+    pruneTimer.unref?.();
+
+    function sessionPaths(phone) {
+        const root = path.join(config.sessionsDir, phone);
+        return {
+            root,
+            authDir: path.join(root, 'auth'),
+            dbPath: path.join(root, 'webchat.db'),
+            phonebookPath: path.join(root, 'phonebook.json'),
+        };
+    }
+
+    function activeCount() {
+        let count = 0;
+        for (const s of sessions.values()) {
+            if (s.state === 'connected' || s.state === 'connecting' || s.state === 'pairing') count++;
+        }
+        return count;
+    }
+
+    function connectedCount() {
+        let count = 0;
+        for (const s of sessions.values()) {
+            if (s.state === 'connected') count++;
+        }
+        return count;
+    }
+
+    function getSession(rawPhone) {
+        return sessions.get(normalizePhone(rawPhone)) || null;
+    }
+
+    function listSessions() {
+        const out = [];
+        for (const s of sessions.values()) {
+            out.push({
+                phone: s.phone,
+                name: s.displayName || '',
+                state: s.state,
+                connectedAt: s.connectedAt || null,
+                createdAt: s.createdAt,
+                reconnectAttempts: s.reconnectAttempts,
+                pairingCode: s.state === 'pairing' ? s.pairingCode : null,
+                botSettings: authStore.getUser(s.phone)?.botSettings || null,
+            });
+        }
+        return out.sort((a, b) => (b.connectedAt || b.createdAt) - (a.connectedAt || a.createdAt));
+    }
+
+    async function ensureWebChatMounted(sess) {
+        if (sess.webChatRouter && sess.webChatHandle) return;
+        const paths = sessionPaths(sess.phone);
+        fs.mkdirSync(paths.root, { recursive: true });
+
+        const chatStore = createWebChatStore({
+            dbPath: paths.dbPath,
+            phonebookPath: paths.phonebookPath,
+            log: () => {},
+        });
+        await chatStore.ready;
+
+        const store = createMessageStore({
+            maxChats: config.maxRamChatsPerUser,
+            maxPerChat: config.maxRamMsgsPerChat,
+        });
+        const jidMap = createJidMap();
+        const router = express.Router();
+
+        const handle = attachChatUI(router, {
+            getSock: () => sess.sock,
+            getBotState: () => sess.state,
+            store,
+            chatStore,
+            jidMap,
+            trustTenantAuth: true,
+            skipStatic: true,
+            mediaCacheMaxBytes: config.mediaCacheBytesPerUser,
+            mediaCacheMaxEntries: 24,
+            avatarCacheMax: 40,
+            onLogout: (req, res) => {
+                authStore.revokeUserCookie(req, res);
+                res.json({ ok: true });
+            },
+            log: () => {},
+        });
+
+        const miniBot = createMiniBot({
+            phone: sess.phone,
+            config,
+            authStore,
+            store,
+            getSock: () => sess.sock,
+            getConnectedAt: () => sess.connectedAt,
+        });
+
+        sess.chatStore = chatStore;
+        sess.store = store;
+        sess.jidMap = jidMap;
+        sess.webChatRouter = router;
+        sess.webChatHandle = handle;
+        sess.miniBot = miniBot;
+    }
+
+    function wireSocketEvents(sess, sock, saveCreds, { isFreshPair = false } = {}) {
+        const isCurrent = () => sess.sock === sock && !sess.destroyed && !shuttingDown;
+
+        sock.ev.on('creds.update', () => {
+            if (!isCurrent()) return;
+            Promise.resolve(saveCreds()).catch(() => {});
+        });
+
+        sock.ev.on('connection.update', async (update) => {
+            if (!isCurrent()) return;
+            const { connection, lastDisconnect } = update || {};
+
+            if (connection === 'open') {
+                if (sess.pairTimer) { clearTimeout(sess.pairTimer); sess.pairTimer = null; }
+                sess.state = 'connected';
+                sess.pairingCode = null;
+                sess.connectedAt = Date.now();
+                sess.reconnectAttempts = 0;
+                sess.displayName = sock.user?.name || sess.displayName || '';
+                sess.webChatHandle?.rememberMe?.(sock);
+                sess.webChatHandle?.onSocketOpen?.(sock);
+                sess.webChatHandle?.notifyStatus?.();
+
+                if (isFreshPair && !sess.welcomeSent) {
+                    sess.welcomeSent = true;
+                    const selfJid = `${sess.phone}@s.whatsapp.net`;
+                    const loginUrl = config.publicUrl ? `${config.publicUrl}/login` : '/login';
+                    const prefix = authStore.getUser(sess.phone)?.botSettings?.prefix || config.botPrefix || '.';
+                    sock.sendMessage(selfJid, {
+                        text:
+                            `✅ *Connected to ${config.brandName}!*\n\n` +
+                            `• *June Web:* ${loginUrl}\n` +
+                            `• *Login Number:* ${sess.phone}\n` +
+                            `• *Bot Menu:* type *${prefix}menu*\n` +
+                            `• *Node:* ${config.nodeId}`,
+                    }).catch(() => {});
+                }
+
+                // Hydrate groups/contacts/blocklist softly in background.
+                setTimeout(() => {
+                    if (!isCurrent()) return;
+                    Promise.resolve(sess.webChatHandle?.bootstrapChats?.(sock)).catch(() => {});
+                    Promise.resolve(sess.webChatHandle?.refreshBlocklist?.(sock, { force: true })).catch(() => {});
+                }, 2500).unref?.();
+            }
+
+            if (connection === 'close') {
+                const statusCode = Number(
+                    lastDisconnect?.error?.output?.statusCode ??
+                    lastDisconnect?.error?.statusCode ??
+                    0
+                );
+                sess.webChatHandle?.notifyStatus?.();
+
+                // 401 loggedOut / device removed -> clean up session & auth completely.
+                if (statusCode === 401 || statusCode === 405) {
+                    log(`[mini] Session ${sess.phone} logged out (${statusCode}) — cleaning up.`);
+                    await removeSession(sess.phone, { deleteFiles: true, deleteUser: false });
+                    return;
+                }
+
+                // If still waiting for pairing code and socket died without creds, let TTL handle or retry once.
+                const hasCreds = Boolean(sock.authState?.creds?.registered);
+                if (!hasCreds && sess.state === 'pairing') {
+                    // Baileys sometimes restarts right after pairing code acceptance (515 stream error)!
+                    if (statusCode === 515) {
+                        sess.state = 'connecting';
+                        scheduleReconnect(sess, 1200, { isFreshPair });
+                    }
+                    return;
+                }
+
+                sess.state = 'connecting';
+                sess.reconnectAttempts = (sess.reconnectAttempts || 0) + 1;
+                if (sess.reconnectAttempts > 12) {
+                    sess.state = 'disconnected';
+                    sess.webChatHandle?.notifyStatus?.();
+                    return;
+                }
+                const backoff = Math.min(60000, 2000 * Math.pow(1.6, sess.reconnectAttempts - 1) + Math.floor(Math.random() * 1000));
+                scheduleReconnect(sess, backoff, { isFreshPair });
+            }
+        });
+
+        sock.ev.on('messaging-history.set', (payload) => {
+            if (!isCurrent()) return;
+            try {
+                for (const m of payload?.messages || []) {
+                    if (m?.key?.remoteJid) sess.store?.storeMessage(m.key.remoteJid, m);
+                }
+                sess.webChatHandle?.handleHistorySync?.(payload);
+            } catch (_) {}
+        });
+
+        sock.ev.on('messages.upsert', ({ messages } = {}) => {
+            if (!isCurrent()) return;
+            for (const m of messages || []) {
+                try {
+                    if (m?.key?.remoteJid) sess.store?.storeMessage(m.key.remoteJid, m);
+                    sess.webChatHandle?.logMessage?.(m);
+                    Promise.resolve(sess.miniBot?.onMessage?.(m)).catch(() => {});
+                } catch (_) {}
+            }
+        });
+
+        sock.ev.on('messages.update', (updates) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleMessageUpdate?.(updates); } catch (_) {}
+        });
+
+        sock.ev.on('messages.reaction', (list) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleReactions?.(list); } catch (_) {}
+        });
+
+        sock.ev.on('messages.delete', (item) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleMessagesDelete?.(item); } catch (_) {}
+        });
+
+        sock.ev.on('message-receipt.update', (updates) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleReceiptUpdate?.(updates); } catch (_) {}
+        });
+
+        sock.ev.on('chats.upsert', (list) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleChats?.(list, 'chats.upsert'); } catch (_) {}
+        });
+
+        sock.ev.on('chats.update', (list) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleChats?.(list, 'chats.update'); } catch (_) {}
+        });
+
+        sock.ev.on('contacts.upsert', (list) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleContacts?.(list); } catch (_) {}
+        });
+
+        sock.ev.on('contacts.update', (list) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleContacts?.(list); } catch (_) {}
+        });
+
+        sock.ev.on('groups.upsert', (list) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleGroups?.(list); } catch (_) {}
+        });
+
+        sock.ev.on('groups.update', (list) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleGroups?.(list); } catch (_) {}
+        });
+
+        sock.ev.on('presence.update', (upd) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handlePresenceUpdate?.(upd); } catch (_) {}
+        });
+
+        sock.ev.on('lid-mapping.update', (mapping) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleLidMapping?.(mapping); } catch (_) {}
+        });
+
+        sock.ev.on('blocklist.set', (ev) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleBlocklist?.(ev, 'set'); } catch (_) {}
+        });
+
+        sock.ev.on('blocklist.update', (ev) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleBlocklist?.(ev, 'update'); } catch (_) {}
+        });
+
+        sock.ev.on('call', (calls) => {
+            if (!isCurrent()) return;
+            for (const c of calls || []) {
+                try { sess.webChatHandle?.logCall?.(c); } catch (_) {}
+            }
+        });
+
+        sock.ws?.on?.('CB:receipt', (node) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleRawReceipt?.(node); } catch (_) {}
+        });
+
+        sock.ws?.on?.('CB:call', (node) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleRawCall?.(node); } catch (_) {}
+        });
+
+        sock.ws?.on?.('CB:notification,type:blocklist', () => {
+            if (!isCurrent()) return;
+            try { Promise.resolve(sess.webChatHandle?.refreshBlocklist?.(sock, { force: true })).catch(() => {}); } catch (_) {}
+        });
+    }
+
+    function scheduleReconnect(sess, delayMs, opts = {}) {
+        if (sess.destroyed || shuttingDown) return;
+        if (sess.reconnectTimer) clearTimeout(sess.reconnectTimer);
+        sess.reconnectTimer = setTimeout(() => {
+            sess.reconnectTimer = null;
+            if (sess.destroyed || shuttingDown) return;
+            connectSessionSocket(sess, opts).catch(() => {});
+        }, delayMs);
+        sess.reconnectTimer.unref?.();
+    }
+
+    async function connectSessionSocket(sess, { isFreshPair = false } = {}) {
+        if (sess.destroyed || shuttingDown) return null;
+        await ensureWebChatMounted(sess);
+
+        if (sess.sock) {
+            try { sess.sock.end?.(); } catch (_) {}
+            try { sess.sock.ws?.close?.(); } catch (_) {}
+            sess.sock = null;
+        }
+
+        const paths = sessionPaths(sess.phone);
+        const { sock, state, saveCreds } = await makeSocket({
+            phone: sess.phone,
+            authDir: paths.authDir,
+            store: sess.store,
+        });
+        sess.sock = sock;
+        wireSocketEvents(sess, sock, saveCreds, { isFreshPair });
+        return { sock, state, saveCreds };
+    }
+
+    async function startPairingCode(rawPhone, password) {
+        if (config.maintenance) {
+            const err = new Error('Server is currently in maintenance mode. Please try again shortly.');
+            err.status = 503;
+            throw err;
+        }
+        const phone = normalizePhone(rawPhone);
+        if (!isValidPhone(phone)) {
+            const err = new Error('Enter a valid WhatsApp number with country code (digits only, e.g. 2348012345678).');
+            err.status = 400;
+            throw err;
+        }
+
+        const existing = sessions.get(phone);
+        if (existing && existing.state === 'connected') {
+            // Update password if user supplied a new one and return already connected!
+            if (password && String(password).trim().length >= 4) {
+                authStore.upsertUser(phone, password);
+            }
+            return { ok: true, phone, alreadyConnected: true, status: 'connected' };
+        }
+
+        if (!existing && activeCount() >= config.maxSessions) {
+            const err = new Error(`This node is full (${config.maxSessions}/${config.maxSessions} active sessions).`);
+            err.status = 503;
+            throw err;
+        }
+
+        // Clean any stale unfinished session for this phone so pairing starts fresh.
+        if (existing) {
+            await removeSession(phone, { deleteFiles: true, deleteUser: false });
+        }
+
+        const { generatedPassword } = authStore.upsertUser(phone, password);
+
+        const sess = {
+            phone,
+            state: 'pairing',
+            pairingCode: null,
+            displayName: '',
+            createdAt: Date.now(),
+            connectedAt: null,
+            reconnectAttempts: 0,
+            welcomeSent: false,
+            destroyed: false,
+            sock: null,
+            chatStore: null,
+            store: null,
+            jidMap: null,
+            webChatRouter: null,
+            webChatHandle: null,
+            miniBot: null,
+            pairTimer: null,
+            reconnectTimer: null,
+        };
+        sessions.set(phone, sess);
+
+        // Enforce pairing TTL so abandoned requests never leak RAM/files.
+        sess.pairTimer = setTimeout(() => {
+            if (sess.state !== 'connected') {
+                removeSession(phone, { deleteFiles: true, deleteUser: false }).catch(() => {});
+            }
+        }, config.pairingTtlMs);
+        sess.pairTimer.unref?.();
+
+        try {
+            const { sock } = await connectSessionSocket(sess, { isFreshPair: true });
+            // Wait briefly for Noise handshake before requesting pairing code (real Baileys needs ~1.2s).
+            if (typeof sock.requestPairingCode !== 'function') {
+                throw new Error('Pairing code not supported by socket');
+            }
+            if (!socketFactory) await sleep(1500);
+            const rawCode = await sock.requestPairingCode(phone);
+            const formatted = String(rawCode || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+            const code = formatted.length === 8 ? `${formatted.slice(0, 4)}-${formatted.slice(4)}` : formatted;
+            sess.pairingCode = code;
+            return {
+                ok: true,
+                phone,
+                code,
+                status: 'pairing',
+                expiresInSec: Math.floor(config.pairingTtlMs / 1000),
+                generatedPassword,
+            };
+        } catch (err) {
+            await removeSession(phone, { deleteFiles: true, deleteUser: false });
+            const e = new Error(err?.message || 'Failed to generate WhatsApp pairing code');
+            e.status = 500;
+            throw e;
+        }
+    }
+
+    async function startQrPairing(password) {
+        if (config.maintenance) {
+            const err = new Error('Server is currently in maintenance mode.');
+            err.status = 503;
+            throw err;
+        }
+        if (activeCount() + qrPairings.size >= config.maxSessions) {
+            const err = new Error(`This node is full (${config.maxSessions}/${config.maxSessions} active sessions).`);
+            err.status = 503;
+            throw err;
+        }
+
+        const qrId = crypto.randomBytes(10).toString('hex');
+        const tempDir = path.join(config.dataDir, 'tmp-qr', qrId);
+        fs.mkdirSync(tempDir, { recursive: true });
+
+        const rec = {
+            id: qrId,
+            password: password && String(password).trim().length >= 4 ? String(password).trim() : null,
+            generatedPassword: null,
+            status: 'starting',
+            qr: null,
+            qrDataUrl: null,
+            phone: null,
+            error: null,
+            sock: null,
+            tempDir,
+            createdAt: Date.now(),
+            timer: null,
+        };
+        qrPairings.set(qrId, rec);
+
+        function cleanupQr(removeFiles = true) {
+            if (rec.timer) { clearTimeout(rec.timer); rec.timer = null; }
+            if (rec.sock) {
+                try { rec.sock.end?.(); } catch (_) {}
+                try { rec.sock.ws?.close?.(); } catch (_) {}
+                rec.sock = null;
+            }
+            if (removeFiles) {
+                try { fs.rmSync(rec.tempDir, { recursive: true, force: true }); } catch (_) {}
+            }
+            qrPairings.delete(qrId);
+        }
+
+        rec.timer = setTimeout(() => {
+            if (rec.status !== 'connected') cleanupQr(true);
+        }, config.pairingTtlMs);
+        rec.timer.unref?.();
+
+        const firstQrPromise = new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(new Error('Timed out waiting for QR code')), 25000);
+            timeout.unref?.();
+
+            makeSocket({ phone: `qr-${qrId}`, authDir: tempDir, store: null })
+                .then(({ sock, saveCreds }) => {
+                    rec.sock = sock;
+                    sock.ev.on('creds.update', () => Promise.resolve(saveCreds()).catch(() => {}));
+                    sock.ev.on('connection.update', async (update) => {
+                        const { qr, connection, lastDisconnect } = update || {};
+                        if (qr) {
+                            rec.qr = qr;
+                            rec.status = 'qr';
+                            try { rec.qrDataUrl = await QRCode.toDataURL(qr, { margin: 2, width: 260 }); } catch (_) {}
+                            clearTimeout(timeout);
+                            resolve(rec);
+                        }
+                        if (connection === 'open') {
+                            clearTimeout(timeout);
+                            const pairedPhone = normalizePhone(String(sock.user?.id || '').split('@')[0].split(':')[0]);
+                            if (!isValidPhone(pairedPhone)) {
+                                rec.status = 'error';
+                                rec.error = 'Could not read paired WhatsApp number';
+                                cleanupQr(true);
+                                return;
+                            }
+                            // Persist creds, move temp auth dir into permanent session dir, and promote to full session!
+                            try { await Promise.resolve(saveCreds()); } catch (_) {}
+                            const { generatedPassword } = authStore.upsertUser(pairedPhone, rec.password);
+                            rec.phone = pairedPhone;
+                            rec.generatedPassword = generatedPassword;
+                            rec.status = 'connected';
+                            try { sock.end?.(); } catch (_) {}
+                            rec.sock = null;
+
+                            if (sessions.has(pairedPhone)) {
+                                await removeSession(pairedPhone, { deleteFiles: false, deleteUser: false });
+                            }
+                            const paths = sessionPaths(pairedPhone);
+                            fs.mkdirSync(paths.root, { recursive: true });
+                            try { fs.rmSync(paths.authDir, { recursive: true, force: true }); } catch (_) {}
+                            fs.renameSync(tempDir, paths.authDir);
+                            await restoreSavedSession(pairedPhone, { isFreshPair: true });
+                            // Keep status pollable for 60s so browser can auto-login!
+                            if (rec.timer) clearTimeout(rec.timer);
+                            rec.timer = setTimeout(() => qrPairings.delete(qrId), 60000);
+                            rec.timer.unref?.();
+                        }
+                        if (connection === 'close' && rec.status !== 'connected') {
+                            const code = Number(lastDisconnect?.error?.output?.statusCode ?? 0);
+                            if (code === 401 || code === 408) {
+                                rec.status = 'expired';
+                                clearTimeout(timeout);
+                                reject(new Error('QR session closed before scan'));
+                                cleanupQr(true);
+                            }
+                        }
+                    });
+                })
+                .catch((e) => {
+                    clearTimeout(timeout);
+                    cleanupQr(true);
+                    reject(e);
+                });
+        });
+
+        await firstQrPromise;
+        return {
+            ok: true,
+            qrId: rec.id,
+            qr: rec.qr,
+            qrDataUrl: rec.qrDataUrl,
+            expiresInSec: Math.floor(config.pairingTtlMs / 1000),
+        };
+    }
+
+    function getQrStatus(qrId) {
+        const rec = qrPairings.get(String(qrId || ''));
+        if (!rec) return null;
+        return {
+            id: rec.id,
+            status: rec.status,
+            qr: rec.qr,
+            qrDataUrl: rec.qrDataUrl,
+            phone: rec.phone,
+            generatedPassword: rec.generatedPassword,
+            error: rec.error,
+        };
+    }
+
+    async function restoreSavedSession(phone, { isFreshPair = false } = {}) {
+        const clean = normalizePhone(phone);
+        if (!isValidPhone(clean) || sessions.has(clean)) return sessions.get(clean) || null;
+        if (!authStore.getUser(clean)) authStore.upsertUser(clean, null);
+
+        const sess = {
+            phone: clean,
+            state: 'connecting',
+            pairingCode: null,
+            displayName: '',
+            createdAt: Date.now(),
+            connectedAt: null,
+            reconnectAttempts: 0,
+            welcomeSent: !isFreshPair,
+            destroyed: false,
+            sock: null,
+            chatStore: null,
+            store: null,
+            jidMap: null,
+            webChatRouter: null,
+            webChatHandle: null,
+            miniBot: null,
+            pairTimer: null,
+            reconnectTimer: null,
+        };
+        sessions.set(clean, sess);
+        await connectSessionSocket(sess, { isFreshPair });
+        return sess;
+    }
+
+    // Staggered boot so 100+ saved sessions never hammer WhatsApp simultaneously on restart.
+    async function bootSavedSessions() {
+        if (config.coordinatorOnly) return 0;
+        let entries = [];
+        try {
+            entries = fs.readdirSync(config.sessionsDir, { withFileTypes: true })
+                .filter((d) => d.isDirectory() && isValidPhone(d.name))
+                .map((d) => d.name)
+                .filter((phone) => fs.existsSync(path.join(config.sessionsDir, phone, 'auth', 'creds.json')));
+        } catch (_) {}
+
+        if (!entries.length) return 0;
+        log(`[mini] Restoring ${entries.length} saved session(s) in batches of ${config.bootBatchSize}...`);
+
+        let booted = 0;
+        for (let i = 0; i < entries.length; i += config.bootBatchSize) {
+            if (shuttingDown) break;
+            const batch = entries.slice(i, i + config.bootBatchSize);
+            await Promise.all(batch.map((phone) =>
+                restoreSavedSession(phone).then(() => { booted++; }).catch((e) => {
+                    log(`[mini] Failed to restore ${phone}: ${e?.message}`);
+                })
+            ));
+            if (i + config.bootBatchSize < entries.length) {
+                await sleep(config.bootBatchDelayMs);
+            }
+        }
+        return booted;
+    }
+
+    async function removeSession(rawPhone, { deleteFiles = true, deleteUser = false } = {}) {
+        const phone = normalizePhone(rawPhone);
+        const sess = sessions.get(phone);
+        if (sess) {
+            sess.destroyed = true;
+            if (sess.pairTimer) { clearTimeout(sess.pairTimer); sess.pairTimer = null; }
+            if (sess.reconnectTimer) { clearTimeout(sess.reconnectTimer); sess.reconnectTimer = null; }
+            if (sess.sock) {
+                try { sess.sock.end?.(); } catch (_) {}
+                try { sess.sock.ws?.close?.(); } catch (_) {}
+                sess.sock = null;
+            }
+            try { sess.webChatHandle?.destroy?.(); } catch (_) {}
+            try { sess.store?.clear?.(); } catch (_) {}
+            try { sess.jidMap?.clear?.(); } catch (_) {}
+            sessions.delete(phone);
+        }
+        if (deleteFiles) {
+            const paths = sessionPaths(phone);
+            try { fs.rmSync(paths.root, { recursive: true, force: true }); } catch (_) {}
+        }
+        if (deleteUser) {
+            authStore.deleteUser(phone);
+        }
+        return !!sess || deleteFiles;
+    }
+
+    async function shutdown() {
+        shuttingDown = true;
+        try { clearInterval(pruneTimer); } catch (_) {}
+        for (const rec of [...qrPairings.values()]) {
+            if (rec.timer) clearTimeout(rec.timer);
+            try { rec.sock?.end?.(); } catch (_) {}
+        }
+        qrPairings.clear();
+        for (const phone of [...sessions.keys()]) {
+            await removeSession(phone, { deleteFiles: false, deleteUser: false });
+        }
+    }
+
+    async function getOrMountWebChat(rawPhone) {
+        const phone = normalizePhone(rawPhone);
+        if (!isValidPhone(phone)) return null;
+        let sess = sessions.get(phone);
+        if (!sess) {
+            // Allow reading archived SQLite WebChat history even if WhatsApp is currently offline.
+            const paths = sessionPaths(phone);
+            if (!fs.existsSync(paths.dbPath) && !authStore.getUser(phone)) return null;
+            sess = {
+                phone,
+                state: 'disconnected',
+                pairingCode: null,
+                displayName: '',
+                createdAt: Date.now(),
+                connectedAt: null,
+                reconnectAttempts: 0,
+                welcomeSent: true,
+                destroyed: false,
+                sock: null,
+                chatStore: null,
+                store: null,
+                jidMap: null,
+                webChatRouter: null,
+                webChatHandle: null,
+                miniBot: null,
+                pairTimer: null,
+                reconnectTimer: null,
+            };
+            sessions.set(phone, sess);
+        }
+        await ensureWebChatMounted(sess);
+        return sess;
+    }
+
+    return {
+        getSession,
+        getOrMountWebChat,
+        listSessions,
+        activeCount,
+        connectedCount,
+        startPairingCode,
+        startQrPairing,
+        getQrStatus,
+        restoreSavedSession,
+        bootSavedSessions,
+        removeSession,
+        shutdown,
+    };
+}
+
+module.exports = { createSessionManager };

@@ -1,0 +1,115 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+function boolEnv(name, fallback = false) {
+    const raw = process.env[name];
+    if (raw == null || raw === '') return fallback;
+    return /^(1|true|yes|on)$/i.test(String(raw).trim());
+}
+
+function numEnv(name, fallback, min = 0) {
+    const n = Number(process.env[name]);
+    if (!Number.isFinite(n) || n < min) return fallback;
+    return Math.floor(n);
+}
+
+function createConfig(overrides = {}) {
+    const dataDir = path.resolve(overrides.dataDir || process.env.DATA_DIR || path.join(process.cwd(), 'data'));
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(path.join(dataDir, 'sessions'), { recursive: true });
+
+    const runtimeFile = path.join(dataDir, 'runtime.json');
+    let saved = {};
+    try {
+        if (fs.existsSync(runtimeFile)) {
+            saved = JSON.parse(fs.readFileSync(runtimeFile, 'utf8')) || {};
+        }
+    } catch (_) {}
+
+    let cookieSecret = overrides.cookieSecret || process.env.COOKIE_SECRET || saved.cookieSecret || '';
+    if (!cookieSecret) {
+        cookieSecret = crypto.randomBytes(32).toString('hex');
+        saved.cookieSecret = cookieSecret;
+        try { fs.writeFileSync(runtimeFile, JSON.stringify(saved, null, 2), { mode: 0o600 }); } catch (_) {}
+    }
+
+    let adminPassword = overrides.adminPassword || process.env.ADMIN_PASSWORD || '';
+    let generatedAdminPassword = false;
+    if (!adminPassword) {
+        adminPassword = saved.adminPassword || crypto.randomBytes(8).toString('hex');
+        if (!saved.adminPassword) {
+            saved.adminPassword = adminPassword;
+            generatedAdminPassword = true;
+            try { fs.writeFileSync(runtimeFile, JSON.stringify(saved, null, 2), { mode: 0o600 }); } catch (_) {}
+        }
+    }
+
+    const clusterNodesRaw = overrides.clusterNodes != null
+        ? overrides.clusterNodes
+        : (process.env.CLUSTER_NODES || '');
+    const clusterNodes = Array.isArray(clusterNodesRaw)
+        ? clusterNodesRaw.map((u) => String(u).trim().replace(/\/+$/, '')).filter(Boolean)
+        : String(clusterNodesRaw).split(',').map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean);
+
+    const cfg = {
+        port: numEnv('PORT', overrides.port ?? (numEnv('SERVER_PORT', 3000, 1)), 0),
+        host: overrides.host || process.env.HOST || '0.0.0.0',
+        brandName: overrides.brandName || process.env.BRAND_NAME || 'June Mini Web',
+        nodeId: overrides.nodeId || process.env.NODE_ID || 'Node-1',
+        publicUrl: String(overrides.publicUrl || process.env.PUBLIC_URL || '').trim().replace(/\/+$/, ''),
+        whatsappChannelUrl: String(overrides.whatsappChannelUrl || process.env.WHATSAPP_CHANNEL_URL || '').trim(),
+        dataDir,
+        sessionsDir: path.join(dataDir, 'sessions'),
+        runtimeFile,
+
+        maxSessions: overrides.maxSessions ?? saved.maxSessions ?? numEnv('MAX_SESSIONS', 100, 1),
+        maintenance: overrides.maintenance ?? Boolean(saved.maintenance),
+        pairingTtlMs: (overrides.pairingTtlSec ?? numEnv('PAIRING_TTL_SEC', 120, 20)) * 1000,
+
+        pairRateIpMax: overrides.pairRateIpMax ?? numEnv('PAIR_RATE_IP_MAX', 5, 1),
+        pairRateIpWindowMs: (overrides.pairRateIpWindowSec ?? numEnv('PAIR_RATE_IP_WINDOW_SEC', 600, 10)) * 1000,
+        pairRatePhoneMax: overrides.pairRatePhoneMax ?? numEnv('PAIR_RATE_PHONE_MAX', 3, 1),
+        pairRatePhoneWindowMs: (overrides.pairRatePhoneWindowSec ?? numEnv('PAIR_RATE_PHONE_WINDOW_SEC', 600, 10)) * 1000,
+
+        loginRateIpMax: overrides.loginRateIpMax ?? numEnv('LOGIN_RATE_IP_MAX', 15, 1),
+        loginRateIpWindowMs: (overrides.loginRateIpWindowSec ?? numEnv('LOGIN_RATE_IP_WINDOW_SEC', 300, 10)) * 1000,
+
+        adminPassword,
+        generatedAdminPassword,
+        cookieSecret,
+        trustProxy: overrides.trustProxy ?? boolEnv('TRUST_PROXY', true),
+
+        maxRamChatsPerUser: overrides.maxRamChatsPerUser ?? numEnv('MAX_RAM_CHATS_PER_USER', 120, 10),
+        maxRamMsgsPerChat: overrides.maxRamMsgsPerChat ?? numEnv('MAX_RAM_MSGS_PER_CHAT', 150, 20),
+        mediaCacheBytesPerUser: (overrides.mediaCacheMbPerUser ?? numEnv('MEDIA_CACHE_MB_PER_USER', 6, 1)) * 1024 * 1024,
+        bootBatchSize: overrides.bootBatchSize ?? numEnv('BOOT_BATCH_SIZE', 2, 1),
+        bootBatchDelayMs: overrides.bootBatchDelayMs ?? numEnv('BOOT_BATCH_DELAY_MS', 1500, 100),
+        dbPruneDays: overrides.dbPruneDays ?? numEnv('DB_PRUNE_DAYS', 14, 1),
+
+        botPrefix: overrides.botPrefix || process.env.BOT_PREFIX || '.',
+        defaultBotMode: (overrides.defaultBotMode || process.env.DEFAULT_BOT_MODE || 'private').toLowerCase() === 'public' ? 'public' : 'private',
+
+        clusterNodes,
+        clusterSecret: overrides.clusterSecret ?? (process.env.CLUSTER_SECRET || ''),
+        coordinatorOnly: overrides.coordinatorOnly ?? boolEnv('COORDINATOR_ONLY', false),
+    };
+
+    cfg.saveRuntime = function saveRuntime() {
+        try {
+            const payload = {
+                cookieSecret: cfg.cookieSecret,
+                ...(generatedAdminPassword ? { adminPassword: cfg.adminPassword } : {}),
+                maxSessions: cfg.maxSessions,
+                maintenance: cfg.maintenance,
+            };
+            fs.writeFileSync(runtimeFile, JSON.stringify(payload, null, 2), { mode: 0o600 });
+        } catch (_) {}
+    };
+
+    return cfg;
+}
+
+module.exports = { createConfig };

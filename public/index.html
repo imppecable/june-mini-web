@@ -1,0 +1,595 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>June Mini Web — Instant WhatsApp Pairing</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --bg: #07111c;
+  --bg2: #0c1b2c;
+  --card: rgba(14, 29, 48, 0.92);
+  --border: rgba(56, 189, 248, 0.18);
+  --text: #eef6ff;
+  --sub: #9cb5ce;
+  --accent: #00a884;
+  --accent2: #38bdf8;
+  --danger: #f87171;
+  --warn: #fbbf24;
+  --input: rgba(6, 16, 28, 0.72);
+  --radius: 22px;
+}
+body.light {
+  --bg: #eef5fb;
+  --bg2: #e2edf8;
+  --card: rgba(255, 255, 255, 0.95);
+  --border: rgba(2, 132, 199, 0.2);
+  --text: #0f2238;
+  --sub: #4b6580;
+  --input: #f7fbff;
+}
+body {
+  min-height: 100vh;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  background:
+    radial-gradient(760px 440px at 50% -10%, rgba(0, 168, 132, 0.22), transparent 62%),
+    radial-gradient(560px 380px at 100% 100%, rgba(56, 189, 248, 0.16), transparent 60%),
+    var(--bg);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 20px 14px 48px;
+  transition: background .25s, color .25s;
+}
+.topbar {
+  width: 100%;
+  max-width: 560px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 18px;
+}
+.brand-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  font-size: 0.95rem;
+  letter-spacing: -0.01em;
+}
+.dot-live {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 10px var(--accent);
+}
+.top-actions { display: flex; align-items: center; gap: 8px; }
+.pill-link, .icon-btn {
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 8px 14px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: border-color .2s, transform .15s;
+}
+.pill-link:hover, .icon-btn:hover { border-color: var(--accent2); transform: translateY(-1px); }
+.pill-link.primary { background: var(--accent); border-color: transparent; color: #fff; }
+.icon-btn { padding: 8px 10px; }
+
+.card {
+  width: 100%;
+  max-width: 560px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 26px 22px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.28);
+}
+.hero { text-align: center; margin-bottom: 20px; }
+.logo-ring {
+  width: 68px;
+  height: 68px;
+  border-radius: 20px;
+  margin: 0 auto 14px;
+  background: linear-gradient(135deg, var(--accent), var(--accent2));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  box-shadow: 0 12px 28px rgba(0, 168, 132, 0.28);
+}
+.hero h1 { font-size: 1.6rem; font-weight: 800; letter-spacing: -0.02em; margin-bottom: 6px; }
+.hero p { color: var(--sub); font-size: 0.9rem; line-height: 1.45; }
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  margin-bottom: 20px;
+}
+.stat {
+  background: var(--input);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 12px 10px;
+  text-align: center;
+}
+.stat-val { font-size: 1.05rem; font-weight: 800; color: var(--text); }
+.stat-lbl { font-size: 0.7rem; color: var(--sub); text-transform: uppercase; letter-spacing: 0.05em; margin-top: 3px; }
+
+.tabs {
+  display: flex;
+  gap: 6px;
+  background: var(--input);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 5px;
+  margin-bottom: 18px;
+}
+.tab-btn {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  color: var(--sub);
+  font-weight: 700;
+  font-size: 0.86rem;
+  padding: 10px;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background .2s, color .2s;
+}
+.tab-btn.active { background: linear-gradient(135deg, var(--accent), #0284c7); color: #fff; }
+
+.field { margin-bottom: 14px; }
+.field label { display: block; font-size: 0.8rem; font-weight: 600; color: var(--sub); margin-bottom: 6px; }
+.field input {
+  width: 100%;
+  background: var(--input);
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  padding: 13px 14px;
+  color: var(--text);
+  font-size: 0.96rem;
+  outline: none;
+  transition: border-color .2s;
+}
+.field input:focus { border-color: var(--accent2); }
+.hint { font-size: 0.76rem; color: var(--sub); margin-top: 5px; line-height: 1.4; }
+
+.btn {
+  width: 100%;
+  border: 0;
+  border-radius: 14px;
+  padding: 14px 18px;
+  font-size: 0.95rem;
+  font-weight: 700;
+  cursor: pointer;
+  color: #fff;
+  background: linear-gradient(135deg, var(--accent), #0284c7);
+  transition: opacity .2s, transform .15s;
+}
+.btn:hover:not(:disabled) { opacity: 0.94; transform: translateY(-1px); }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.btn.secondary {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text);
+  margin-top: 10px;
+}
+
+.alert {
+  margin-top: 14px;
+  border-radius: 12px;
+  padding: 12px 14px;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  display: none;
+}
+.alert.show { display: block; }
+.alert.error { background: rgba(248, 113, 113, 0.14); border: 1px solid rgba(248, 113, 113, 0.4); color: #fecaca; }
+body.light .alert.error { color: #b91c1c; }
+.alert.ok { background: rgba(0, 168, 132, 0.15); border: 1px solid rgba(0, 168, 132, 0.45); color: #a7f3d0; }
+body.light .alert.ok { color: #065f46; }
+
+.result-box {
+  margin-top: 18px;
+  background: var(--input);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 18px;
+  text-align: center;
+  display: none;
+}
+.result-box.show { display: block; }
+.code-pill {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 1.9rem;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+  color: var(--accent2);
+  padding: 14px 10px;
+  border-radius: 12px;
+  border: 1px dashed rgba(56, 189, 248, 0.45);
+  margin: 8px 0 12px;
+  user-select: all;
+}
+.qr-wrap {
+  display: inline-block;
+  background: #fff;
+  padding: 12px;
+  border-radius: 16px;
+  margin: 10px 0 12px;
+}
+.qr-wrap img { display: block; width: 220px; height: 220px; }
+.poll-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.84rem;
+  color: var(--sub);
+  margin: 8px 0 12px;
+}
+.poll-status.connected { color: var(--accent); font-weight: 700; }
+.pwd-note {
+  background: rgba(251, 191, 36, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 0.82rem;
+  margin: 10px 0;
+  text-align: left;
+  line-height: 1.45;
+}
+.steps {
+  margin-top: 22px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+  font-size: 0.83rem;
+  color: var(--sub);
+  display: grid;
+  gap: 8px;
+}
+.step { display: flex; gap: 10px; align-items: flex-start; }
+.step-num {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: rgba(56, 189, 248, 0.15);
+  color: var(--accent2);
+  font-weight: 800;
+  font-size: 0.74rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.maint-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(5, 11, 20, 0.94);
+  z-index: 99;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.maint-overlay.show { display: flex; }
+.maint-card {
+  max-width: 420px;
+  width: 100%;
+  background: var(--card);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  border-radius: 24px;
+  padding: 32px 24px;
+  text-align: center;
+}
+.maint-card h2 { margin-bottom: 10px; font-size: 1.4rem; }
+.maint-card p { color: var(--sub); font-size: 0.9rem; line-height: 1.5; }
+.footer { margin-top: 20px; font-size: 0.78rem; color: var(--sub); text-align: center; }
+.footer a { color: var(--accent2); text-decoration: none; }
+</style>
+</head>
+<body>
+<div class="maint-overlay" id="maintOverlay">
+  <div class="maint-card">
+    <h2>Server in Maintenance</h2>
+    <p>We are updating June Mini Web right now. Existing chats are safe — please check back in a moment.</p>
+  </div>
+</div>
+
+<div class="topbar">
+  <div class="brand-pill"><span class="dot-live"></span><span id="brandTitle">June Mini Web</span></div>
+  <div class="top-actions">
+    <a class="pill-link primary" id="openWebBtn" href="/login">June Web Login</a>
+    <button class="icon-btn" id="themeBtn" type="button" title="Toggle light/dark theme">◐</button>
+  </div>
+</div>
+
+<main class="card">
+  <div class="hero">
+    <div class="logo-ring">
+      <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>
+      </svg>
+    </div>
+    <h1 id="heroTitle">June Mini Web</h1>
+    <p>Link your WhatsApp in seconds to get your own private <strong>June Web</strong> dashboard + lightweight Mini-Bot.</p>
+  </div>
+
+  <div class="stats">
+    <div class="stat">
+      <div class="stat-val" id="statActive">--</div>
+      <div class="stat-lbl">Active Bots</div>
+    </div>
+    <div class="stat">
+      <div class="stat-val" id="statNodes">--</div>
+      <div class="stat-lbl">Online Nodes</div>
+    </div>
+    <div class="stat">
+      <div class="stat-val" id="statNode">--</div>
+      <div class="stat-lbl">Current Node</div>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab-btn active" id="tabPair" type="button">Pairing Code</button>
+    <button class="tab-btn" id="tabQr" type="button">QR Code</button>
+  </div>
+
+  <!-- Pairing Code Form -->
+  <form id="pairForm">
+    <div class="field">
+      <label for="phoneInput">WhatsApp Number (with country code)</label>
+      <input id="phoneInput" type="tel" inputmode="numeric" placeholder="e.g. 2348012345678" autocomplete="tel" required>
+      <div class="hint">Digits only, no + or spaces. Example: 2348012345678 or 254712345678.</div>
+    </div>
+    <div class="field">
+      <label for="pwdInput">June Web Password (optional)</label>
+      <input id="pwdInput" type="password" placeholder="Min 4 chars (or leave blank to auto-generate)" autocomplete="new-password">
+      <div class="hint">You will use this password to open your private June Web inbox on any device.</div>
+    </div>
+    <button class="btn" id="pairBtn" type="submit">Generate Pairing Code</button>
+  </form>
+
+  <!-- QR Form -->
+  <form id="qrForm" style="display:none">
+    <div class="field">
+      <label for="qrPwdInput">June Web Password (optional)</label>
+      <input id="qrPwdInput" type="password" placeholder="Min 4 chars (or leave blank to auto-generate)" autocomplete="new-password">
+    </div>
+    <button class="btn" id="qrBtn" type="submit">Generate QR Code</button>
+  </form>
+
+  <div class="alert" id="alertBox"></div>
+
+  <div class="result-box" id="resultBox">
+    <div id="codeArea" style="display:none">
+      <div style="font-size:0.82rem;color:var(--sub)">Enter this code inside WhatsApp</div>
+      <div class="code-pill" id="codeDisplay">---- ----</div>
+      <button class="btn secondary" id="copyCodeBtn" type="button">Copy Pairing Code</button>
+    </div>
+    <div id="qrArea" style="display:none">
+      <div style="font-size:0.82rem;color:var(--sub)">Scan with WhatsApp Linked Devices</div>
+      <div class="qr-wrap"><img id="qrImg" alt="WhatsApp QR Code"></div>
+    </div>
+    <div class="pwd-note" id="pwdNote" style="display:none"></div>
+    <div class="poll-status" id="pollStatus">Waiting for WhatsApp confirmation...</div>
+    <a class="btn" id="goChatBtn" href="/chat" style="display:none;text-decoration:none">Open My June Web →</a>
+  </div>
+
+  <div class="steps">
+    <div class="step"><span class="step-num">1</span><span>Open <strong>WhatsApp</strong> on your phone and go to <strong>Settings → Linked Devices</strong>.</span></div>
+    <div class="step"><span class="step-num">2</span><span>Tap <strong>Link a Device</strong> → choose <strong>Link with phone number instead</strong> (or scan QR).</span></div>
+    <div class="step"><span class="step-num">3</span><span>Enter the 8-character code shown above. Once connected, tap <strong>Open My June Web</strong> or send <strong>.menu</strong> in any chat.</span></div>
+  </div>
+</main>
+
+<div class="footer">
+  Already paired? <a href="/login">Open June Web Login</a> · <a href="/admin">Admin</a>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let pollTimer = null;
+
+if (localStorage.getItem('june_mini_theme') === 'light') document.body.classList.add('light');
+$('themeBtn').addEventListener('click', () => {
+  document.body.classList.toggle('light');
+  localStorage.setItem('june_mini_theme', document.body.classList.contains('light') ? 'light' : 'dark');
+});
+
+function showAlert(msg, kind = 'error') {
+  const el = $('alertBox');
+  if (!msg) { el.className = 'alert'; el.textContent = ''; return; }
+  el.className = `alert show ${kind}`;
+  el.textContent = msg;
+}
+
+function stopPolling() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+
+function switchTab(mode) {
+  stopPolling();
+  showAlert('');
+  $('resultBox').classList.remove('show');
+  $('tabPair').classList.toggle('active', mode === 'pair');
+  $('tabQr').classList.toggle('active', mode === 'qr');
+  $('pairForm').style.display = mode === 'pair' ? '' : 'none';
+  $('qrForm').style.display = mode === 'qr' ? '' : 'none';
+}
+$('tabPair').addEventListener('click', () => switchTab('pair'));
+$('tabQr').addEventListener('click', () => switchTab('qr'));
+
+async function refreshStatus() {
+  try {
+    const r = await fetch('/api/hub/status', { cache: 'no-store' });
+    const d = await r.json();
+    if (!d.ok) return;
+    $('brandTitle').textContent = d.brandName || 'June Mini Web';
+    $('heroTitle').textContent = d.brandName || 'June Mini Web';
+    document.title = `${d.brandName || 'June Mini Web'} — Instant WhatsApp Pairing`;
+    $('statActive').textContent = `${d.activeSessions}/${d.totalCapacity}`;
+    $('statNodes').textContent = `${d.onlineNodes}/${d.totalNodes}`;
+    $('statNode').textContent = d.currentNode || 'Node-1';
+    $('maintOverlay').classList.toggle('show', Boolean(d.maintenance));
+    if (d.loggedInPhone) {
+      $('openWebBtn').textContent = 'Open My June Web →';
+      $('openWebBtn').href = '/chat';
+    }
+  } catch (_) {}
+}
+refreshStatus();
+setInterval(refreshStatus, 15000);
+
+function showGeneratedPwd(phone, pwd) {
+  const note = $('pwdNote');
+  if (!pwd) { note.style.display = 'none'; return; }
+  note.style.display = 'block';
+  note.innerHTML = `<strong>Save your June Web login:</strong><br>Number: <code>${phone}</code> · Password: <code>${pwd}</code>`;
+}
+
+$('copyCodeBtn').addEventListener('click', async () => {
+  const code = $('codeDisplay').textContent.trim();
+  try {
+    await navigator.clipboard.writeText(code);
+    $('copyCodeBtn').textContent = 'Copied!';
+    setTimeout(() => { $('copyCodeBtn').textContent = 'Copy Pairing Code'; }, 1800);
+  } catch (_) {}
+});
+
+$('pairForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  stopPolling();
+  showAlert('');
+  const phone = $('phoneInput').value.replace(/[^0-9]/g, '');
+  const password = $('pwdInput').value.trim();
+  if (!phone) return showAlert('Please enter your WhatsApp number with country code.');
+
+  $('pairBtn').disabled = true;
+  $('pairBtn').textContent = 'Connecting to WhatsApp...';
+  try {
+    const r = await fetch('/api/hub/pair', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone, password }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      showAlert(d.error || 'Could not generate pairing code.');
+      return;
+    }
+
+    $('resultBox').classList.add('show');
+    $('qrArea').style.display = 'none';
+    showGeneratedPwd(d.phone, d.generatedPassword);
+
+    if (d.alreadyConnected) {
+      $('codeArea').style.display = 'none';
+      $('pollStatus').textContent = 'Already connected!';
+      $('pollStatus').className = 'poll-status connected';
+      $('goChatBtn').href = d.webUrl || '/chat';
+      $('goChatBtn').style.display = 'block';
+      return;
+    }
+
+    $('codeArea').style.display = 'block';
+    $('codeDisplay').textContent = d.code || '----';
+    $('pollStatus').textContent = `Waiting for WhatsApp confirmation on ${d.nodeId || 'node'}...`;
+    $('pollStatus').className = 'poll-status';
+    $('goChatBtn').style.display = 'none';
+
+    const nodeQ = d.nodeUrl ? `?nodeUrl=${encodeURIComponent(d.nodeUrl)}` : '';
+    pollTimer = setInterval(async () => {
+      try {
+        const pr = await fetch(`/api/hub/pair/${encodeURIComponent(d.phone)}${nodeQ}`, { cache: 'no-store' });
+        const pd = await pr.json();
+        if (pd.connected || pd.status === 'connected') {
+          stopPolling();
+          $('pollStatus').textContent = '✓ Connected! Your June Web is ready.';
+          $('pollStatus').className = 'poll-status connected';
+          $('goChatBtn').href = pd.webUrl || d.webUrl || '/chat';
+          $('goChatBtn').style.display = 'block';
+          refreshStatus();
+        } else if (pd.status === 'not_found') {
+          stopPolling();
+          $('pollStatus').textContent = 'Pairing code expired. Request a new one above.';
+        }
+      } catch (_) {}
+    }, 2500);
+  } catch (e) {
+    showAlert('Network error contacting server.');
+  } finally {
+    $('pairBtn').disabled = false;
+    $('pairBtn').textContent = 'Generate Pairing Code';
+  }
+});
+
+$('qrForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  stopPolling();
+  showAlert('');
+  const password = $('qrPwdInput').value.trim();
+  $('qrBtn').disabled = true;
+  $('qrBtn').textContent = 'Generating QR Code...';
+  try {
+    const r = await fetch('/api/hub/qr', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      showAlert(d.error || 'Could not generate QR code.');
+      return;
+    }
+    $('resultBox').classList.add('show');
+    $('codeArea').style.display = 'none';
+    $('qrArea').style.display = 'block';
+    $('qrImg').src = d.qrDataUrl || '';
+    $('pwdNote').style.display = 'none';
+    $('pollStatus').textContent = 'Scan the QR code in WhatsApp → Linked Devices...';
+    $('pollStatus').className = 'poll-status';
+    $('goChatBtn').style.display = 'none';
+
+    pollTimer = setInterval(async () => {
+      try {
+        const pr = await fetch(`/api/hub/qr/${encodeURIComponent(d.qrId)}`, { cache: 'no-store' });
+        const pd = await pr.json();
+        if (pd.qrDataUrl && pd.qrDataUrl !== $('qrImg').src) $('qrImg').src = pd.qrDataUrl;
+        if (pd.status === 'connected') {
+          stopPolling();
+          showGeneratedPwd(pd.phone, pd.generatedPassword);
+          $('pollStatus').textContent = `✓ Connected (${pd.phone})! Your June Web is ready.`;
+          $('pollStatus').className = 'poll-status connected';
+          $('goChatBtn').href = pd.webUrl || '/chat';
+          $('goChatBtn').style.display = 'block';
+          refreshStatus();
+        } else if (!pr.ok || pd.status === 'expired') {
+          stopPolling();
+          $('pollStatus').textContent = 'QR code expired. Generate a fresh one above.';
+        }
+      } catch (_) {}
+    }, 2500);
+  } catch (_) {
+    showAlert('Network error generating QR code.');
+  } finally {
+    $('qrBtn').disabled = false;
+    $('qrBtn').textContent = 'Generate QR Code';
+  }
+});
+</script>
+</body>
+</html>

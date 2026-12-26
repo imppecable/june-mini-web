@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>June Mini Web — Admin</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --bg: #08101a;
+  --card: #101c2b;
+  --border: #203349;
+  --text: #eef6ff;
+  --sub: #94adc7;
+  --accent: #00a884;
+  --sky: #38bdf8;
+  --danger: #f87171;
+  --warn: #fbbf24;
+}
+body {
+  min-height: 100vh;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  padding: 20px 14px 48px;
+}
+.wrap { max-width: 960px; margin: 0 auto; }
+.head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+.head h1 { font-size: 1.35rem; font-weight: 800; }
+.btn {
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  border-radius: 10px;
+  padding: 9px 14px;
+  font-size: 0.85rem;
+  font-weight: 700;
+  cursor: pointer;
+  text-decoration: none;
+}
+.btn.primary { background: var(--accent); border-color: transparent; color: #fff; }
+.btn.danger { background: rgba(248, 113, 113, 0.14); border-color: rgba(248, 113, 113, 0.45); color: #fecaca; }
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 18px;
+  margin-bottom: 16px;
+}
+.login-box { max-width: 380px; margin: 80px auto; }
+.login-box input, .ctrl-input {
+  width: 100%;
+  background: #0a1420;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 11px 12px;
+  color: var(--text);
+  font-size: 0.92rem;
+  margin: 10px 0 12px;
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.kpi {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 16px;
+}
+.kpi-val { font-size: 1.45rem; font-weight: 800; }
+.kpi-lbl { font-size: 0.76rem; color: var(--sub); text-transform: uppercase; letter-spacing: 0.05em; margin-top: 4px; }
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: center;
+  justify-content: space-between;
+}
+.ctrl-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ctrl-input { width: 96px; margin: 0; }
+table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+th { color: var(--sub); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; }
+.badge {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 700;
+}
+.badge.connected { background: rgba(0, 168, 132, 0.2); color: #6ee7b7; }
+.badge.pairing, .badge.connecting { background: rgba(251, 191, 36, 0.18); color: #fde68a; }
+.badge.disconnected { background: rgba(248, 113, 113, 0.18); color: #fecaca; }
+.table-wrap { overflow-x: auto; }
+.err { color: var(--danger); font-size: 0.84rem; margin-top: 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card login-box" id="loginCard">
+    <h1 style="font-size:1.3rem;margin-bottom:6px">Admin Dashboard</h1>
+    <p style="color:var(--sub);font-size:0.86rem">Enter your ADMIN_PASSWORD to manage sessions and nodes.</p>
+    <form id="adminLoginForm">
+      <input id="adminPwd" type="password" placeholder="Admin password" required>
+      <button class="btn primary" style="width:100%" type="submit">Unlock Admin</button>
+      <div class="err" id="loginErr"></div>
+    </form>
+  </div>
+
+  <div id="dashView" style="display:none">
+    <div class="head">
+      <h1>June Mini Web · Admin</h1>
+      <div style="display:flex;gap:8px">
+        <a class="btn" href="/">Pairing Page</a>
+        <button class="btn" id="refreshBtn" type="button">Refresh</button>
+        <button class="btn danger" id="logoutBtn" type="button">Sign Out</button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="kpi"><div class="kpi-val" id="kConnected">--</div><div class="kpi-lbl">Connected / Active</div></div>
+      <div class="kpi"><div class="kpi-val" id="kCapacity">--</div><div class="kpi-lbl">Max Sessions</div></div>
+      <div class="kpi"><div class="kpi-val" id="kRam">--</div><div class="kpi-lbl">Server RAM (RSS)</div></div>
+      <div class="kpi"><div class="kpi-val" id="kUptime">--</div><div class="kpi-lbl">Uptime · Nodes</div></div>
+    </div>
+
+    <div class="card">
+      <div class="controls">
+        <div class="ctrl-group">
+          <label><input type="checkbox" id="maintChk"> <strong>Maintenance Mode</strong> (blocks new pairing)</label>
+        </div>
+        <div class="ctrl-group">
+          <label for="maxSessInput"><strong>Max Sessions:</strong></label>
+          <input class="ctrl-input" id="maxSessInput" type="number" min="1" max="2000">
+          <button class="btn primary" id="saveSettingsBtn" type="button">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 style="font-size:1rem;margin-bottom:12px">Active Sessions (<span id="sessCount">0</span>)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Phone</th><th>Name</th><th>Status</th><th>Bot Mode</th><th>Action</th></tr>
+          </thead>
+          <tbody id="sessRows"><tr><td colspan="5" style="color:var(--sub)">Loading...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+function fmtSec(s) {
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return h > 0 ? `${h}h ${m}m` : `${m}m ${s % 60}s`;
+}
+
+async function loadStats() {
+  const r = await fetch('/api/admin/stats', { cache: 'no-store' });
+  if (r.status === 401) {
+    $('loginCard').style.display = '';
+    $('dashView').style.display = 'none';
+    return;
+  }
+  const d = await r.json();
+  if (!d.ok) return;
+  $('loginCard').style.display = 'none';
+  $('dashView').style.display = '';
+  const loc = d.local || {};
+  $('kConnected').textContent = `${loc.connectedSessions || 0} / ${loc.activeSessions || 0}`;
+  $('kCapacity').textContent = `${loc.maxSessions || 0}`;
+  $('kRam').textContent = `${loc.rssMB || 0} MB`;
+  $('kUptime').textContent = `${fmtSec(loc.uptimeSec || 0)} · ${d.onlineNodes}/${d.totalNodes}`;
+  $('maintChk').checked = Boolean(loc.maintenance);
+  $('maxSessInput').value = loc.maxSessions || 100;
+
+  const list = d.sessions || [];
+  $('sessCount').textContent = String(list.length);
+  const tbody = $('sessRows');
+  if (!list.length) {
+    tbody.innerHTML = '<tr><td colspan="5" style="color:var(--sub)">No active sessions on this node yet.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = '';
+  for (const s of list) {
+    const tr = document.createElement('tr');
+    const st = s.state || 'disconnected';
+    tr.innerHTML = `
+      <td><code>${s.phone}</code></td>
+      <td>${(s.name || '—').replace(/</g, '&lt;')}</td>
+      <td><span class="badge ${st}">${st}</span></td>
+      <td>${s.botSettings ? `${s.botSettings.mode} (${s.botSettings.prefix})` : '—'}</td>
+      <td><button class="btn danger" data-del="${s.phone}" type="button">Disconnect</button></td>
+    `;
+    tbody.appendChild(tr);
+  }
+  tbody.querySelectorAll('[data-del]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const phone = btn.dataset.del;
+      if (!confirm(`Disconnect and delete WhatsApp session for ${phone}?`)) return;
+      await fetch(`/api/admin/sessions/${encodeURIComponent(phone)}?wipeUser=1`, { method: 'DELETE' });
+      loadStats();
+    });
+  });
+}
+
+$('adminLoginForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  $('loginErr').textContent = '';
+  const r = await fetch('/api/admin/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: $('adminPwd').value }),
+  });
+  const d = await r.json();
+  if (!r.ok || !d.ok) {
+    $('loginErr').textContent = d.error || 'Login failed';
+    return;
+  }
+  $('adminPwd').value = '';
+  loadStats();
+});
+
+$('saveSettingsBtn').addEventListener('click', async () => {
+  await fetch('/api/admin/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      maintenance: $('maintChk').checked,
+      maxSessions: Number($('maxSessInput').value),
+    }),
+  });
+  loadStats();
+});
+
+$('refreshBtn').addEventListener('click', loadStats);
+$('logoutBtn').addEventListener('click', async () => {
+  await fetch('/api/admin/logout', { method: 'POST' });
+  loadStats();
+});
+
+loadStats();
+setInterval(() => {
+  if ($('dashView').style.display !== 'none') loadStats();
+}, 15000);
+</script>
+</body>
+</html>

@@ -1,0 +1,456 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { EventEmitter } = require('node:events');
+
+const { startServer } = require('../index');
+
+function createMockSocketFactory() {
+    const sockets = new Map(); // phone -> mockSock
+
+    const factory = async ({ phone, authDir }) => {
+        fs.mkdirSync(authDir, { recursive: true });
+        const ev = new EventEmitter();
+        const ws = new EventEmitter();
+        const sent = [];
+        const readCalls = [];
+        const sock = {
+            ev,
+            ws,
+            user: null,
+            authState: { creds: { registered: false } },
+            sent,
+            readCalls,
+            async requestPairingCode(num) {
+                return `AB12CD${String(num).slice(-2)}`;
+            },
+            async sendMessage(jid, content, opts) {
+                const msg = {
+                    key: { id: `SENT_${sent.length + 1}`, remoteJid: jid, fromMe: true },
+                    message: { conversation: content.text || '' },
+                    messageTimestamp: Math.floor(Date.now() / 1000),
+                };
+                sent.push({ jid, content, opts, msg });
+                return msg;
+            },
+            async readMessages(keys) {
+                readCalls.push(keys);
+            },
+            async groupFetchAllParticipating() { return {}; },
+            async fetchBlocklist() { return []; },
+            end() { sock.ended = true; },
+        };
+        const saveCreds = async () => {
+            fs.writeFileSync(path.join(authDir, 'creds.json'), JSON.stringify({ registered: true, phone }));
+        };
+        sockets.set(phone, sock);
+        return { sock, state: sock.authState, saveCreds };
+    };
+
+    return { factory, sockets };
+}
+
+function extractCookieHeader(res, prevCookie = '') {
+    const jar = new Map();
+    for (const part of String(prevCookie || '').split(';')) {
+        const idx = part.indexOf('=');
+        if (idx > 0) jar.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
+    }
+    const setCookies = res.headers.getSetCookie ? res.headers.getSetCookie() : [];
+    for (const sc of setCookies) {
+        const first = sc.split(';')[0];
+        const idx = first.indexOf('=');
+        if (idx <= 0) continue;
+        const k = first.slice(0, idx).trim();
+        const v = first.slice(idx + 1).trim();
+        if (!v || /Max-Age=0/i.test(sc)) jar.delete(k);
+        else jar.set(k, v);
+    }
+    return Array.from(jar.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+async function reqJson(base, urlPath, { method = 'GET', body, cookie = '', headers = {} } = {}) {
+    const res = await fetch(`${base}${urlPath}`, {
+        method,
+        redirect: 'manual',
+        headers: {
+            ...(body != null ? { 'Content-Type': 'application/json' } : {}),
+            ...(cookie ? { Cookie: cookie } : {}),
+            ...headers,
+        },
+        body: body != null ? JSON.stringify(body) : undefined,
+    });
+    const nextCookie = extractCookieHeader(res, cookie);
+    let json = null;
+    try { json = await res.json(); } catch (_) {}
+    return { status: res.status, headers: res.headers, json, cookie: nextCookie };
+}
+
+test('1. Multi-tenant isolation, pairing code flow, login/logout & zero cross-user leakage', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-t1-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir: dir,
+        adminPassword: 'super-secret-admin',
+        maxSessions: 10,
+        pairRateIpMax: 20,
+        pairRatePhoneMax: 10,
+        socketFactory: mock.factory,
+        silent: true,
+        bootSaved: false,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        // Unauthenticated requests are strictly blocked
+        const unauthApi = await reqJson(base, '/api/chats');
+        assert.equal(unauthApi.status, 401);
+        const unauthChat = await reqJson(base, '/chat');
+        assert.equal(unauthChat.status, 302);
+        assert.equal(unauthChat.headers.get('location'), '/login');
+
+        // Pair User A & User B
+        const pairA = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone: '2348011112222', password: 'alpha-password' },
+        });
+        assert.equal(pairA.status, 200);
+        assert.equal(pairA.json.ok, true);
+        assert.match(pairA.json.code, /^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+        const cookieA = pairA.cookie;
+
+        const pairB = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone: '254712345678', password: 'bravo-password' },
+        });
+        assert.equal(pairB.status, 200);
+        assert.equal(pairB.json.ok, true);
+        const cookieB = pairB.cookie;
+
+        // Simulate WhatsApp confirming both connections
+        const sockA = mock.sockets.get('2348011112222');
+        const sockB = mock.sockets.get('254712345678');
+        sockA.user = { id: '2348011112222:1@s.whatsapp.net', name: 'Alice' };
+        sockA.authState.creds.registered = true;
+        sockA.ev.emit('connection.update', { connection: 'open' });
+
+        sockB.user = { id: '254712345678:2@s.whatsapp.net', name: 'Bob' };
+        sockB.authState.creds.registered = true;
+        sockB.ev.emit('connection.update', { connection: 'open' });
+
+        // Poll confirms connected
+        const pollA = await reqJson(base, '/api/hub/pair/2348011112222');
+        assert.equal(pollA.json.connected, true);
+
+        // Inject private messages into each tenant's socket
+        const nowSec = Math.floor(Date.now() / 1000);
+        sockA.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'A_MSG_1', remoteJid: '2348099990001@s.whatsapp.net', fromMe: false },
+                message: { conversation: 'Top secret note for Alice' },
+                messageTimestamp: nowSec,
+                pushName: 'Alice Friend',
+            }],
+        });
+        sockB.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'B_MSG_1', remoteJid: '254799990002@s.whatsapp.net', fromMe: false },
+                message: { conversation: 'Private chat only for Bob' },
+                messageTimestamp: nowSec,
+                pushName: 'Bob Friend',
+            }],
+        });
+
+        // User A only sees Alice's chat — NEVER Bob's!
+        const chatsA = await reqJson(base, '/api/chats', { cookie: cookieA });
+        assert.equal(chatsA.status, 200);
+        assert.ok(chatsA.json.chats.some((c) => c.jid === '2348099990001@s.whatsapp.net'));
+        assert.equal(chatsA.json.chats.some((c) => c.jid === '254799990002@s.whatsapp.net'), false);
+
+        // User B only sees Bob's chat — NEVER Alice's!
+        const chatsB = await reqJson(base, '/api/chats', { cookie: cookieB });
+        assert.equal(chatsB.status, 200);
+        assert.ok(chatsB.json.chats.some((c) => c.jid === '254799990002@s.whatsapp.net'));
+        assert.equal(chatsB.json.chats.some((c) => c.jid === '2348099990001@s.whatsapp.net'), false);
+
+        // Logout User A revokes only User A's cookie; User B remains logged in
+        const outA = await reqJson(base, '/api/logout', { method: 'POST', cookie: cookieA });
+        assert.equal(outA.status, 200);
+        const afterOutA = await reqJson(base, '/api/chats', { cookie: cookieA });
+        assert.equal(afterOutA.status, 401);
+        const stillB = await reqJson(base, '/api/chats', { cookie: cookieB });
+        assert.equal(stillB.status, 200);
+
+        // User A can sign back in via /api/hub/login (phone + password)
+        const badLogin = await reqJson(base, '/api/hub/login', {
+            method: 'POST',
+            body: { phone: '2348011112222', password: 'wrong' },
+        });
+        assert.equal(badLogin.status, 401);
+
+        const goodLogin = await reqJson(base, '/api/hub/login', {
+            method: 'POST',
+            body: { phone: '2348011112222', password: 'alpha-password' },
+        });
+        assert.equal(goodLogin.status, 200);
+        const reloggedChatsA = await reqJson(base, '/api/chats', { cookie: goodLogin.cookie });
+        assert.equal(reloggedChatsA.status, 200);
+        assert.ok(reloggedChatsA.json.chats.some((c) => c.jid === '2348099990001@s.whatsapp.net'));
+    } finally {
+        await srv.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('2. Public pairing IP rate limiting, MAX_SESSIONS capacity cap & Admin controls', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-t2-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir: dir,
+        adminPassword: 'admin-pass-123',
+        maxSessions: 1,
+        pairRateIpMax: 2,
+        pairRateIpWindowSec: 60,
+        socketFactory: mock.factory,
+        silent: true,
+        bootSaved: false,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        // 1st pairing succeeds (fills the 1 slot)
+        const p1 = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            headers: { 'x-forwarded-for': '203.0.113.10' },
+            body: { phone: '2348010000001' },
+        });
+        assert.equal(p1.status, 200);
+        assert.ok(p1.json.generatedPassword, 'auto-generates WebChat password when omitted');
+
+        // 2nd pairing from a DIFFERENT IP hits MAX_SESSIONS=1 -> 503
+        const capHit = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            headers: { 'x-forwarded-for': '203.0.113.11' },
+            body: { phone: '2348010000002' },
+        });
+        assert.equal(capHit.status, 503);
+
+        // 2nd & 3rd requests from IP 203.0.113.10 hit IP rate limit (max=2) -> 429 with Retry-After
+        await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            headers: { 'x-forwarded-for': '203.0.113.10' },
+            body: { phone: '2348010000003' },
+        });
+        const rateHit = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            headers: { 'x-forwarded-for': '203.0.113.10' },
+            body: { phone: '2348010000004' },
+        });
+        assert.equal(rateHit.status, 429);
+        assert.ok(Number(rateHit.headers.get('retry-after')) >= 1);
+
+        // Admin auth required
+        const noAdmin = await reqJson(base, '/api/admin/stats');
+        assert.equal(noAdmin.status, 401);
+
+        const adminLogin = await reqJson(base, '/api/admin/login', {
+            method: 'POST',
+            body: { password: 'admin-pass-123' },
+        });
+        assert.equal(adminLogin.status, 200);
+        const adminCookie = adminLogin.cookie;
+
+        // Admin enables maintenance mode & raises maxSessions to 5
+        const upd = await reqJson(base, '/api/admin/settings', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: { maintenance: true, maxSessions: 5 },
+        });
+        assert.equal(upd.status, 200);
+        assert.equal(upd.json.maintenance, true);
+        assert.equal(upd.json.maxSessions, 5);
+
+        // Public status reflects maintenance mode & pairing is blocked with 503
+        const hubSt = await reqJson(base, '/api/hub/status');
+        assert.equal(hubSt.json.maintenance, true);
+        const maintBlocked = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            headers: { 'x-forwarded-for': '203.0.113.99' },
+            body: { phone: '2348010000005' },
+        });
+        assert.equal(maintBlocked.status, 503);
+
+        // Admin deletes session 2348010000001
+        const del = await reqJson(base, '/api/admin/sessions/2348010000001?wipeUser=1', {
+            method: 'DELETE',
+            cookie: adminCookie,
+        });
+        assert.equal(del.status, 200);
+
+        const statsAfter = await reqJson(base, '/api/admin/stats', { cookie: adminCookie });
+        assert.equal(statsAfter.json.local.activeSessions, 0);
+    } finally {
+        await srv.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('3. QR pairing promotion, Mini-Bot commands (.ping, .menu, .mode, .autostatus, .antidelete) & Multi-Node Cluster routing', async () => {
+    const dirNode = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-node-'));
+    const dirCoord = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-coord-'));
+    const mockNode = createMockSocketFactory();
+    const mockCoord = createMockSocketFactory();
+
+    const worker = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        nodeId: 'Node-S2',
+        dataDir: dirNode,
+        maxSessions: 50,
+        clusterSecret: 'cluster-key-xyz',
+        socketFactory: mockNode.factory,
+        silent: true,
+        bootSaved: false,
+    });
+    const workerUrl = `http://127.0.0.1:${worker.port}`;
+
+    const coord = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        nodeId: 'Node-S1',
+        dataDir: dirCoord,
+        maxSessions: 5,
+        clusterNodes: [workerUrl],
+        clusterSecret: 'cluster-key-xyz',
+        pairRateIpMax: 20,
+        socketFactory: mockCoord.factory,
+        silent: true,
+        bootSaved: false,
+    });
+    const coordUrl = `http://127.0.0.1:${coord.port}`;
+
+    try {
+        // Cluster summary aggregates both S1 (5) and S2 (50) -> 55 capacity, 2 online nodes!
+        const st = await reqJson(coordUrl, '/api/hub/status');
+        assert.equal(st.status, 200);
+        assert.equal(st.json.onlineNodes, 2);
+        assert.equal(st.json.totalCapacity, 55);
+
+        // New pairing picks Node-S2 (50 free slots > 5 free slots on Node-S1)!
+        const routed = await reqJson(coordUrl, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone: '2348055551234', password: 'node2-password' },
+        });
+        assert.equal(routed.status, 200);
+        assert.equal(routed.json.nodeId, 'Node-S2');
+        assert.ok(mockNode.sockets.has('2348055551234'), 'pairing socket created on remote worker Node-S2');
+
+        // Exercise Mini-Bot commands on Node-S2 session!
+        const sock = mockNode.sockets.get('2348055551234');
+        sock.user = { id: '2348055551234:1@s.whatsapp.net', name: 'Tester' };
+        sock.authState.creds.registered = true;
+        sock.ev.emit('connection.update', { connection: 'open' });
+
+        const friendJid = '2348090001111@s.whatsapp.net';
+        const nowSec = Math.floor(Date.now() / 1000);
+
+        // Non-owner .ping ignored in default private mode
+        const beforeNonOwner = sock.sent.length;
+        sock.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'CMD_NO_1', remoteJid: friendJid, fromMe: false },
+                message: { conversation: '.ping' },
+                messageTimestamp: nowSec,
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(sock.sent.length, beforeNonOwner, 'private mode ignores non-owner commands');
+
+        // Owner .ping, .mode public, .autostatus on, .antidelete on all work!
+        sock.ev.emit('messages.upsert', {
+            messages: [
+                { key: { id: 'CMD_1', remoteJid: friendJid, fromMe: true }, message: { conversation: '.ping' }, messageTimestamp: nowSec },
+                { key: { id: 'CMD_2', remoteJid: friendJid, fromMe: true }, message: { conversation: '.autostatus on' }, messageTimestamp: nowSec + 1 },
+                { key: { id: 'CMD_3', remoteJid: friendJid, fromMe: true }, message: { conversation: '.antidelete on' }, messageTimestamp: nowSec + 2 },
+                { key: { id: 'CMD_4', remoteJid: friendJid, fromMe: true }, message: { conversation: '.mode public' }, messageTimestamp: nowSec + 3 },
+            ],
+        });
+        await new Promise((r) => setTimeout(r, 80));
+        assert.ok(sock.sent.some((s) => /Pong/i.test(s.content.text)));
+        assert.ok(sock.sent.some((s) => /Auto status viewer is now \*ON\*/i.test(s.content.text)));
+        assert.ok(sock.sent.some((s) => /Anti-delete saver is now \*ON\*/i.test(s.content.text)));
+
+        // Auto-status marks incoming status@broadcast read
+        sock.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'ST_AUTO_1', remoteJid: 'status@broadcast', participant: friendJid, fromMe: false },
+                message: { conversation: 'Hello status' },
+                messageTimestamp: nowSec + 4,
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        assert.ok(sock.readCalls.flat().some((k) => k.id === 'ST_AUTO_1'), 'autostatus sent read receipt');
+
+        // Anti-delete recovers deleted message to self-chat
+        sock.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'DEL_TARGET_1', remoteJid: friendJid, fromMe: false },
+                message: { conversation: 'Oops secret message' },
+                messageTimestamp: nowSec + 5,
+                pushName: 'Friend',
+            }],
+        });
+        sock.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'DEL_REV_1', remoteJid: friendJid, fromMe: false },
+                message: { protocolMessage: { type: 0, key: { id: 'DEL_TARGET_1', remoteJid: friendJid, fromMe: false } } },
+                messageTimestamp: nowSec + 6,
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 60));
+        assert.ok(
+            sock.sent.some((s) => s.jid === '2348055551234@s.whatsapp.net' && /Oops secret message/.test(s.content.text)),
+            'anti-delete forwarded original text to self-chat'
+        );
+
+        // QR pairing flow on local Node-S1
+        const qrPromise = reqJson(coordUrl, '/api/hub/qr', {
+            method: 'POST',
+            body: { password: 'qr-user-pass' },
+        });
+        // Wait a tick for mock socket to be created, then emit QR!
+        await new Promise((r) => setTimeout(r, 40));
+        const qrKey = [...mockCoord.sockets.keys()].find((k) => k.startsWith('qr-'));
+        assert.ok(qrKey, 'QR temporary socket started');
+        const qrSock = mockCoord.sockets.get(qrKey);
+        qrSock.ev.emit('connection.update', { qr: 'MOCK_WHATSAPP_QR_PAYLOAD_12345' });
+
+        const qrRes = await qrPromise;
+        assert.equal(qrRes.status, 200);
+        assert.ok(qrRes.json.qrDataUrl.startsWith('data:image/png;base64,'));
+
+        // Simulate user scanning QR
+        qrSock.user = { id: '2348066667777:3@s.whatsapp.net', name: 'QR User' };
+        qrSock.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 80));
+
+        const qrPoll = await reqJson(coordUrl, `/api/hub/qr/${qrRes.json.qrId}`);
+        assert.equal(qrPoll.status, 200);
+        assert.equal(qrPoll.json.status, 'connected');
+        assert.equal(qrPoll.json.phone, '2348066667777');
+        assert.ok(qrPoll.cookie.includes('june_mini_session='), 'auto-logged in after QR scan');
+    } finally {
+        await coord.stop();
+        await worker.stop();
+        fs.rmSync(dirNode, { recursive: true, force: true });
+        fs.rmSync(dirCoord, { recursive: true, force: true });
+    }
+});
