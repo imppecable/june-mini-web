@@ -3520,10 +3520,16 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  margin-right: 6px;
+  margin-right: 4px;
   color: var(--text-meta-them);
   font-size: 0.72rem;
   vertical-align: middle;
+}
+
+.msg-views::after {
+  content: '·';
+  margin-left: 3px;
+  opacity: 0.75;
 }
 
 .msg-views svg {
@@ -3710,18 +3716,17 @@
 /* ── WhatsApp Channel Question Posts & Question Replies ──────────────────── */
 .question-reply-box {
   background: var(--bg-quote-them);
-  border-left: 3.5px solid var(--accent);
-  border-radius: 8px;
-  padding: 8px 10px;
-  margin-bottom: 6px;
+  border-radius: 10px;
+  padding: 9px 11px;
+  margin-bottom: 7px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
 }
 
 .qr-question {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 6px;
   font-size: 0.78rem;
   line-height: 1.3;
@@ -3736,25 +3741,22 @@
   height: 16px;
   min-width: 16px;
   border-radius: 50%;
-  background: var(--accent-soft);
-  color: var(--accent-text);
-  font-size: 0.7rem;
+  border: 1.4px solid var(--text-secondary);
+  color: var(--text-secondary);
+  font-size: 0.68rem;
   font-weight: 700;
-  margin-top: 1px;
 }
 
 .qr-q-text {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  white-space: nowrap;
   overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .qr-response {
-  font-size: 0.87rem;
+  font-size: 0.92rem;
   line-height: 1.35;
   color: var(--text-primary);
-  padding-left: 22px;
   white-space: pre-wrap;
   word-break: break-word;
 }

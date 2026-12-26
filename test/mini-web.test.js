@@ -1143,7 +1143,7 @@ test('7. Channel Owner/Admin posting, Link Previews (protobuf + OG crawl + send)
                                         questionReplyQuotedMessage: {
                                             serverQuestionId: 140,
                                             quotedQuestion: { conversation: 'Any issues? Reach help wa.me/June_Ultra' },
-                                            quotedResponse: { conversation: 'no just chilling' },
+                                            quotedResponse: { questionResponseMessage: { text: 'no just chilling' } },
                                         },
                                     },
                                 },

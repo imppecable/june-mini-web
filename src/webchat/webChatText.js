@@ -629,6 +629,8 @@ function messageText(msg, opts) {
     const inner = unwrapMessage(msg.message);
     if (inner.conversation) return String(inner.conversation);
     if (inner.extendedTextMessage?.text) return String(inner.extendedTextMessage.text);
+    if (inner.questionResponseMessage?.text) return String(inner.questionResponseMessage.text);
+    if (inner.statusQuestionAnswerMessage?.text) return String(inner.statusQuestionAnswerMessage.text);
     if (inner.richResponseMessage) {
         const richText = extractRichResponseText(inner.richResponseMessage);
         if (richText) return richText;
@@ -1187,12 +1189,13 @@ function questionInfoOf(msg, innerOpt) {
 
     // 1. Question Reply (e.g. Channel admin replying to a follower's answer to a Question post)
     if (foundQr && typeof foundQr === 'object') {
-        const questionText = foundQr.quotedQuestion
-            ? String(messageText({ message: foundQr.quotedQuestion }) || '').trim().slice(0, 200)
-            : '';
-        const responseText = foundQr.quotedResponse
-            ? String(messageText({ message: foundQr.quotedResponse }) || '').trim().slice(0, 260)
-            : '';
+        const cleanQText = (node, max) => {
+            if (!node) return '';
+            const t = String(messageText({ message: node }) || '').trim();
+            return (!t || t === '· Unsupported message ·') ? '' : t.slice(0, max);
+        };
+        const questionText = cleanQText(foundQr.quotedQuestion, 200);
+        const responseText = cleanQText(foundQr.quotedResponse, 260);
         if (questionText || responseText) {
             return {
                 kind: 'reply',
