@@ -37,6 +37,7 @@ const { createAuthStore, normalizePhone, isValidPhone } = require('./src/authSto
 const { createSessionManager } = require('./src/sessionManager');
 const { createClusterManager } = require('./src/cluster');
 const { createWorkerAgent, verifySsoToken, safeEqual } = require('./src/workerAgent');
+const { createUpdater } = require('./src/updater');
 const { createPublicRouter } = require('./src/routes/publicApi');
 const { createAdminRouter } = require('./src/routes/adminApi');
 const { createInternalRouter } = require('./src/routes/internalApi');
@@ -50,6 +51,7 @@ function createApp(overrides = {}) {
     const authStore = createAuthStore(config);
 
     let workerAgent = null;
+    let stopHook = null;
     const sessionManager = createSessionManager({
         config,
         authStore,
@@ -58,9 +60,21 @@ function createApp(overrides = {}) {
         onSessionChange: () => workerAgent?.sendHeartbeat?.().catch?.(() => {}),
         log,
     });
+    const updater = overrides.updater || createUpdater({
+        config,
+        rootDir: overrides.updaterRootDir || __dirname,
+        execFileImpl: overrides.updaterExecFile,
+        onBeforeRestart: async () => {
+            if (typeof stopHook === 'function') await stopHook();
+            else await close();
+        },
+        onExit: overrides.onUpdateExit,
+        log,
+    });
     workerAgent = createWorkerAgent({
         config,
         sessionManager,
+        updater,
         fetchImpl: overrides.fetchImpl,
         log,
     });
@@ -114,14 +128,14 @@ function createApp(overrides = {}) {
     });
 
     // Internal Coordinator <-> Worker API (/internal/*, protected by x-cluster-secret).
-    const internalRouter = createInternalRouter({ config, sessionManager, workerAgent });
+    const internalRouter = createInternalRouter({ config, sessionManager, workerAgent, updater });
     app.use(internalRouter);
 
     // Public pages & hub routes:
     // - In Worker Mode (COORDINATOR_URL set): redirect public visitors to Render Hub and lock down raw /api/hub/*
     // - In Standalone Mode: serve full public pairing, login, and admin UIs directly.
     const publicRouter = createPublicRouter({ config, authStore, sessionManager, cluster });
-    const adminRouter = createAdminRouter({ config, authStore, sessionManager, cluster });
+    const adminRouter = createAdminRouter({ config, authStore, sessionManager, cluster, updater });
 
     if (config.isWorkerMode) {
         app.get('/', (req, res) => res.redirect(config.coordinatorUrl));
@@ -205,7 +219,9 @@ function createApp(overrides = {}) {
         authStore.destroy();
     }
 
-    return { app, config, authStore, sessionManager, cluster, workerAgent, close };
+    function setStopHook(fn) { stopHook = fn; }
+
+    return { app, config, authStore, sessionManager, cluster, workerAgent, updater, setStopHook, close };
 }
 
 async function startServer(overrides = {}) {
@@ -254,6 +270,7 @@ async function startServer(overrides = {}) {
         await new Promise((resolve) => server.close(() => resolve()));
         await ctx.close();
     }
+    ctx.setStopHook(stop);
 
     return { ...ctx, server, port, stop };
 }

@@ -1250,23 +1250,42 @@
   color: var(--text-secondary);
 }
 
-/* Media inside bubbles — reserved boxes prevent layout jumps */
+/* Media inside bubbles — full-width edge-to-edge inside media cards (no awkward side gaps) */
+.bubble:has(> .media-wrap .media-img:not(.sticker)),
+.bubble:has(> .media-wrap .media-video) {
+  max-width: min(330px, 76vw);
+}
+
 .media-wrap {
-  margin-bottom: 2px;
-  border-radius: 6px;
+  margin-bottom: 4px;
+  border-radius: 7px;
   overflow: hidden;
 }
 
 .media-img {
   display: block;
-  max-width: min(260px, 64vw);
-  max-height: 280px;
+  max-width: min(314px, 72vw);
+  max-height: 360px;
   min-width: 130px;
   min-height: 90px;
+  width: auto;
+  height: auto;
   object-fit: cover;
-  border-radius: 6px;
+  border-radius: 7px;
   cursor: pointer;
   background: rgba(0, 0, 0, 0.14);
+}
+
+.bubble:has(.msg-text) > .media-wrap {
+  width: 100%;
+}
+
+.bubble:has(.msg-text) > .media-wrap .media-img:not(.sticker),
+.bubble:has(.msg-text) > .media-wrap .media-video {
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  max-height: 380px;
 }
 
 .media-img.sticker {
@@ -1385,11 +1404,12 @@
 
 .media-video {
   display: block;
-  width: min(260px, 64vw);
-  max-height: 280px;
+  width: min(314px, 72vw);
+  max-width: 100%;
+  max-height: 360px;
   min-height: 150px;
   background: #000;
-  border-radius: 6px;
+  border-radius: 7px;
 }
 
 /* Custom WhatsApp Voice Note Player */
@@ -3513,10 +3533,18 @@
   margin-top: 4px;
 }
 
-#messages.is-channel-thread .msg-row.channel-post .media-img,
+#messages.is-channel-thread .msg-row.channel-post .media-wrap {
+  width: 100%;
+  margin-bottom: 6px;
+  border-radius: 10px;
+}
+
+#messages.is-channel-thread .msg-row.channel-post .media-img:not(.sticker),
 #messages.is-channel-thread .msg-row.channel-post .media-video {
   width: 100%;
-  max-height: 440px;
+  max-width: 100%;
+  height: auto;
+  max-height: 520px;
   object-fit: cover;
   border-radius: 10px;
 }

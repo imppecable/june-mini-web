@@ -4,7 +4,7 @@ const express = require('express');
 const { createRateLimiter, getClientIp } = require('../rateLimit');
 const { normalizePhone } = require('../authStore');
 
-function createAdminRouter({ config, authStore, sessionManager, cluster }) {
+function createAdminRouter({ config, authStore, sessionManager, cluster, updater }) {
     const router = express.Router();
     const json = express.json({ limit: '64kb' });
     const adminLoginLimiter = createRateLimiter({ max: 10, windowMs: 5 * 60 * 1000 });
@@ -76,6 +76,25 @@ function createAdminRouter({ config, authStore, sessionManager, cluster }) {
         const wipeUser = req.query.wipeUser === '1' || req.query.wipeUser === 'true';
         await sessionManager.removeSession(phone, { deleteFiles: true, deleteUser: wipeUser });
         res.json({ ok: true, phone, deleted: true });
+    });
+
+    router.get('/api/admin/updates/check', requireAdmin, async (req, res) => {
+        if (!updater) return res.status(501).json({ ok: false, error: 'updater_not_configured' });
+        try {
+            res.json(await updater.checkForUpdates());
+        } catch (err) {
+            res.status(500).json({ ok: false, error: err?.message || 'Update check failed' });
+        }
+    });
+
+    router.post('/api/admin/updates/apply', requireAdmin, json, async (req, res) => {
+        if (!updater) return res.status(501).json({ ok: false, error: 'updater_not_configured' });
+        try {
+            const scheduleRestart = req.body?.scheduleRestart !== false;
+            res.json(await updater.applyUpdate({ scheduleRestart }));
+        } catch (err) {
+            res.status(500).json({ ok: false, error: err?.message || 'Update failed' });
+        }
     });
 
     router.destroyLimiters = () => adminLoginLimiter.destroy();

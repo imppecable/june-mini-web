@@ -101,6 +101,12 @@ function createConfig(overrides = {}) {
         internalUrl: String(overrides.internalUrl ?? (process.env.WORKER_INTERNAL_URL || process.env.PUBLIC_URL || '')).trim().replace(/\/+$/, ''),
         directPublicUrl: String(overrides.directPublicUrl ?? (process.env.DIRECT_PUBLIC_URL || '')).trim().replace(/\/+$/, ''),
         heartbeatIntervalMs: (overrides.heartbeatIntervalSec ?? numEnv('HEARTBEAT_INTERVAL_SEC', 30, 5)) * 1000,
+
+        // Remote git auto-update settings
+        updateRemote: String(overrides.updateRemote ?? (process.env.UPDATE_REMOTE || 'origin')).trim() || 'origin',
+        updateBranch: String(overrides.updateBranch ?? (process.env.UPDATE_BRANCH || 'auto')).trim() || 'auto',
+        updateRestartCmd: String(overrides.updateRestartCmd ?? (process.env.UPDATE_RESTART_CMD || '')).trim(),
+        updateExitCode: overrides.updateExitCode ?? numEnv('UPDATE_EXIT_CODE', 1, 0),
     };
 
     cfg.isWorkerMode = Boolean(cfg.coordinatorUrl) && !(overrides.standaloneMode ?? boolEnv('STANDALONE_MODE', false));

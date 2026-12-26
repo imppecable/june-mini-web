@@ -1328,5 +1328,94 @@ test('7. Channel Owner/Admin posting, Link Previews (protobuf + OG crawl + send)
     }
 });
 
+test('8. Worker Smart Updater: protects /internal/update/*, skips restart when up to date, pulls & flushes cleanly when behind', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-upd-'));
+    const gitState = { sha: '1111aaa0000', remote: '1111aaa0000', behind: 0, pulls: 0, exits: [] };
+    const execFileImpl = async (cmd, args) => {
+        if (cmd === 'git') {
+            const k = args.join(' ');
+            if (k === 'rev-parse HEAD') return { stdout: gitState.sha + '\n', stderr: '' };
+            if (k === 'rev-parse --short HEAD') return { stdout: gitState.sha.slice(0, 7) + '\n', stderr: '' };
+            if (k === 'rev-parse --abbrev-ref HEAD') return { stdout: 'main\n', stderr: '' };
+            if (k.startsWith('log -1')) return { stdout: 'Init\n', stderr: '' };
+            if (k.startsWith('fetch ')) return { stdout: '', stderr: '' };
+            if (k === 'rev-parse origin/main') return { stdout: gitState.remote + '\n', stderr: '' };
+            if (k === 'rev-parse --short origin/main') return { stdout: gitState.remote.slice(0, 7) + '\n', stderr: '' };
+            if (k.startsWith('rev-list --count')) return { stdout: `${gitState.behind}\n`, stderr: '' };
+            if (k.startsWith('log --oneline')) return { stdout: `${gitState.remote.slice(0, 7)} New release\n`, stderr: '' };
+            if (k.startsWith('diff --name-only')) return { stdout: 'src/webchat/webChat.js\n', stderr: '' };
+            if (k.startsWith('pull ') || k.startsWith('reset ')) {
+                gitState.pulls++;
+                gitState.sha = gitState.remote;
+                gitState.behind = 0;
+                return { stdout: 'Fast-forward\n', stderr: '' };
+            }
+        }
+        return { stdout: '', stderr: '' };
+    };
+
+    const srv = await startServer({
+        port: 0,
+        dataDir: tmpDir,
+        nodeId: 'Test-Worker-Upd',
+        clusterSecret: 'super-cluster-key',
+        adminPassword: 'worker-admin-password',
+        silent: true,
+        bootSaved: false,
+        startHeartbeat: false,
+        updaterExecFile: execFileImpl,
+        onUpdateExit: (code) => gitState.exits.push(code),
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        // Unauthorized without x-cluster-secret
+        const unauth = await reqJson(base, '/internal/update/check');
+        assert.equal(unauth.status, 403);
+
+        // Authorized check when up to date
+        const chk0 = await reqJson(base, '/internal/update/check', {
+            headers: { 'x-cluster-secret': 'super-cluster-key' },
+        });
+        assert.equal(chk0.status, 200);
+        assert.equal(chk0.json.hasUpdate, false);
+        assert.equal(chk0.json.status, 'up_to_date');
+
+        // Apply when up to date MUST NOT pull or restart
+        const app0 = await reqJson(base, '/internal/update/apply', {
+            method: 'POST',
+            headers: { 'x-cluster-secret': 'super-cluster-key' },
+            body: {},
+        });
+        assert.equal(app0.status, 200);
+        assert.equal(app0.json.updated, false);
+        assert.equal(app0.json.restarted, false);
+        assert.equal(gitState.pulls, 0);
+        assert.equal(gitState.exits.length, 0);
+
+        // Simulate new remote commit -> pulls and schedules graceful stop + exit
+        gitState.remote = '2222bbb0000';
+        gitState.behind = 1;
+        const app1 = await reqJson(base, '/internal/update/apply', {
+            method: 'POST',
+            headers: { 'x-cluster-secret': 'super-cluster-key' },
+            body: { scheduleRestart: true },
+        });
+        assert.equal(app1.status, 200);
+        assert.equal(app1.json.updated, true);
+        assert.equal(app1.json.restarted, true);
+        assert.equal(app1.json.fromCommit, '1111aaa');
+        assert.equal(app1.json.toCommit, '2222bbb');
+        assert.equal(gitState.pulls, 1);
+
+        // Wait for scheduled clean restart callback (~700ms)
+        await new Promise((r) => setTimeout(r, 950));
+        assert.deepEqual(gitState.exits, [1], 'Graceful stop ran and exited cleanly with supervisor restart code 1');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
 
 

@@ -4,7 +4,7 @@ const express = require('express');
 const { normalizePhone } = require('../authStore');
 const { safeEqual } = require('../workerAgent');
 
-function createInternalRouter({ config, sessionManager, workerAgent }) {
+function createInternalRouter({ config, sessionManager, workerAgent, updater }) {
     const router = express.Router();
     const json = express.json({ limit: '64kb' });
 
@@ -79,6 +79,31 @@ function createInternalRouter({ config, sessionManager, workerAgent }) {
         config.saveRuntime();
         workerAgent.sendHeartbeat().catch(() => {});
         res.json({ ok: true, maintenance: config.maintenance, maxSessions: config.maxSessions });
+    });
+
+    router.get('/internal/update/check', requireClusterSecret, async (req, res) => {
+        if (!updater) {
+            return res.status(501).json({ ok: false, error: 'updater_not_configured' });
+        }
+        try {
+            const info = await updater.checkForUpdates();
+            res.json(info);
+        } catch (err) {
+            res.status(500).json({ ok: false, error: err?.message || 'Update check failed' });
+        }
+    });
+
+    router.post('/internal/update/apply', requireClusterSecret, json, async (req, res) => {
+        if (!updater) {
+            return res.status(501).json({ ok: false, error: 'updater_not_configured' });
+        }
+        try {
+            const scheduleRestart = req.body?.scheduleRestart !== false;
+            const result = await updater.applyUpdate({ scheduleRestart });
+            res.json(result);
+        } catch (err) {
+            res.status(500).json({ ok: false, error: err?.message || 'Update failed' });
+        }
     });
 
     return router;

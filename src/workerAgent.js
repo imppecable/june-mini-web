@@ -25,7 +25,7 @@ function verifySsoToken(token, secret) {
     return { phone, exp };
 }
 
-function createWorkerAgent({ config, sessionManager, fetchImpl, log = console.log }) {
+function createWorkerAgent({ config, sessionManager, updater, fetchImpl, log = console.log }) {
     const doFetch = fetchImpl || global.fetch;
     let timer = null;
     let stopped = false;
@@ -33,6 +33,7 @@ function createWorkerAgent({ config, sessionManager, fetchImpl, log = console.lo
     function buildPayload() {
         const mem = process.memoryUsage();
         const sessList = sessionManager.listSessions();
+        const ver = updater?.getVersionSync?.() || null;
         return {
             nodeId: config.nodeId,
             internalUrl: config.internalUrl || config.publicUrl || '',
@@ -41,6 +42,9 @@ function createWorkerAgent({ config, sessionManager, fetchImpl, log = console.lo
             activeSessions: sessionManager.activeCount(),
             connectedSessions: sessionManager.connectedCount(),
             maintenance: Boolean(config.maintenance),
+            gitCommit: ver?.shortCommit || '',
+            gitBranch: ver?.branch || '',
+            appVersion: ver?.appVersion || '',
             memMB: Math.round(mem.rss / 1024 / 1024),
             heapUsedMB: Math.round(mem.heapUsed / 1024 / 1024),
             uptimeSec: Math.floor(process.uptime()),
