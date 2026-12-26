@@ -924,4 +924,263 @@ test('6. WhatsApp Channel (@newsletter): plaintext photo/sticker media without m
     }
 });
 
+test('7. Channel Owner/Admin posting, Link Previews, Questions/Replies, newsletterFetchMessages hydration & Channel Reactions/Views', async () => {
+    const { proto: waProto } = require('@whiskeysockets/baileys');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-chan-ux-'));
+    const phone = '2348088899900';
+    const ownerChanJid = '120363402430393036@newsletter';
+    const subChanJid = '120363999999999999@newsletter';
+
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir: tmpDir,
+        maxSessions: 10,
+        socketFactory: mock.factory,
+        silent: true,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'chanux123' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Channel Owner' };
+        sock.authState.creds.me = sock.user;
+        sock.authState.creds.registered = true;
+
+        const sentCalls = [];
+        const origSend = sock.sendMessage.bind(sock);
+        sock.sendMessage = async (jid, payload, opts) => {
+            sentCalls.push({ jid, payload });
+            return origSend(jid, payload, opts);
+        };
+
+        const reactCalls = [];
+        sock.newsletterReactMessage = async (jid, serverId, reaction) => {
+            reactCalls.push({ jid, serverId, reaction });
+        };
+
+        sock.newsletterMetadata = async (_type, jid) => {
+            if (jid === ownerChanJid) {
+                return {
+                    id: ownerChanJid,
+                    thread_metadata: { name: { text: 'J.X.O²' }, subscribers_count: 1620 },
+                    viewer_metadata: { role: 'OWNER', mute: 'OFF' },
+                };
+            }
+            return {
+                id: subChanJid,
+                thread_metadata: { name: { text: 'Read Only News' }, subscribers_count: 500 },
+                viewer_metadata: { role: 'SUBSCRIBER', mute: 'OFF' },
+            };
+        };
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        const post1Sec = nowSec - 300;
+        const missedPostSec = nowSec - 120;
+
+        // Encode a protobuf <plaintext> payload for a missed edited post with rich Link Preview!
+        const fakeThumb = Buffer.concat([
+            Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01]),
+            Buffer.alloc(16, 0x42),
+            Buffer.from([0xFF, 0xD9]),
+        ]);
+        const missedPlaintextBytes = waProto.Message.encode({
+            extendedTextMessage: {
+                text: 'JUNEX HOSTING — https://host.junex.space',
+                matchedText: 'https://host.junex.space',
+                canonicalUrl: 'https://host.junex.space',
+                title: 'JuneX Hosting | High-Speed Panel',
+                description: 'Deploy your bots & web services with instant uptime.',
+                jpegThumbnail: fakeThumb,
+            },
+        }).finish();
+
+        sock.newsletterFetchMessages = async (jid) => {
+            if (jid !== ownerChanJid) return { tag: 'iq', attrs: {}, content: [] };
+            return {
+                tag: 'iq',
+                attrs: { type: 'result' },
+                content: [
+                    {
+                        tag: 'message_updates',
+                        attrs: {},
+                        content: [
+                            // Existing post matched by close timestamp -> enriches views + reactions + server_id without duplicating!
+                            {
+                                tag: 'message',
+                                attrs: { id: 'SRV_142', server_id: '142', t: String(post1Sec) },
+                                content: [
+                                    { tag: 'views_count', attrs: { count: '118' } },
+                                    {
+                                        tag: 'reactions',
+                                        attrs: {},
+                                        content: [
+                                            { tag: 'reaction', attrs: { code: '❤️', count: '45' } },
+                                            { tag: 'reaction', attrs: { code: '💛', count: '32' } },
+                                        ],
+                                    },
+                                ],
+                            },
+                            // Previously missed edited post hydrated via <plaintext> protobuf!
+                            {
+                                tag: 'message',
+                                attrs: { id: 'SRV_143', server_id: '143', t: String(missedPostSec), edit: '7' },
+                                content: [
+                                    { tag: 'views_count', attrs: { count: '94' } },
+                                    { tag: 'plaintext', attrs: {}, content: missedPlaintextBytes },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+            };
+        };
+
+        sock.ev.emit('connection.update', { connection: 'open' });
+
+        // Push 3 messages into the owner channel:
+        // 1. Existing post with different stanza ID (should be matched by timestamp to server_id 142!)
+        // 2. Question post (questionMessage wrapper / isQuestion: true)
+        // 3. Question reply (questionReplyQuotedMessage with quotedQuestion + quotedResponse)
+        sock.ev.emit('messages.upsert', {
+            messages: [
+                {
+                    key: { id: 'HIST_POST_1', remoteJid: ownerChanJid, fromMe: true },
+                    messageTimestamp: post1Sec,
+                    message: { conversation: 'Welcome to J.X.O² channel!' },
+                },
+                {
+                    key: { id: 'CH_Q_POST', remoteJid: ownerChanJid, fromMe: true },
+                    messageTimestamp: nowSec - 60,
+                    message: {
+                        questionMessage: {
+                            message: {
+                                extendedTextMessage: {
+                                    text: 'Any issues? Reach help wa.me/June_Ultra',
+                                    contextInfo: { isQuestion: true },
+                                },
+                            },
+                        },
+                    },
+                },
+                {
+                    key: { id: 'CH_Q_REPLY', remoteJid: ownerChanJid, fromMe: true },
+                    messageTimestamp: nowSec - 30,
+                    message: {
+                        questionReplyMessage: {
+                            message: {
+                                extendedTextMessage: {
+                                    text: '🌑',
+                                    contextInfo: {
+                                        questionReplyQuotedMessage: {
+                                            serverQuestionId: 140,
+                                            quotedQuestion: { conversation: 'Any issues? Reach help wa.me/June_Ultra' },
+                                            quotedResponse: { conversation: 'no just chilling' },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            ],
+        });
+
+        // 1. Open OWNER channel -> verify canPost: true, role: 'OWNER', hydration of views/reactions/missed post/link preview/questions
+        const ownerRes = await reqJson(base, `/api/messages?jid=${encodeURIComponent(ownerChanJid)}`, { cookie });
+        assert.equal(ownerRes.status, 200);
+        assert.equal(ownerRes.json.channelInfo?.role, 'OWNER');
+        assert.equal(ownerRes.json.channelInfo?.canPost, true);
+        assert.equal(ownerRes.json.channelInfo?.subscribers, 1620);
+
+        const msgs = ownerRes.json.messages || [];
+        // Existing post enriched in-place (no duplicate!)
+        const p1Matches = msgs.filter((m) => m.id === 'HIST_POST_1' || m.id === 'SRV_142');
+        assert.equal(p1Matches.length, 1, 'timestamp-matched channel post is enriched in-place without duplication');
+        assert.equal(p1Matches[0].id, 'HIST_POST_1');
+        assert.equal(p1Matches[0].serverId, '142');
+        assert.equal(p1Matches[0].channelViews, 118);
+        assert.deepEqual(
+            p1Matches[0].reactions.map((r) => [r.emoji, r.count]),
+            [['❤️', 45], ['💛', 32]]
+        );
+
+        // Missed edited post hydrated with rich Link Preview!
+        const pMissed = msgs.find((m) => m.id === 'SRV_143');
+        assert.ok(pMissed, 'missed channel post hydrated from newsletterFetchMessages <plaintext>');
+        assert.equal(pMissed.edited, true);
+        assert.equal(pMissed.channelViews, 94);
+        assert.equal(pMissed.linkPreview?.title, 'JuneX Hosting | High-Speed Panel');
+        assert.equal(pMissed.linkPreview?.domain, 'host.junex.space');
+        assert.ok(pMissed.linkPreview?.thumbnail?.startsWith('data:image/jpeg;base64,'));
+
+        // Question post & Question reply parsed cleanly!
+        const qPost = msgs.find((m) => m.id === 'CH_Q_POST');
+        assert.equal(qPost?.question?.kind, 'question');
+        const qReply = msgs.find((m) => m.id === 'CH_Q_REPLY');
+        assert.equal(qReply?.question?.kind, 'reply');
+        assert.equal(qReply?.question?.questionText, 'Any issues? Reach help wa.me/June_Ultra');
+        assert.equal(qReply?.question?.responseText, 'no just chilling');
+
+        // 2. OWNER can POST /api/send to their own channel; SUBSCRIBER gets 403!
+        const ownerSend = await reqJson(base, '/api/send', {
+            method: 'POST',
+            cookie,
+            body: { jid: ownerChanJid, text: 'Fresh channel update from June Web!' },
+        });
+        assert.equal(ownerSend.status, 200, 'channel owner can post updates via /api/send');
+        assert.ok(sentCalls.some((c) => c.jid === ownerChanJid && c.payload?.text === 'Fresh channel update from June Web!'));
+
+        const subMsgs = await reqJson(base, `/api/messages?jid=${encodeURIComponent(subChanJid)}`, { cookie });
+        assert.equal(subMsgs.status, 200);
+        assert.equal(subMsgs.json.channelInfo?.role, 'SUBSCRIBER');
+        assert.equal(subMsgs.json.channelInfo?.canPost, false);
+
+        const subSend = await reqJson(base, '/api/send', {
+            method: 'POST',
+            cookie,
+            body: { jid: subChanJid, text: 'Should be blocked' },
+        });
+        assert.equal(subSend.status, 403, 'subscriber cannot post to read-only channel');
+
+        // 3. Reacting to a channel post via POST /api/react uses newsletterReactMessage + updates aggregated counts + GET /api/reactions!
+        const reactRes = await reqJson(base, '/api/react', {
+            method: 'POST',
+            cookie,
+            body: { jid: ownerChanJid, msgId: 'HIST_POST_1', emoji: '🔥' },
+        });
+        assert.equal(reactRes.status, 200);
+        assert.equal(reactCalls.length, 1);
+        assert.deepEqual(reactCalls[0], { jid: ownerChanJid, serverId: '142', reaction: '🔥' });
+        assert.ok(reactRes.json.reactions.some((r) => r.emoji === '🔥' && r.count === 1 && r.byMe === true));
+
+        const rxBreakdown = await reqJson(base, `/api/reactions?jid=${encodeURIComponent(ownerChanJid)}&msgId=HIST_POST_1`, { cookie });
+        assert.equal(rxBreakdown.status, 200);
+        assert.equal(rxBreakdown.json.isChannel, true);
+        assert.equal(rxBreakdown.json.total, 78);
+
+        // 4. Live newsletter.view & newsletter.reaction socket events update SQLite live!
+        sock.ev.emit('newsletter.view', { id: ownerChanJid, server_id: '142', count: 145 });
+        sock.ev.emit('newsletter.reaction', { id: ownerChanJid, server_id: '142', reaction: { code: '❤️', count: 50 } });
+        await new Promise((r) => setTimeout(r, 40));
+
+        const afterLive = await reqJson(base, `/api/messages?jid=${encodeURIComponent(ownerChanJid)}`, { cookie });
+        const updatedP1 = (afterLive.json.messages || []).find((m) => m.id === 'HIST_POST_1');
+        assert.equal(updatedP1?.channelViews, 145);
+        assert.ok(updatedP1?.reactions?.some((r) => r.emoji === '❤️' && r.count === 50));
+    } finally {
+        await srv.stop();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+
 

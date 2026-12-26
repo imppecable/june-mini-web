@@ -50,10 +50,12 @@ const {
     quotedDescriptor, editedTextFromProtocol, digits, msgSenderOf, protoTypeOf, secretEditOf,
     messageText, mediaKindOf, isSilentRow, extractMentions, isSystemStub,
     isSystemNoticeText, normalizeStubNoticeText, forwardedNewsletterOf,
-    memberLabelOf, statusMentionOf, groupInviteOf, callLogInfoOf, isForwardedMsg, isViewOnceMsg, viewOnceInfo, viewOnceLabel, toLongNumber,
+    memberLabelOf, statusMentionOf, groupInviteOf, callLogInfoOf,
+    linkPreviewOf, questionInfoOf, formatMetaReactions,
+    isForwardedMsg, isViewOnceMsg, viewOnceInfo, viewOnceLabel, toLongNumber,
 } = require('./webChatText');
 const { decryptEdit } = require('./msgSecret');
-const { proto: waProto } = require('@whiskeysockets/baileys');
+const { proto: waProto, getBinaryNodeChild, getBinaryNodeChildren } = require('@whiskeysockets/baileys');
 const { createWebChatStore } = require('./webChatStore');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -2499,17 +2501,118 @@ function attachChatUI(app, deps) {
     /* ── Updates: statuses (24h) and channels ──────────────────────────── */
     const STATUS_WINDOW_MS = 24 * 60 * 60 * 1000;
     const channelNames = new Map();
-    // Channel name and picture from WhatsApp, cached for an hour.
+    // Channel name, picture, subscribers and viewer role from WhatsApp, cached for an hour.
     const channelMeta = new Map();
+    const channelSyncAt = new Map();
+    const channelSyncInFlight = new Map();
+    const channelSubscribed = new Set();
+    const channelServerIdMap = new Map(); // jid -> Map(serverId -> localMsgId)
+
+    function rememberChannelServerId(jid, serverId, localMsgId) {
+        const sid = String(serverId || '').trim();
+        const mid = String(localMsgId || '').trim();
+        if (!jid || !sid || !mid) return;
+        let m = channelServerIdMap.get(jid);
+        if (!m) { m = new Map(); channelServerIdMap.set(jid, m); }
+        m.set(sid, mid);
+    }
+
+    function resolveChannelMsgIdByServerId(jid, serverId) {
+        const sid = String(serverId || '').trim();
+        if (!jid || !sid) return null;
+        const mapped = channelServerIdMap.get(jid)?.get(sid);
+        if (mapped) return mapped;
+        // Fallback scan over recent stored messages + SQLite meta
+        const bucket = store?.messages?.get(jid);
+        if (bucket) {
+            for (const [mid, m] of bucket.entries()) {
+                const mSid = m?.key?.server_id || (m?.newsletterServerId ? toLongNumber(m.newsletterServerId) : null);
+                if (mSid && String(mSid) === sid) {
+                    rememberChannelServerId(jid, sid, mid);
+                    return mid;
+                }
+            }
+        }
+        try {
+            const recent = chatStore.pageBefore([jid], Number.MAX_SAFE_INTEGER, 120);
+            const metas = chatStore.getMsgMetas(jid, recent.map((r) => r.id));
+            for (const r of recent) {
+                const mt = metas.get(r.id);
+                if (mt?.serverId && String(mt.serverId) === sid) {
+                    rememberChannelServerId(jid, sid, r.id);
+                    return r.id;
+                }
+                if (r.id === sid) {
+                    rememberChannelServerId(jid, sid, r.id);
+                    return r.id;
+                }
+            }
+        } catch (_) {}
+        return null;
+    }
+
+    function applyChannelReactionDelta(existingList, code, countOrDelta, { absolute = true, myEmoji = null } = {}) {
+        const map = new Map();
+        for (const r of (Array.isArray(existingList) ? existingList : [])) {
+            if (r && r.emoji && Number(r.count) > 0) map.set(String(r.emoji), Math.round(Number(r.count)));
+        }
+        const emoji = String(code || '').trim();
+        if (emoji) {
+            const next = absolute
+                ? Math.max(0, Math.round(Number(countOrDelta) || 0))
+                : Math.max(0, (map.get(emoji) || 0) + Math.round(Number(countOrDelta) || 0));
+            if (next > 0) map.set(emoji, next);
+            else map.delete(emoji);
+        }
+        return Array.from(map.entries())
+            .map(([e, c]) => ({ emoji: e, count: c, ...(myEmoji && myEmoji === e ? { byMe: true } : {}) }))
+            .sort((a, b) => b.count - a.count || a.emoji.localeCompare(b.emoji));
+    }
+
+    function handleNewsletterReaction(ev) {
+        try {
+            const jid = String(ev?.id || '').trim();
+            const serverId = String(ev?.server_id || '').trim();
+            const code = String(ev?.reaction?.code || '').trim();
+            const count = ev?.reaction?.count;
+            if (!jid.endsWith('@newsletter') || !serverId || !code) return;
+            const msgId = resolveChannelMsgIdByServerId(jid, serverId) || serverId;
+            const cur = chatStore.getMsgMeta(jid, msgId) || {};
+            const myEmoji = typeof cur.myChannelReaction === 'string' ? cur.myChannelReaction : '';
+            const nextList = count != null && Number.isFinite(Number(count))
+                ? applyChannelReactionDelta(cur.channelReactions, code, Number(count), { absolute: true, myEmoji })
+                : applyChannelReactionDelta(cur.channelReactions, code, 1, { absolute: false, myEmoji });
+            chatStore.setMsgMeta(jid, msgId, { serverId, channelReactions: nextList });
+            emitEvent('message', { jid });
+        } catch (_) {}
+    }
+
+    function handleNewsletterView(ev) {
+        try {
+            const jid = String(ev?.id || '').trim();
+            const serverId = String(ev?.server_id || '').trim();
+            const count = Number(ev?.count || 0);
+            if (!jid.endsWith('@newsletter') || !serverId || !Number.isFinite(count) || count <= 0) return;
+            const msgId = resolveChannelMsgIdByServerId(jid, serverId) || serverId;
+            const cur = chatStore.getMsgMeta(jid, msgId) || {};
+            const prev = Number(cur.channelViews || 0);
+            const nextViews = Math.max(prev, Math.round(count));
+            chatStore.setMsgMeta(jid, msgId, { serverId, channelViews: nextViews });
+            emitEvent('message', { jid });
+        } catch (_) {}
+    }
+
     async function loadChannelMeta(jid) {
         const cached = channelMeta.get(jid);
-        const ttl = cached?.name ? (60 * 60 * 1000) : 15000;
+        const ttl = (cached?.name && cached?.role) ? (60 * 60 * 1000) : 15000;
         if (cached && Date.now() - cached.ts < ttl) return cached;
         const entry = {
             name: channelNames.get(jid) || cached?.name || '',
             pictureUrl: cached?.pictureUrl || '',
             description: cached?.description || '',
             subscribers: cached?.subscribers || 0,
+            role: cached?.role || '',
+            canPost: !!cached?.canPost,
             ts: Date.now(),
         };
         const sock = getSock();
@@ -2522,6 +2625,7 @@ function attachChatUI(app, deps) {
             // rc14 returns either the parsed shape (name, picture.directPath) or the raw
             // WhatsApp shape (thread_metadata.name.text, thread_metadata.picture.direct_path).
             const tm = meta?.thread_metadata || {};
+            const vm = meta?.viewer_metadata || {};
             const nm = meta?.name ?? tm?.name?.text;
             if (typeof nm === 'string' && nm.trim()) {
                 entry.name = nm.trim();
@@ -2531,6 +2635,11 @@ function attachChatUI(app, deps) {
             if (typeof desc === 'string' && desc.trim()) entry.description = desc.trim();
             const subs = Number(meta?.subscribers ?? tm?.subscribers_count ?? 0);
             if (Number.isFinite(subs) && subs > 0) entry.subscribers = subs;
+            const roleRaw = vm?.role ?? meta?.viewer_role ?? meta?.role ?? '';
+            if (typeof roleRaw === 'string' && roleRaw.trim()) {
+                entry.role = roleRaw.trim().toUpperCase();
+                entry.canPost = entry.role === 'OWNER' || entry.role === 'ADMIN';
+            }
             const dp = meta?.picture?.directPath ?? tm?.picture?.direct_path ?? meta?.picture?.url ?? tm?.picture?.url;
             if (typeof dp === 'string') {
                 if (dp.startsWith('/')) entry.pictureUrl = 'https://pps.whatsapp.net' + dp;
@@ -2539,6 +2648,213 @@ function attachChatUI(app, deps) {
         }
         channelMeta.set(jid, entry);
         return entry;
+    }
+
+    // Backfill recent Channel messages, view counts, aggregated reactions, server_ids,
+    // link previews, and question metadata directly from WhatsApp's newsletter IQ endpoint.
+    async function syncChannelFeed(jid, { count = 50, force = false } = {}) {
+        if (!jid || !String(jid).endsWith('@newsletter')) return false;
+        const now = Date.now();
+        if (!force && (now - (channelSyncAt.get(jid) || 0)) < 25000) return false;
+        if (channelSyncInFlight.has(jid)) return channelSyncInFlight.get(jid);
+
+        const task = (async () => {
+            const sock = getSock();
+            if (!sock || typeof sock.newsletterFetchMessages !== 'function') return false;
+            // Subscribe once per session to receive live newsletter.reaction & newsletter.view events.
+            if (!channelSubscribed.has(jid) && typeof sock.subscribeNewsletterUpdates === 'function') {
+                channelSubscribed.add(jid);
+                sock.subscribeNewsletterUpdates(jid).catch(() => channelSubscribed.delete(jid));
+            }
+            let iq = null;
+            try {
+                iq = await withTimeout(sock.newsletterFetchMessages(jid, count), 5000);
+            } catch (_) {
+                return false;
+            }
+            channelSyncAt.set(jid, Date.now());
+            if (!iq || typeof iq !== 'object') return false;
+
+            const updatesNode = getBinaryNodeChild(iq, 'message_updates')
+                || getBinaryNodeChild(iq, 'newsletter_message_updates')
+                || getBinaryNodeChild(iq, 'messages')
+                || iq;
+            const innerContainer = getBinaryNodeChild(updatesNode, 'messages') || updatesNode;
+            const msgNodes = getBinaryNodeChildren(innerContainer, 'message');
+            if (!msgNodes || !msgNodes.length) return false;
+
+            // Index existing messages for this channel so we enrich in-place without duplicating
+            // HistorySync rows whose stanza IDs may differ from server_id.
+            const existingById = new Map();
+            const existingByServerId = new Map();
+            const existingByTs = [];
+            const memBucket = store?.messages?.get(jid);
+            if (memBucket) {
+                for (const [mid, m] of memBucket.entries()) {
+                    const ts = msgTs(m) || 0;
+                    existingById.set(mid, { id: mid, ts });
+                    const sId = m?.key?.server_id || (m?.newsletterServerId ? toLongNumber(m.newsletterServerId) : null);
+                    if (sId) {
+                        existingByServerId.set(String(sId), mid);
+                        rememberChannelServerId(jid, String(sId), mid);
+                    }
+                    if (ts > 0) existingByTs.push({ id: mid, ts });
+                }
+            }
+            try {
+                const rows = chatStore.pageBefore([jid], Number.MAX_SAFE_INTEGER, 200);
+                const metas = chatStore.getMsgMetas(jid, rows.map((r) => r.id));
+                for (const r of rows) {
+                    if (!existingById.has(r.id)) {
+                        existingById.set(r.id, { id: r.id, ts: r.ts || 0 });
+                        if (r.ts > 0) existingByTs.push({ id: r.id, ts: r.ts });
+                    }
+                    const mt = metas.get(r.id);
+                    if (mt?.serverId) {
+                        existingByServerId.set(String(mt.serverId), r.id);
+                        rememberChannelServerId(jid, String(mt.serverId), r.id);
+                    }
+                }
+            } catch (_) {}
+
+            const chanCanPost = !!channelMeta.get(jid)?.canPost;
+            let changed = false;
+
+            for (const node of msgNodes) {
+                try {
+                    const attrs = node?.attrs || {};
+                    const serverId = String(attrs.server_id || '').trim();
+                    const rawId = String(attrs.id || attrs.message_id || serverId || '').trim();
+                    if (!rawId && !serverId) continue;
+                    const tNum = Number(attrs.t || 0);
+                    const tsMs = tNum > 1e12 ? tNum : (tNum > 0 ? tNum * 1000 : 0);
+
+                    // Views count (<views_count count="118"/> or <views count="118"/>)
+                    const viewsNode = getBinaryNodeChild(node, 'views_count') || getBinaryNodeChild(node, 'views');
+                    let viewsCount = 0;
+                    if (viewsNode) {
+                        const rawV = viewsNode.attrs?.count ?? (typeof viewsNode.content === 'string' ? viewsNode.content : null);
+                        const parsedV = Number(rawV);
+                        if (Number.isFinite(parsedV) && parsedV > 0) viewsCount = Math.round(parsedV);
+                    }
+
+                    // Aggregated reactions (<reactions><reaction code="❤️" count="45"/></reactions>)
+                    const rxNode = getBinaryNodeChild(node, 'reactions');
+                    let channelReactions = null;
+                    if (rxNode) {
+                        const rxChildren = getBinaryNodeChildren(rxNode, 'reaction');
+                        const list = [];
+                        for (const rc of rxChildren) {
+                            const code = String(rc?.attrs?.code || rc?.attrs?.emoji || '').trim();
+                            const cnt = Number(rc?.attrs?.count || 0);
+                            if (code && Number.isFinite(cnt) && cnt > 0) {
+                                list.push({ emoji: code, count: Math.round(cnt) });
+                            }
+                        }
+                        list.sort((a, b) => b.count - a.count || a.emoji.localeCompare(b.emoji));
+                        channelReactions = list;
+                    }
+
+                    // Optional <plaintext> protobuf payload
+                    let decodedMsg = null;
+                    const ptNode = getBinaryNodeChild(node, 'plaintext');
+                    if (ptNode && ptNode.content && (Buffer.isBuffer(ptNode.content) || ptNode.content instanceof Uint8Array)) {
+                        try {
+                            decodedMsg = waProto.Message.decode(Buffer.from(ptNode.content));
+                        } catch (_) {}
+                    }
+
+                    const isEdited = Boolean(attrs.edit && String(attrs.edit) !== '0');
+
+                    // Match to an existing row (ID -> serverId -> close timestamp ±4s)
+                    let matchedId = null;
+                    if (rawId && existingById.has(rawId)) matchedId = rawId;
+                    else if (serverId && existingByServerId.has(serverId)) matchedId = existingByServerId.get(serverId);
+                    else if (serverId && existingById.has(serverId)) matchedId = serverId;
+                    else if (tsMs > 0) {
+                        let best = null;
+                        let bestDiff = 4500;
+                        for (const cand of existingByTs) {
+                            const diff = Math.abs(cand.ts - tsMs);
+                            if (diff < bestDiff) {
+                                const cMeta = chatStore.getMsgMeta(jid, cand.id);
+                                if (cMeta?.serverId && serverId && String(cMeta.serverId) !== serverId) continue;
+                                bestDiff = diff;
+                                best = cand.id;
+                            }
+                        }
+                        if (best) matchedId = best;
+                    }
+
+                    const targetId = matchedId || rawId || serverId;
+                    if (serverId) {
+                        rememberChannelServerId(jid, serverId, targetId);
+                        existingByServerId.set(serverId, targetId);
+                    }
+
+                    const curMeta = chatStore.getMsgMeta(jid, targetId) || {};
+                    const patch = {};
+                    if (serverId && curMeta.serverId !== serverId) patch.serverId = serverId;
+                    if (viewsCount > 0 && viewsCount !== curMeta.channelViews) patch.channelViews = viewsCount;
+                    if (channelReactions !== null) {
+                        const myEmoji = typeof curMeta.myChannelReaction === 'string' ? curMeta.myChannelReaction : '';
+                        patch.channelReactions = channelReactions.map((r) => ({
+                            ...r,
+                            ...(myEmoji && myEmoji === r.emoji ? { byMe: true } : {}),
+                        }));
+                    }
+                    if (isEdited && !curMeta.edited) patch.edited = true;
+
+                    if (decodedMsg) {
+                        const synth = {
+                            key: {
+                                remoteJid: jid,
+                                fromMe: chanCanPost,
+                                id: targetId,
+                                ...(serverId ? { server_id: serverId } : {}),
+                            },
+                            message: decodedMsg,
+                            messageTimestamp: tsMs ? Math.floor(tsMs / 1000) : Math.floor(Date.now() / 1000),
+                        };
+                        const innerDec = unwrapMessage(decodedMsg);
+                        const lp = linkPreviewOf(innerDec);
+                        const qInfo = questionInfoOf(synth, innerDec);
+                        if (lp) patch.linkPreview = lp;
+                        if (qInfo) patch.question = qInfo;
+
+                        if (!matchedId && !isSilentRow(synth)) {
+                            store?.storeMessage?.(jid, synth);
+                            logMessage(synth, { silent: true });
+                            existingById.set(targetId, { id: targetId, ts: tsMs });
+                            if (tsMs > 0) existingByTs.push({ id: targetId, ts: tsMs });
+                            changed = true;
+                        } else if (matchedId) {
+                            const hasRaw = !!(memBucket?.get(matchedId)?.message || chatStore.getRaw(jid, matchedId)?.message);
+                            if (!hasRaw && !isSilentRow(synth)) {
+                                store?.storeMessage?.(jid, synth);
+                                chatStore.saveRaw(jid, matchedId, tsMs || Date.now(), synth);
+                                const decodedTxt = messageText(synth, { resolveName: resolveStubActorName });
+                                if (decodedTxt) chatStore.updateIndexText?.(jid, matchedId, decodedTxt);
+                                changed = true;
+                            }
+                        }
+                    }
+
+                    if (Object.keys(patch).length) {
+                        chatStore.setMsgMeta(jid, targetId, patch);
+                        changed = true;
+                    }
+                } catch (_) {}
+            }
+
+            if (changed) emitEvent('message', { jid });
+            return changed;
+        })().finally(() => {
+            channelSyncInFlight.delete(jid);
+        });
+
+        channelSyncInFlight.set(jid, task);
+        return task;
     }
     const statusNameFor = (sender, pushName) => {
         const canon = canonicalChat(sender);
@@ -3360,12 +3676,14 @@ function attachChatUI(app, deps) {
             statusMention,
             groupInvite,
             callLog,
+            linkPreview: (!groupInvite && meta.linkPreview) ? meta.linkPreview : null,
+            question: meta.question || null,
+            channelViews: typeof meta.channelViews === 'number' && meta.channelViews > 0 ? meta.channelViews : null,
+            serverId: meta.serverId ? String(meta.serverId) : null,
             memberLabel: meta.memberLabel || null,
             status: meta.status ?? null,
-            // Stored reactions are { emoji, senders }; the page expects { emoji, count, byMe }.
-            reactions: (meta.reactions || []).map((x) => ({
-                emoji: x.emoji, count: (x.senders || []).length, byMe: (x.senders || []).includes('me'),
-            })),
+            // Supports both per-sender DM/group reactions and aggregated Channel reactions.
+            reactions: formatMetaReactions(meta),
             quoted: meta.quoted || null, edited: !!meta.edited, deleted: false,
             mentions: Array.isArray(meta.mentions) ? meta.mentions : [],
             forwarded: !!(meta.forwarded || channel), channel, poll: null, hidden,
@@ -3749,6 +4067,17 @@ function attachChatUI(app, deps) {
 
         // Infinite scroll: older history from the SQLite index.
         const before = Number(req.query.before) || 0;
+        let preloadedChanMeta = null;
+        if (!before && jid.endsWith('@newsletter')) {
+            const [cm] = await Promise.all([
+                loadChannelMeta(jid).catch(() => null),
+                Promise.race([
+                    syncChannelFeed(jid).catch(() => false),
+                    new Promise((resolve) => setTimeout(resolve, 2200)),
+                ]),
+            ]);
+            preloadedChanMeta = cm;
+        }
         const beforeId = MSG_ID_RE.test(String(req.query.beforeId || '')) ? String(req.query.beforeId) : '';
         if (before) {
             // Ask for one extra row: it tells us exactly whether older history exists.
@@ -3844,7 +4173,7 @@ function attachChatUI(app, deps) {
             .sort((a, b) => (a.ts || 0) - (b.ts || 0) || String(a.id).localeCompare(String(b.id)))
             .slice(-limit);
         const access = jid.endsWith('@g.us') ? await groupAccess(jid) : null;
-        const chanMeta = jid.endsWith('@newsletter') ? await loadChannelMeta(jid) : null;
+        const chanMeta = jid.endsWith('@newsletter') ? (preloadedChanMeta || await loadChannelMeta(jid)) : null;
         applyDmStatusInference(dtos, canonJid);
         enrichQuotedNames(dtos, jids, canonJid, mine, chanMeta);
         await hydrateGroupInvites(dtos);
@@ -3872,10 +4201,12 @@ function attachChatUI(app, deps) {
             pendingRequestsCount = pendingReqs.length;
         }
         let channelInfo = null;
-        if (chanMeta && (chanMeta.name || chanMeta.subscribers > 0)) {
+        if (chanMeta && (chanMeta.name || chanMeta.subscribers > 0 || chanMeta.role)) {
             channelInfo = {
                 name: chanMeta.name || '',
                 subscribers: chanMeta.subscribers || 0,
+                role: chanMeta.role || '',
+                canPost: !!chanMeta.canPost,
             };
         }
         let pinnedMessage = chatStore.getPinnedMsg?.(canonJid) || null;
@@ -4006,14 +4337,54 @@ function attachChatUI(app, deps) {
             if (text && (Array.from(text).length > 8 || !/\S/.test(text))) {
                 return res.status(400).json({ ok: false, error: 'invalid emoji' });
             }
+            const sock = getSock();
+            if (!sock || typeof sock.sendMessage !== 'function') {
+                return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            }
+            if (jid.endsWith('@newsletter')) {
+                const found = findStored(jid, msgId);
+                const curMeta = chatStore.getMsgMeta(jid, msgId) || {};
+                const rawSrv = found?.msg?.key?.server_id
+                    || (found?.msg?.newsletterServerId ? toLongNumber(found.msg.newsletterServerId) : null)
+                    || curMeta.serverId
+                    || (/^\d+$/.test(msgId) ? msgId : null);
+                const serverId = rawSrv ? String(rawSrv) : null;
+                if (serverId && typeof sock.newsletterReactMessage === 'function') {
+                    await sock.newsletterReactMessage(jid, serverId, text || undefined);
+                } else if (found?.msg?.key) {
+                    await sock.sendMessage(jid, { react: { text, key: { ...found.msg.key, ...(serverId ? { server_id: serverId } : {}) } } });
+                } else {
+                    return res.status(404).json({ ok: false, error: 'channel message server id unavailable — reopen channel to sync' });
+                }
+                const prevMy = typeof curMeta.myChannelReaction === 'string' ? curMeta.myChannelReaction : '';
+                let nextList = Array.isArray(curMeta.channelReactions) ? curMeta.channelReactions.slice() : [];
+                if (prevMy && prevMy !== text) {
+                    nextList = applyChannelReactionDelta(nextList, prevMy, -1, { absolute: false, myEmoji: text || null });
+                }
+                if (text && text !== prevMy) {
+                    nextList = applyChannelReactionDelta(nextList, text, 1, { absolute: false, myEmoji: text });
+                } else if (!text && prevMy) {
+                    nextList = applyChannelReactionDelta(nextList, prevMy, -1, { absolute: false, myEmoji: null });
+                } else if (text === prevMy) {
+                    nextList = applyChannelReactionDelta(nextList, '', 0, { absolute: false, myEmoji: text });
+                }
+                const nextMeta = {
+                    ...(serverId ? { serverId } : {}),
+                    channelReactions: nextList,
+                    myChannelReaction: text || '',
+                };
+                chatStore.setMsgMeta(jid, msgId, nextMeta);
+                emitEvent('message', { jid });
+                return res.json({
+                    ok: true,
+                    id: msgId,
+                    reactions: formatMetaReactions(nextMeta),
+                });
+            }
             // Recent store first, then the SQLite index (empty recent store after a restart).
             const found = findStored(jid, msgId);
             if (!found) {
                 return res.status(404).json({ ok: false, error: 'message not in recent store' });
-            }
-            const sock = getSock();
-            if (!sock || typeof sock.sendMessage !== 'function') {
-                return res.status(503).json({ ok: false, error: 'bot is not connected' });
             }
             // An empty emoji removes our reaction (WhatsApp semantics).
             await sock.sendMessage(found.msg.key.remoteJid, { react: { text, key: found.msg.key } });
@@ -4039,6 +4410,12 @@ function attachChatUI(app, deps) {
             if (!MSG_ID_RE.test(msgId)) return res.status(400).json({ ok: false, error: 'invalid msgId' });
 
             const canon = canonicalChat(jid);
+            if (canon.endsWith('@newsletter')) {
+                const meta = chatStore.getMsgMeta(canon, msgId) || {};
+                const counts = formatMetaReactions(meta);
+                const total = counts.reduce((acc, r) => acc + (r.count || 0), 0);
+                return res.json({ ok: true, isChannel: true, total, counts, reactors: [] });
+            }
             const related = Array.from(new Set([canon, jid, ...getJidMap().related(canon)]));
             const mine = myDigits();
             const myJid = myPnJid() || myLidJid() || '';
@@ -5564,13 +5941,16 @@ function attachChatUI(app, deps) {
     app.post('/api/send', requireAuth, sendParser, async (req, res) => {
         try {
             const { jid, text, media, quotedMsgId } = req.body || {};
-            if (typeof jid === 'string' && jid.endsWith('@newsletter')) {
-                return res.status(403).json({ ok: false, error: 'channels are read-only in the web view' });
-            }
             if (typeof jid !== 'string' || !JID_RE.test(jid)) {
                 return res.status(400).json({ ok: false, error: 'invalid jid' });
             }
-            if (!jid.endsWith('@g.us') && isBlockedChat(jid)) {
+            if (jid.endsWith('@newsletter')) {
+                const chanMeta = await loadChannelMeta(jid);
+                if (!chanMeta?.canPost) {
+                    return res.status(403).json({ ok: false, error: 'Only channel admins can post updates to this channel.' });
+                }
+            }
+            if (!jid.endsWith('@g.us') && !jid.endsWith('@newsletter') && isBlockedChat(jid)) {
                 return res.status(403).json({ ok: false, error: 'You blocked this contact. Unblock to send a message.' });
             }
             if (jid.endsWith('@g.us') && isSuspendedGroup(jid)) {
@@ -6172,11 +6552,18 @@ function attachChatUI(app, deps) {
                 const mLabel = canon.endsWith('@g.us') ? memberLabelOf(inner) : null;
                 const sMention = statusMentionOf(msg, inner);
                 const gInvite = groupInviteOf(inner, messageText(msg, textOpts));
+                const lPreview = (!extractMedia(inner) && !gInvite) ? linkPreviewOf(inner) : null;
+                const qInfo = questionInfoOf(msg, inner);
+                const rawSrvId = msg?.key?.server_id || (msg?.newsletterServerId ? toLongNumber(msg.newsletterServerId) : null);
+                const srvId = rawSrvId ? String(rawSrvId) : null;
+                if (srvId && canon.endsWith('@newsletter')) {
+                    rememberChannelServerId(canon, srvId, msgId);
+                }
                 if (mLabel) {
                     const sJid = msg.key?.fromMe ? (myPnJid() || myLidJid()) : (msg.key?.participant || msg.participant);
                     if (sJid) recordMemberLabel(canon, sJid, mLabel, msg.key?.participantAlt);
                 }
-                if (fwdChan || fwdFlag || msgMentions.length || mLabel || sMention || gInvite || msg?.starred) {
+                if (fwdChan || fwdFlag || msgMentions.length || mLabel || sMention || gInvite || lPreview || qInfo || srvId || msg?.starred) {
                     const patch = {};
                     if (fwdFlag) patch.forwarded = true;
                     if (fwdChan) patch.channel = fwdChan;
@@ -6184,6 +6571,9 @@ function attachChatUI(app, deps) {
                     if (mLabel) patch.memberLabel = mLabel;
                     if (sMention) patch.statusMention = sMention;
                     if (gInvite) patch.groupInvite = gInvite;
+                    if (lPreview) patch.linkPreview = lPreview;
+                    if (qInfo) patch.question = qInfo;
+                    if (srvId) patch.serverId = srvId;
                     if (msg?.starred) patch.starred = true;
                     chatStore.setMsgMeta(canon, msgId, patch);
                 }
@@ -6351,6 +6741,10 @@ function attachChatUI(app, deps) {
     }
 
     async function blockedByAdminOnly(jid) {
+        if (typeof jid === 'string' && jid.endsWith('@newsletter')) {
+            const cm = await loadChannelMeta(jid);
+            return !cm?.canPost;
+        }
         const a = await groupAccess(jid);
         return a.isGroup && !a.canSend;
     }
@@ -6616,6 +7010,8 @@ function attachChatUI(app, deps) {
         handleHistoryCalls,
         handleHistoryStatus,
         handleMemberTagUpdate,
+        handleNewsletterReaction,
+        handleNewsletterView,
         invalidateJoinRequests,
         bootstrapChats,
         onSocketOpen,

@@ -105,11 +105,14 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
     state.currentJid = jid;
     state.currentName = name || jid.split('@')[0];
     state.currentIsGroup = !!isGroup;
+    state.currentIsChannel = String(jid).endsWith('@newsletter');
+    state.channelCanPost = false;
+    state.channelSubscribers = 0;
     const chatSummary = state.chats.find((c) => c.jid === jid);
     state.currentBlocked = !!chatSummary?.blocked;
     state.currentIsBusiness = !!chatSummary?.isBusiness;
     state.currentSuspended = !!chatSummary?.suspended;
-    state.readOnly = String(jid).endsWith('@newsletter');
+    state.readOnly = state.currentIsChannel;
     state.historyGen++;
     state.groupCanSend = null;
     state.groupAnnounce = false;
@@ -179,7 +182,7 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
 
 let blockInFlight = false;
 async function toggleBlockCurrent(wantBlocked) {
-  if (!state.currentJid || state.currentIsGroup || state.readOnly || blockInFlight) return;
+  if (!state.currentJid || state.currentIsGroup || state.currentIsChannel || blockInFlight) return;
   const targetJid = state.currentJid;
   const targetName = state.currentName || targetJid.split('@')[0];
   const nextBlocked = typeof wantBlocked === 'boolean' ? wantBlocked : !state.currentBlocked;
@@ -208,7 +211,7 @@ async function toggleBlockCurrent(wantBlocked) {
 }
 
 async function deleteCurrentChat() {
-  if (!state.currentJid || state.readOnly || blockInFlight) return;
+  if (!state.currentJid || state.currentIsChannel || blockInFlight) return;
   const targetJid = state.currentJid;
   const targetName = state.currentName || targetJid.split('@')[0];
   if (!window.confirm(`Delete chat with ${targetName}?`)) return;

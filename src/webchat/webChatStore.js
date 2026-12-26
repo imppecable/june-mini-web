@@ -887,6 +887,12 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             memberLabel: extra.memberLabel ?? null,
             statusMention: extra.statusMention ?? null,
             groupInvite: extra.groupInvite ?? null,
+            linkPreview: extra.linkPreview ?? null,
+            question: extra.question ?? null,
+            serverId: extra.serverId ?? null,
+            channelViews: typeof extra.channelViews === 'number' ? extra.channelViews : null,
+            channelReactions: Array.isArray(extra.channelReactions) ? extra.channelReactions : null,
+            myChannelReaction: typeof extra.myChannelReaction === 'string' ? extra.myChannelReaction : '',
             starred: !!extra.starred,
         };
     }
@@ -922,7 +928,10 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 editText: null, poll: null, pollSecret: null, messageSecret: null,
                 viewOnce: null, system: false,
                 forwarded: false, channel: null, mentions: [], memberLabel: null,
-                statusMention: null, groupInvite: null, starred: false,
+                statusMention: null, groupInvite: null,
+                linkPreview: null, question: null, serverId: null,
+                channelViews: null, channelReactions: null, myChannelReaction: '',
+                starred: false,
             };
             let status = existing.status;
             if (typeof patch.status === 'number') {
@@ -945,6 +954,12 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 memberLabel: pick('memberLabel'),
                 statusMention: pick('statusMention'),
                 groupInvite: pick('groupInvite'),
+                linkPreview: pick('linkPreview'),
+                question: pick('question'),
+                serverId: pick('serverId'),
+                channelViews: pick('channelViews'),
+                channelReactions: pick('channelReactions'),
+                myChannelReaction: pick('myChannelReaction'),
                 starred: !!pick('starred'),
             };
             upsertMetaStmt.run(

@@ -265,7 +265,8 @@ export async function loadMessages(force = false) {
     const groupParticipantsPreview = String(r.groupAccess?.participantsPreview || '');
     const pinnedMessage = r.pinnedMessage && r.pinnedMessage.msgId ? r.pinnedMessage : null;
     const pendingRequestsCount = Number(r.pendingRequestsCount) || 0;
-    const sig = `${jid}|${blocked ? 1 : 0}|${isBusiness ? 1 : 0}|${suspended ? 1 : 0}|${groupAmAdmin ? 1 : 0}|${pinnedMessage?.msgId || ''}|` + JSON.stringify(msgs);
+    const channelCanPost = !!(r.channelInfo && r.channelInfo.canPost);
+    const sig = `${jid}|${blocked ? 1 : 0}|${isBusiness ? 1 : 0}|${suspended ? 1 : 0}|${groupAmAdmin ? 1 : 0}|${channelCanPost ? 1 : 0}|${pinnedMessage?.msgId || ''}|` + JSON.stringify(msgs);
     const unchanged = !force && sig === lastMemorySig && !state.pending.length;
     lastMemorySig = sig;
     state.memory = msgs;
@@ -277,15 +278,19 @@ export async function loadMessages(force = false) {
     state.groupParticipantsPreview = groupParticipantsPreview;
     state.pinnedMessage = pinnedMessage;
     state.pendingRequestsCount = pendingRequestsCount;
-    if (r.channelInfo && state.readOnly) {
-      if (r.channelInfo.name) {
-        state.currentName = r.channelInfo.name;
-        const titleEl = $('chat-title');
-        if (titleEl) titleEl.textContent = state.currentName;
+    if (state.currentIsChannel) {
+      if (r.channelInfo) {
+        if (r.channelInfo.name) {
+          state.currentName = r.channelInfo.name;
+          const titleEl = $('chat-title');
+          if (titleEl) titleEl.textContent = state.currentName;
+        }
+        if (typeof r.channelInfo.subscribers === 'number' && r.channelInfo.subscribers > 0) {
+          state.channelSubscribers = r.channelInfo.subscribers;
+        }
+        state.channelCanPost = !!r.channelInfo.canPost;
       }
-      if (typeof r.channelInfo.subscribers === 'number' && r.channelInfo.subscribers > 0) {
-        state.channelSubscribers = r.channelInfo.subscribers;
-      }
+      state.readOnly = !state.channelCanPost;
     }
     if (!state.history.length) state.hasMore = !!r.hasMore;
     if (r.groupAccess) state.groupCanSend = r.groupAccess.canSend !== false;
@@ -317,6 +322,13 @@ function formatFollowers(n) {
   return `${count} ${count === 1 ? 'follower' : 'followers'}`;
 }
 
+function formatCompactCount(n) {
+  const count = Number(n) || 0;
+  if (count >= 1000000) return `${(count / 1000000).toFixed(count >= 10000000 ? 0 : 1).replace(/\.0$/, '')}M`;
+  if (count >= 1000) return `${(count / 1000).toFixed(count >= 10000 ? 0 : 1).replace(/\.0$/, '')}K`;
+  return String(count);
+}
+
 export function renderPresence() {
   const pc = $('chat-presence');
   if (!pc) return;
@@ -343,7 +355,7 @@ export function renderPresence() {
     if (state.currentSuspended) text = 'This group is suspended';
     else if (state.groupAnnounce) text = 'only admins can send messages';
     else text = state.groupParticipantsPreview || 'Group conversation';
-  } else if (state.readOnly) {
+  } else if (state.currentIsChannel) {
     text = formatFollowers(state.channelSubscribers);
   }
   if (pc.textContent !== text) pc.textContent = text;
@@ -477,6 +489,10 @@ function rowSignature(m, cont) {
     !!m.quoted?.viewOnce, cont, !!m.system, m.viewOnce || null,
     m.media?.kind || '', m.media?.size || 0, m.media?.pageCount || 0,
     !!m.forwarded, m.channel?.jid || '',
+    m.linkPreview ? [m.linkPreview.url, m.linkPreview.title, m.linkPreview.domain, !!m.linkPreview.thumbnail] : null,
+    m.question ? [m.question.kind, m.question.questionText || '', m.question.responseText || ''] : null,
+    m.channelViews || 0,
+    !!state.currentIsChannel,
     m.statusMention ? [m.statusMention.posterLabel, m.statusMention.statusId, !!m.statusMention.thumbnail, !!m.statusMention.hasStatusMedia] : null,
     m.groupInvite ? [m.groupInvite.code, m.groupInvite.name, !!m.groupInvite.urlOnly, !!m.groupInvite.thumbnail] : null,
     isJoinReqSys && state.groupAmAdmin && !state.currentSuspended ? 1 : 0,
@@ -486,6 +502,7 @@ function rowSignature(m, cont) {
 export function renderMessages(scrollToBottomIfNear = true) {
   const box = $('messages');
   if (!box) return;
+  box.classList.toggle('is-channel-thread', !!state.currentIsChannel);
 
   const wasEmpty = box.children.length === 0;
   const distFromBottom = box.scrollHeight - box.scrollTop - box.clientHeight;
@@ -499,13 +516,15 @@ export function renderMessages(scrollToBottomIfNear = true) {
 
   // Build ordered list of desired DOM nodes using keyed caching
   const desired = [];
-  let e2e = box.querySelector('.e2e-notice');
-  if (!e2e) {
-    e2e = el('div', 'e2e-notice', '🔒 Messages are end-to-end encrypted through your linked WhatsApp session.');
+  if (!state.currentIsChannel) {
+    let e2e = box.querySelector('.e2e-notice');
+    if (!e2e) {
+      e2e = el('div', 'e2e-notice', '🔒 Messages are end-to-end encrypted through your linked WhatsApp session.');
+    }
+    desired.push(e2e);
   }
-  desired.push(e2e);
 
-  if (!state.hasMore && items.length > 0 && state.connected && !state.readOnly) {
+  if (!state.hasMore && items.length > 0 && state.connected && !state.currentIsChannel) {
     let fetchWrap = box.querySelector('.fetch-history-wrap');
     if (!fetchWrap) {
       fetchWrap = el('div', 'fetch-history-wrap');
@@ -588,7 +607,7 @@ export function renderMessages(scrollToBottomIfNear = true) {
   }
 
   // WhatsApp parity: show centered "You blocked this person/business. Tap to unblock." pill at bottom of thread.
-  if (state.currentBlocked && !state.currentIsGroup && !state.readOnly) {
+  if (state.currentBlocked && !state.currentIsGroup && !state.currentIsChannel) {
     const label = state.currentIsBusiness
       ? 'You blocked this business. Tap to unblock.'
       : 'You blocked this person. Tap to unblock.';
@@ -640,15 +659,23 @@ function patchMessageRowMeta(row, m, cont) {
   const bubble = row.querySelector('.bubble');
   if (!bubble) return;
 
-  // Update reactions
-  const oldRx = bubble.querySelector('.rx-row');
-  if (oldRx) oldRx.remove();
-  if (m.reactions && m.reactions.length && !m.deleted) {
-    const metaEl = bubble.querySelector('.msg-meta');
-    bubble.insertBefore(renderReactions(m), metaEl || null);
+  if (state.currentIsChannel) {
+    const oldBar = row.querySelector('.channel-action-bar');
+    if (oldBar) oldBar.remove();
+    if (!m.deleted) {
+      row.appendChild(renderChannelActionBar(m, bubble));
+    }
+  } else {
+    // Update reactions
+    const oldRx = bubble.querySelector('.rx-row');
+    if (oldRx) oldRx.remove();
+    if (m.reactions && m.reactions.length && !m.deleted) {
+      const metaEl = bubble.querySelector('.msg-meta');
+      bubble.insertBefore(renderReactions(m), metaEl || null);
+    }
   }
 
-  // Update ticks & edited tag
+  // Update ticks, view count & edited tag
   const metaEl = bubble.querySelector('.msg-meta');
   if (metaEl) {
     metaEl.replaceWith(renderMeta(m));
@@ -679,12 +706,14 @@ function buildMessageRow(m, cont) {
     return sysRow;
   }
 
+  const isChannel = !!state.currentIsChannel;
   const hasRealSender = !!m.sender && !String(m.sender).endsWith('@g.us');
-  const showGroupAvatar = !m.fromMe && state.currentIsGroup && hasRealSender;
-  const showSenderHeader = !m.fromMe && state.currentIsGroup && !cont && (hasRealSender || !!m.pushName);
+  const showGroupAvatar = !isChannel && !m.fromMe && state.currentIsGroup && hasRealSender;
+  const showSenderHeader = !isChannel && !m.fromMe && state.currentIsGroup && !cont && (hasRealSender || !!m.pushName);
+  const sideCls = isChannel ? 'channel-post' : (m.fromMe ? 'me' : 'them');
   const row = el(
     'div',
-    `msg-row ${m.fromMe ? 'me' : 'them'}${cont ? ' cont' : ''}${showGroupAvatar ? ' has-group-av' : ''}${m.id && state.selectedMsgIds.has(String(m.id)) ? ' selected' : ''}`
+    `msg-row ${sideCls}${cont && !isChannel ? ' cont' : ''}${showGroupAvatar ? ' has-group-av' : ''}${m.id && state.selectedMsgIds.has(String(m.id)) ? ' selected' : ''}`
   );
   if (m.id) row.dataset.msgId = m.id;
 
@@ -750,7 +779,9 @@ function buildMessageRow(m, cont) {
     bubble.appendChild(fwdEl);
   }
 
-  if (m.quoted) {
+  if (m.question && m.question.kind === 'reply' && !m.deleted) {
+    bubble.appendChild(renderQuestionReplyBox(m.question));
+  } else if (m.quoted) {
     const q = el('div', 'quote-card');
     q.addEventListener('click', (ev) => { ev.stopPropagation(); jumpToMessage(m.quoted.id); });
     const baseQName = m.quoted.pushName || (m.quoted.sender || '').split('@')[0] || 'Message';
@@ -807,28 +838,39 @@ function buildMessageRow(m, cont) {
     if (isStandaloneSticker && !m.pending) {
       const stStage = el('div', 'sticker-stage');
       stStage.appendChild(renderMedia(m));
-      const fwdBtn = el('button', 'sticker-fwd-btn');
-      fwdBtn.type = 'button';
-      fwdBtn.title = 'Forward sticker';
-      fwdBtn.setAttribute('aria-label', 'Forward sticker');
-      fwdBtn.innerHTML = iconHtml('forward');
-      fwdBtn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        callbacks.onForward(m);
-      });
-      stStage.appendChild(fwdBtn);
+      if (!isChannel) {
+        const fwdBtn = el('button', 'sticker-fwd-btn');
+        fwdBtn.type = 'button';
+        fwdBtn.title = 'Forward sticker';
+        fwdBtn.setAttribute('aria-label', 'Forward sticker');
+        fwdBtn.innerHTML = iconHtml('forward');
+        fwdBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          callbacks.onForward(m);
+        });
+        stStage.appendChild(fwdBtn);
+      }
       bubble.appendChild(stStage);
     } else {
       bubble.appendChild(renderMedia(m));
     }
     if (m.text) bubble.appendChild(renderBodyText(m.text, m.mentionMap));
   } else {
+    if (m.linkPreview && !m.deleted) {
+      bubble.appendChild(renderLinkPreviewCard(m.linkPreview));
+    }
     bubble.appendChild(renderBodyText(m.deleted ? 'This message was deleted' : (m.text || ''), m.deleted ? null : m.mentionMap));
   }
 
   bubble.appendChild(renderMeta(m));
 
-  if (m.reactions && m.reactions.length && !m.deleted) {
+  if (m.question && m.question.kind === 'question' && !m.deleted) {
+    const qFoot = el('div', 'question-footer');
+    qFoot.append(el('span', 'question-footer-badge', '?'), el('span', 'question-footer-label', 'Question · Open in WhatsApp to respond'));
+    bubble.appendChild(qFoot);
+  }
+
+  if (!isChannel && m.reactions && m.reactions.length && !m.deleted) {
     row.classList.add('has-reactions');
     bubble.appendChild(renderReactions(m));
   }
@@ -896,6 +938,9 @@ function buildMessageRow(m, cont) {
     }
   }
   row.appendChild(bubble);
+  if (isChannel && !m.deleted && !m.pending) {
+    row.appendChild(renderChannelActionBar(m, bubble));
+  }
   return row;
 }
 
@@ -1029,11 +1074,110 @@ function renderBodyText(text, mentionMap = null) {
   return wrap;
 }
 
+function renderLinkPreviewCard(lp) {
+  const card = document.createElement('a');
+  card.className = 'link-preview-card' + (lp.thumbnail ? ' has-thumb' : '');
+  card.href = lp.url;
+  card.target = '_blank';
+  card.rel = 'noopener noreferrer';
+  card.addEventListener('click', (ev) => ev.stopPropagation());
+
+  if (lp.thumbnail) {
+    const thumbWrap = el('div', 'lp-thumb-wrap');
+    const img = document.createElement('img');
+    img.className = 'lp-thumb';
+    img.src = lp.thumbnail;
+    img.alt = '';
+    img.loading = 'lazy';
+    thumbWrap.appendChild(img);
+    card.appendChild(thumbWrap);
+  }
+
+  const body = el('div', 'lp-body');
+  if (lp.title) body.appendChild(el('div', 'lp-title', lp.title));
+  if (lp.description) body.appendChild(el('div', 'lp-desc', lp.description));
+  if (lp.domain) body.appendChild(el('div', 'lp-domain', lp.domain));
+  card.appendChild(body);
+  return card;
+}
+
+function renderQuestionReplyBox(q) {
+  const box = el('div', 'question-reply-box');
+  if (q.questionText) {
+    const qHead = el('div', 'qr-question');
+    qHead.append(el('span', 'qr-q-badge', '?'), el('span', 'qr-q-text', q.questionText));
+    box.appendChild(qHead);
+  }
+  if (q.responseText) {
+    box.appendChild(el('div', 'qr-response', q.responseText));
+  }
+  return box;
+}
+
+function renderChannelActionBar(m, bubble) {
+  const bar = el('div', 'channel-action-bar');
+  const sorted = [...(m.reactions || [])]
+    .filter((r) => r && r.emoji && (r.count || 0) > 0)
+    .sort((a, b) => (b.count || 0) - (a.count || 0));
+  const total = sorted.reduce((acc, r) => acc + (Number(r.count) || 0), 0);
+  const myRx = sorted.find((r) => r.byMe);
+
+  if (total > 0) {
+    const pill = el('button', 'channel-rx-pill' + (myRx ? ' has-mine' : ''));
+    pill.type = 'button';
+    pill.setAttribute('aria-label', `${total} reaction${total === 1 ? '' : 's'} — tap to view or react`);
+    const emojisSpan = el('span', 'rx-emojis');
+    for (const r of sorted.slice(0, 4)) {
+      emojisSpan.appendChild(el('span', 'rx-em', r.emoji));
+    }
+    pill.appendChild(emojisSpan);
+    pill.appendChild(el('span', 'rx-total', formatCompactCount(total)));
+    pill.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      openReactionsPopup(m);
+    });
+    bar.appendChild(pill);
+  }
+
+  // Quick react pill (+☺) so users can always react on any Channel post
+  if (state.connected) {
+    const reactBtn = el('button', 'channel-icon-btn channel-react-btn');
+    reactBtn.type = 'button';
+    reactBtn.title = 'React to update';
+    reactBtn.setAttribute('aria-label', 'React to update');
+    reactBtn.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5s1.3 1.8 3.5 1.8 3.5-1.8 3.5-1.8"/><circle cx="9.2" cy="10" r=".8" fill="currentColor"/><circle cx="14.8" cy="10" r=".8" fill="currentColor"/></svg>';
+    reactBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      openMessageContext(m, bubble);
+    });
+    bar.appendChild(reactBtn);
+  }
+
+  const fwdBtn = el('button', 'channel-icon-btn channel-fwd-btn');
+  fwdBtn.type = 'button';
+  fwdBtn.title = 'Forward update';
+  fwdBtn.setAttribute('aria-label', 'Forward update');
+  fwdBtn.innerHTML = iconHtml('forward');
+  fwdBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    callbacks.onForward(m);
+  });
+  bar.appendChild(fwdBtn);
+  return bar;
+}
+
 function renderMeta(m) {
   const meta = el('div', 'msg-meta');
-  if (m.edited) meta.appendChild(el('span', 'edited-tag', 'edited'));
+  if (m.channelViews && m.channelViews > 0) {
+    const views = el('span', 'msg-views');
+    views.title = `${m.channelViews.toLocaleString()} views`;
+    views.innerHTML = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="2.6"/></svg>';
+    views.appendChild(el('span', '', formatCompactCount(m.channelViews)));
+    meta.appendChild(views);
+  }
+  if (m.edited) meta.appendChild(el('span', 'edited-tag', 'Edited'));
   meta.appendChild(document.createTextNode(fmtTime(m.ts)));
-  if (m.fromMe && !m.deleted) {
+  if (m.fromMe && !m.deleted && !state.currentIsChannel) {
     meta.appendChild(renderTicks(m.pending ? 1 : m.status));
   }
   return meta;
@@ -1180,11 +1324,47 @@ function renderReactionsPopupContent() {
   }
   renderReactionTabs(tabsEl, d.total, d.counts);
 
+  bodyEl.textContent = '';
+  if (d.isChannel) {
+    const countsList = rxModalState.tab === 'all'
+      ? (d.counts || [])
+      : (d.counts || []).filter((c) => c.emoji === rxModalState.tab);
+    if (!countsList.length) {
+      bodyEl.appendChild(el('div', 'rx-list-loading', 'No reactions'));
+      return;
+    }
+    for (const c of countsList) {
+      const row = el('button', 'rx-list-row' + (c.byMe ? ' is-me' : ''));
+      row.type = 'button';
+      const emBadge = el('span', 'rx-list-emoji rx-ch-big', c.emoji);
+      const col = el('div', 'rx-list-col');
+      col.appendChild(el('div', 'rx-list-name', `${Number(c.count || 0).toLocaleString()} reaction${Number(c.count) === 1 ? '' : 's'}`));
+      col.appendChild(el('div', 'rx-list-sub', c.byMe ? 'You reacted · Tap to remove' : 'Tap to react with this emoji'));
+      row.append(emBadge, col);
+      row.addEventListener('click', async () => {
+        row.disabled = true;
+        try {
+          await postJson('/api/react', { jid: rxModalState.jid, msgId: rxModalState.msgId, emoji: c.byMe ? '' : c.emoji });
+          loadMessages(true);
+          const updated = await api(`/api/reactions?jid=${encodeURIComponent(rxModalState.jid)}&msgId=${encodeURIComponent(rxModalState.msgId)}`);
+          if (!updated?.total) { closeReactionsPopup(); return; }
+          rxModalState.data = updated;
+          renderReactionsPopupContent();
+        } catch (err) {
+          row.disabled = false;
+          toast(err?.message || 'Could not update reaction');
+        }
+      });
+      bodyEl.appendChild(row);
+    }
+    bodyEl.appendChild(el('div', 'rx-ch-note', 'Channel followers\u2019 names are private.'));
+    return;
+  }
+
   const list = rxModalState.tab === 'all'
     ? (d.reactors || [])
     : (d.reactors || []).filter((r) => r.emoji === rxModalState.tab);
 
-  bodyEl.textContent = '';
   if (!list.length) {
     bodyEl.appendChild(el('div', 'rx-list-loading', 'No reactions'));
     return;
@@ -1697,8 +1877,8 @@ function openMessageContext(m, bubble) {
   closeMenus();
   const rect = bubble.getBoundingClientRect();
 
-  // 1. Reaction pill bar (if message is active & not deleted)
-  if (!m.deleted && !state.readOnly && !state.currentBlocked && state.connected) {
+  // 1. Reaction pill bar (if message is active & not deleted; also allowed on Channels!)
+  if (!m.deleted && (!state.readOnly || state.currentIsChannel) && !state.currentBlocked && state.connected) {
     const rxBar = $('rx-bar');
     rxBar.textContent = '';
     const fill = (emojis, expanded) => {

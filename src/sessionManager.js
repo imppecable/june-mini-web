@@ -533,6 +533,16 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             }
         });
 
+        sock.ev.on('newsletter.reaction', (ev) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleNewsletterReaction?.(ev); } catch (_) {}
+        });
+
+        sock.ev.on('newsletter.view', (ev) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleNewsletterView?.(ev); } catch (_) {}
+        });
+
         sock.ws?.on?.('CB:receipt', (node) => {
             if (!isCurrent()) return;
             try { sess.webChatHandle?.handleRawReceipt?.(node); } catch (_) {}

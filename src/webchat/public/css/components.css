@@ -3461,4 +3461,350 @@
   }
 }
 
+/* ── Official WhatsApp Channel Feed UX ───────────────────────────────────── */
+#messages.is-channel-thread {
+  padding-left: 16px;
+  padding-right: 16px;
+  gap: 8px;
+}
+
+#messages.is-channel-thread .msg-row.channel-post {
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  margin: 4px 0 8px;
+}
+
+#messages.is-channel-thread .msg-row.channel-post .bubble {
+  width: min(100%, 520px);
+  max-width: min(100%, 520px);
+  background: var(--bg-bubble-them);
+  color: var(--text-primary);
+  border-radius: 14px;
+  box-shadow: var(--shadow-bubble);
+  padding: 9px 12px 7px;
+}
+
+#messages.is-channel-thread .msg-row.channel-post .bubble::before {
+  display: none !important;
+}
+
+#messages.is-channel-thread .msg-row.channel-post .bubble.sticker-bubble {
+  width: auto;
+  max-width: 240px;
+  background: transparent;
+  box-shadow: none;
+  padding: 2px 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+#messages.is-channel-thread .msg-row.channel-post .bubble.sticker-bubble .msg-meta {
+  background: var(--bg-date-pill);
+  border-radius: 999px;
+  padding: 2px 8px;
+  margin-top: 4px;
+}
+
+#messages.is-channel-thread .msg-row.channel-post .media-img,
+#messages.is-channel-thread .msg-row.channel-post .media-video {
+  width: 100%;
+  max-height: 440px;
+  object-fit: cover;
+  border-radius: 10px;
+}
+
+.msg-views {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-right: 6px;
+  color: var(--text-meta-them);
+  font-size: 0.72rem;
+  vertical-align: middle;
+}
+
+.msg-views svg {
+  opacity: 0.85;
+  flex: none;
+}
+
+.channel-action-bar {
+  width: min(100%, 520px);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 0 2px;
+}
+
+#messages.is-channel-thread .msg-row.channel-post:has(.sticker-bubble) .channel-action-bar {
+  width: auto;
+  justify-content: center;
+}
+
+.channel-rx-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 0.82rem;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: var(--shadow-bubble);
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+}
+
+.channel-rx-pill:hover {
+  background: var(--bg-active);
+}
+
+.channel-rx-pill:active {
+  transform: scale(0.96);
+}
+
+.channel-rx-pill.has-mine {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.channel-rx-pill .rx-emojis {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  font-size: 0.96rem;
+  line-height: 1;
+}
+
+.channel-rx-pill .rx-total {
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.channel-rx-pill.has-mine .rx-total {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.channel-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  cursor: pointer;
+  box-shadow: var(--shadow-bubble);
+  transition: background 0.14s ease, color 0.14s ease, transform 0.12s ease;
+}
+
+.channel-icon-btn:hover {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.channel-icon-btn:active {
+  transform: scale(0.94);
+}
+
+.channel-icon-btn svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* ── Rich Link Preview Card (Channels, DMs & Groups) ─────────────────────── */
+.link-preview-card {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  margin-bottom: 6px;
+  border-radius: 9px;
+  background: var(--bg-quote-them);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  text-decoration: none;
+  color: inherit;
+  transition: background 0.14s ease;
+}
+
+.msg-row.me .link-preview-card {
+  background: var(--bg-quote-me);
+}
+
+.link-preview-card:hover {
+  background: var(--bg-active);
+}
+
+.lp-thumb-wrap {
+  width: 76px;
+  min-width: 76px;
+  background: var(--bg-date-pill);
+  flex: none;
+}
+
+.lp-thumb {
+  width: 100%;
+  height: 100%;
+  min-height: 72px;
+  max-height: 92px;
+  object-fit: cover;
+  display: block;
+}
+
+.lp-body {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+}
+
+.link-preview-card.has-thumb .lp-body {
+  padding-left: 0;
+}
+
+.lp-title {
+  font-size: 0.86rem;
+  font-weight: 600;
+  line-height: 1.28;
+  color: var(--text-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.lp-desc {
+  font-size: 0.78rem;
+  line-height: 1.32;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.lp-domain {
+  font-size: 0.73rem;
+  color: var(--text-secondary);
+  opacity: 0.85;
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ── WhatsApp Channel Question Posts & Question Replies ──────────────────── */
+.question-reply-box {
+  background: var(--bg-quote-them);
+  border-left: 3.5px solid var(--accent);
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.qr-question {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 0.78rem;
+  line-height: 1.3;
+  color: var(--text-secondary);
+}
+
+.qr-q-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 0.7rem;
+  font-weight: 700;
+  margin-top: 1px;
+}
+
+.qr-q-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.qr-response {
+  font-size: 0.87rem;
+  line-height: 1.35;
+  color: var(--text-primary);
+  padding-left: 22px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.question-footer {
+  margin-top: 6px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  color: var(--accent-text);
+  font-size: 0.82rem;
+  font-weight: 500;
+}
+
+.question-footer-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+
+/* ── Channel Reactions Modal Summary ─────────────────────────────────────── */
+.rx-ch-big {
+  font-size: 1.55rem;
+  width: 36px;
+  text-align: center;
+}
+
+.rx-ch-note {
+  padding: 12px 16px 14px;
+  text-align: center;
+  font-size: 0.77rem;
+  color: var(--text-secondary);
+}
+
+@media (max-width: 600px) {
+  #messages.is-channel-thread {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+}
+
+
 

@@ -28,12 +28,16 @@ export function updateComposerState() {
   const suspended = !!state.currentIsGroup && !!state.currentSuspended;
   const restricted = !!state.currentIsGroup && !suspended && state.groupCanSend === false;
   const readOnly = !!state.readOnly;
-  const blocked = !state.currentIsGroup && !readOnly && !!state.currentBlocked;
+  const blocked = !state.currentIsGroup && !state.currentIsChannel && !readOnly && !!state.currentBlocked;
   const canSend = state.connected && !!state.currentJid && !suspended && !restricted && !readOnly && !blocked;
 
   for (const id of ['send-text', 'send-btn', 'attach-btn', 'emoji-btn', 'mic-btn']) {
     const node = $(id);
     if (node) node.disabled = !canSend;
+  }
+  const input = $('send-text');
+  if (input) {
+    input.placeholder = state.currentIsChannel ? 'Write an update' : 'Type a message';
   }
   const searchBtn = $('head-search');
   if (searchBtn) searchBtn.disabled = !(state.connected && !!state.currentJid);

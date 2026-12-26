@@ -481,24 +481,24 @@ function protoTypeOf(proto) {
 
 // Convert a small protobuf jpegThumbnail (Buffer, Uint8Array, base64 string, or plain
 // numeric-keyed object) into a compact data URI (<= 32 KB). Returns null if absent/invalid.
-function tinyThumbDataUri(raw) {
+function tinyThumbDataUri(raw, maxBytes = 32768) {
     if (!raw) return null;
     try {
         let buf = null;
         if (Buffer.isBuffer(raw)) buf = raw;
         else if (raw instanceof Uint8Array) buf = Buffer.from(raw);
         else if (typeof raw === 'string' && raw.length > 16) {
-            if (raw.startsWith('data:image/')) return raw.length <= 45000 ? raw : null;
+            if (raw.startsWith('data:image/')) return raw.length <= Math.ceil(maxBytes * 1.45) ? raw : null;
             buf = Buffer.from(raw, 'base64');
         } else if (typeof raw === 'object' && raw.type === 'Buffer' && Array.isArray(raw.data)) {
             buf = Buffer.from(raw.data);
         } else if (typeof raw === 'object') {
             const vals = Object.values(raw);
-            if (vals.length > 16 && vals.length <= 32768 && vals.every((n) => typeof n === 'number')) {
+            if (vals.length > 16 && vals.length <= maxBytes && vals.every((n) => typeof n === 'number')) {
                 buf = Buffer.from(vals);
             }
         }
-        if (!buf || buf.length < 16 || buf.length > 32768) return null;
+        if (!buf || buf.length < 16 || buf.length > maxBytes) return null;
         return `data:image/jpeg;base64,${buf.toString('base64')}`;
     } catch (_) {
         return null;
@@ -1084,6 +1084,106 @@ function callLogInfoOf(msg, innerOpt, fallbackText) {
     return null;
 }
 
+function extractSafeHttpUrl(raw) {
+    let s = String(raw || '').trim();
+    if (!s) return '';
+    if (!/^https?:\/\//i.test(s)) {
+        if (/^[a-z0-9-]+(\.[a-z0-9-]+)+(\/.*)?$/i.test(s)) s = 'https://' + s;
+        else return '';
+    }
+    try {
+        const u = new URL(s);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+        return u.href;
+    } catch (_) {
+        return '';
+    }
+}
+
+// Extract WhatsApp rich Link Preview metadata embedded in extendedTextMessage
+// (title, description, canonicalUrl/matchedText, domain, jpegThumbnail).
+function linkPreviewOf(inner) {
+    const ext = inner?.extendedTextMessage;
+    if (!ext || typeof ext !== 'object') return null;
+    const title = String(ext.title || '').trim().slice(0, 180);
+    const description = String(ext.description || '').trim().slice(0, 320);
+    if (!title && !description) return null;
+    let url = extractSafeHttpUrl(ext.canonicalUrl) || extractSafeHttpUrl(ext.matchedText);
+    if (!url && typeof ext.text === 'string') {
+        const m = ext.text.match(/https?:\/\/[^\s<>"'`]+/i);
+        if (m) url = extractSafeHttpUrl(m[0]);
+    }
+    if (!url) return null;
+    let domain = '';
+    try { domain = new URL(url).hostname.replace(/^www\./i, ''); } catch (_) {}
+    const thumb = tinyThumbDataUri(ext.jpegThumbnail, 96 * 1024);
+    return {
+        title,
+        description,
+        url,
+        domain,
+        thumbnail: thumb || null,
+    };
+}
+
+// Extract WhatsApp Channel Question post / Question Reply metadata BEFORE unwrapMessage
+// strips questionMessage / questionReplyMessage wrappers (plus contextInfo fields).
+function questionInfoOf(msg, innerOpt) {
+    const raw = msg?.message || {};
+    const inner = innerOpt || unwrapMessage(raw);
+    const ctx = firstContext(inner) ||
+        firstContext(raw?.questionReplyMessage?.message || {}) ||
+        firstContext(raw?.questionMessage?.message || {}) ||
+        null;
+
+    // 1. Question Reply (e.g. Channel admin replying to a follower's answer to a Question post)
+    const qr = ctx?.questionReplyQuotedMessage || null;
+    if (qr && typeof qr === 'object') {
+        const questionText = qr.quotedQuestion
+            ? String(messageText({ message: qr.quotedQuestion }) || '').trim().slice(0, 200)
+            : '';
+        const responseText = qr.quotedResponse
+            ? String(messageText({ message: qr.quotedResponse }) || '').trim().slice(0, 260)
+            : '';
+        if (questionText || responseText) {
+            return {
+                kind: 'reply',
+                questionText,
+                responseText,
+                serverQuestionId: qr.serverQuestionId ? String(qr.serverQuestionId) : null,
+            };
+        }
+    }
+
+    // 2. Question Post itself (allows followers to respond in official WhatsApp Channels)
+    if (raw?.questionMessage || ctx?.isQuestion === true) {
+        return { kind: 'question' };
+    }
+
+    return null;
+}
+
+// Format reactions for the UI: supports both per-sender DM/group reactions (`meta.reactions`)
+// and aggregated WhatsApp Channel reaction counts (`meta.channelReactions`).
+function formatMetaReactions(meta) {
+    if (Array.isArray(meta?.channelReactions) && meta.channelReactions.length) {
+        const myEmoji = typeof meta.myChannelReaction === 'string' ? meta.myChannelReaction : '';
+        return meta.channelReactions
+            .filter((r) => r && r.emoji && Number(r.count) > 0)
+            .map((r) => ({
+                emoji: String(r.emoji),
+                count: Math.max(1, Math.round(Number(r.count) || 0)),
+                byMe: Boolean(r.byMe || (myEmoji && myEmoji === r.emoji)),
+            }));
+    }
+    const list = Array.isArray(meta?.reactions) ? meta.reactions : [];
+    return list.map((r) => ({
+        emoji: r.emoji,
+        count: (r.senders || []).length,
+        byMe: (r.senders || []).includes('me'),
+    }));
+}
+
 // Slim DTO sent to the browser. Media messages carry a descriptor so the page
 // can render them via /api/media (the text is the caption, not a label).
 // `meta` (optional) attaches status ticks, reactions, quoted blocks, polls
@@ -1093,7 +1193,6 @@ function slimMessage(m, meta, meJids, opts) {
     const media = extractMedia(inner);
     const vo = viewOnceInfo(m, meta);
     const exposeMedia = media && (!vo || vo.canView);
-    const reactions = Array.isArray(meta?.reactions) ? meta.reactions : [];
     const statusMention = statusMentionOf(m, inner) || meta?.statusMention || null;
     const system = !statusMention && !!(meta?.system || isSystemStub(m));
     const channel = forwardedNewsletterOf(inner) || meta?.channel || null;
@@ -1102,6 +1201,9 @@ function slimMessage(m, meta, meJids, opts) {
     const text = meta?.editText != null ? meta.editText : (vo ? viewOnceLabel(vo) : (media ? media.caption : messageText(m, opts)));
     const groupInvite = groupInviteOf(inner, text) || meta?.groupInvite || null;
     const callLog = callLogInfoOf(m, inner, text);
+    const linkPreview = (!media && !groupInvite) ? (linkPreviewOf(inner) || meta?.linkPreview || null) : null;
+    const question = questionInfoOf(m, inner) || meta?.question || null;
+    const rawSrvId = m?.key?.server_id || (m?.newsletterServerId ? toLongNumber(m.newsletterServerId) : null) || meta?.serverId || null;
     return {
         id: m?.key?.id || '',
         fromMe: !!m?.key?.fromMe,
@@ -1124,12 +1226,12 @@ function slimMessage(m, meta, meJids, opts) {
         statusMention,
         groupInvite,
         callLog,
+        linkPreview,
+        question,
+        channelViews: typeof meta?.channelViews === 'number' && meta.channelViews > 0 ? meta.channelViews : null,
+        serverId: rawSrvId ? String(rawSrvId) : null,
         status: (meta && meta.status != null) ? meta.status : extractMessageStatus(m),
-        reactions: reactions.map((r) => ({
-            emoji: r.emoji,
-            count: (r.senders || []).length,
-            byMe: (r.senders || []).includes('me'),
-        })),
+        reactions: formatMetaReactions(meta),
         quoted: quotedFromContext(inner) || (meta && meta.quoted) || null,
         edited: !!(meta && meta.edited),
         deleted: !!(meta && meta.deleted),
@@ -1177,6 +1279,9 @@ module.exports = {
     statusMentionOf,
     groupInviteOf,
     callLogInfoOf,
+    linkPreviewOf,
+    questionInfoOf,
+    formatMetaReactions,
     tinyThumbDataUri,
     isForwardedMsg,
     pollDto,
