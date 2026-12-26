@@ -1741,7 +1741,7 @@ function formatCallDuration(secs) {
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   const rem = s % 60;
-  if (h > 0) return `${h} hr ${m} min`;
+  if (h > 0) return m > 0 ? `${h} hr ${m} min` : `${h} hr`;
   if (m > 0) return rem > 0 ? `${m} min ${rem} sec` : `${m} min`;
   return `${rem} sec`;
 }

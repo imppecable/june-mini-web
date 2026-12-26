@@ -722,7 +722,10 @@ function messageText(msg, opts) {
                 return `📞 ${info.isVideo ? 'Video' : 'Voice'} call · Ringing`;
             }
             if (info.outcome === 'answered') {
-                return `📞 ${info.isVideo ? 'Video' : 'Voice'} call`;
+                const dur = formatCallDurationLabel(info.durationSecs);
+                return dur
+                    ? `📞 ${info.isVideo ? 'Video' : 'Voice'} call · ${dur}`
+                    : `📞 ${info.isVideo ? 'Video' : 'Voice'} call`;
             }
             if (info.outcome === 'declined') {
                 return `📞 Declined ${kind} call`;
@@ -1023,6 +1026,29 @@ function isSilentRow(m) {
     return keys.every((k) => SILENT_ONLY_KEYS.has(k));
 }
 
+function formatCallDurationLabel(secs) {
+    const s = Math.max(0, Math.floor(Number(secs) || 0));
+    if (!s) return '';
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const rem = s % 60;
+    if (h > 0) return m > 0 ? `${h} hr ${m} min` : `${h} hr`;
+    if (m > 0) return rem > 0 ? `${m} min ${rem} sec` : `${m} min`;
+    return `${rem} sec`;
+}
+
+function parseCallDurationText(text) {
+    if (typeof text !== 'string' || !text) return 0;
+    let total = 0;
+    const h = text.match(/(\d+)\s*hr\b/i);
+    const m = text.match(/(\d+)\s*min\b/i);
+    const s = text.match(/(\d+)\s*sec\b/i);
+    if (h) total += Number(h[1]) * 3600;
+    if (m) total += Number(m[1]) * 60;
+    if (s) total += Number(s[1]);
+    return Number.isFinite(total) && total > 0 ? total : 0;
+}
+
 // Structured call-log descriptor for rendering WhatsApp-style call cards inside chat
 // threads and populating the Calls tab from live/synced call messages & stubs.
 function callLogInfoOf(msg, innerOpt, fallbackText) {
@@ -1086,7 +1112,8 @@ function callLogInfoOf(msg, innerOpt, fallbackText) {
             return { isVideo, isGroup: groupHint, outcome: 'ringing', direction: msg?.fromMe ? 'outgoing' : 'incoming', durationSecs: 0, missed: false };
         }
         if (lower.includes('voice call') || lower.includes('video call')) {
-            return { isVideo, isGroup: groupHint, outcome: 'answered', direction: msg?.fromMe ? 'outgoing' : 'incoming', durationSecs: 0, missed: false };
+            const durationSecs = parseCallDurationText(fallbackText);
+            return { isVideo, isGroup: groupHint, outcome: 'answered', direction: msg?.fromMe ? 'outgoing' : 'incoming', durationSecs, missed: false };
         }
     }
     return null;

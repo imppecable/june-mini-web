@@ -348,10 +348,10 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 text,
                 msgTs(msg) || Date.now()
             );
-            // Keep the full body of media messages so /api/media still works after the
-            // in-memory recent store has dropped them (restart, eviction, or a missed echo).
+            // Keep the full body of media & call-log messages so /api/media and call card
+            // durations still work after the in-memory recent store drops them on restart.
             const inner = unwrapMessage(msg.message || {});
-            if (['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage', 'documentMessage', 'stickerMessage'].some((k) => inner[k])) {
+            if (['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage', 'documentMessage', 'stickerMessage', 'callLogMessage', 'callLogMesssage'].some((k) => inner[k])) {
                 saveRaw(jid, String(msg.key.id), msgTs(msg) || Date.now(), msg);
             }
             // Phonebook: remember the WhatsApp profile name of incoming senders (both 1:1 DMs
@@ -1254,8 +1254,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                          OR text LIKE '📞 Missed %call%'
                          OR text LIKE '📞 Declined %call%'
                          OR text LIKE '📞 Unanswered %call%'
-                         OR text = '📞 Voice call'
-                         OR text = '📞 Video call')
+                         OR text LIKE '📞 Voice call%'
+                         OR text LIKE '📞 Video call%')
                   ORDER BY ts DESC LIMIT 200`
             ).all();
             const insertBackfill = db.prepare(
@@ -1271,10 +1271,43 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 let outcome = 'missed';
                 if (lower.includes('declined')) outcome = 'declined';
                 else if (lower.includes('unanswered') || lower.includes('no answer')) outcome = 'no answer';
+                else if (lower.includes('ringing')) outcome = 'ringing';
                 else if (!lower.includes('missed') && (lower.includes('voice call') || lower.includes('video call'))) outcome = 'answered';
                 const direction = row.from_me ? 'outgoing' : 'incoming';
                 const info = insertBackfill.run(callId, row.chat_jid, direction, outcome, isVideo, Number(row.ts) || Date.now());
                 if (info && info.changes > 0) res.backfilledCalls++;
+            }
+
+            // 4) Backfill missing 1:1 in-chat call cards from existing webchat_calls rows
+            //    (e.g. answered calls recorded before answered cards were rendered in chat).
+            const existingCalls = db.prepare(
+                `SELECT call_id, chat_jid, direction, outcome, is_video, ts FROM webchat_calls
+                  WHERE chat_jid NOT LIKE '%@g.us'
+                    AND chat_jid NOT LIKE '%@newsletter'
+                    AND chat_jid NOT LIKE '%@broadcast'
+                    AND chat_jid <> 'status@broadcast'
+                    AND outcome IN ('answered', 'missed', 'no answer', 'rejected', 'declined')
+                  ORDER BY ts DESC LIMIT 200`
+            ).all();
+            const hasCallMsg = db.prepare(
+                'SELECT 1 FROM webchat_messages WHERE chat_jid = ? AND (msg_id = ? OR msg_id = ?) LIMIT 1'
+            );
+            for (const c of existingCalls) {
+                if (!c.call_id || !c.chat_jid) continue;
+                if (selfSet.size && selfSet.has(digits(c.chat_jid))) continue;
+                const rawId = String(c.call_id).replace(/^CALL-/, '');
+                const cardId = 'CALL-' + rawId;
+                if (hasCallMsg.get(c.chat_jid, cardId, rawId)) continue;
+                const outgoing = c.direction === 'outgoing';
+                const isVideo = c.is_video === 1;
+                const kind = isVideo ? 'video' : 'voice';
+                let text = `📞 Missed ${kind} call`;
+                if (c.outcome === 'answered') text = `📞 ${isVideo ? 'Video' : 'Voice'} call`;
+                else if (c.outcome === 'rejected' || c.outcome === 'declined') text = `📞 Declined ${kind} call`;
+                else if (c.outcome === 'no answer') text = `📞 Unanswered ${kind} call`;
+                const ts = Number(c.ts) > 1e14 ? Math.floor(Number(c.ts) / 1000) : (Number(c.ts) || Date.now());
+                insertStmt.run(c.chat_jid, cardId, outgoing ? 1 : 0, outgoing ? '' : c.chat_jid, '', text, ts);
+                res.backfilledCalls++;
             }
         } catch (_) {}
         return res;

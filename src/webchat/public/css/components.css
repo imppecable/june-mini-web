@@ -545,6 +545,16 @@
   color: var(--danger);
 }
 
+.msg-row.me .call-card-ico:not(.is-missed) {
+  background: rgba(255, 255, 255, 0.16);
+  color: #e9edef;
+}
+
+[data-theme="light"] .msg-row.me .call-card-ico:not(.is-missed) {
+  background: rgba(0, 128, 105, 0.14);
+  color: #008069;
+}
+
 .call-card-ico.is-ringing {
   animation: callRingPulse 1.35s ease-in-out infinite;
 }

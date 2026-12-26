@@ -1977,17 +1977,19 @@ function attachChatUI(app, deps) {
     }
 
     // Import historical call logs carried inside HistorySync.callLogRecords
-    // (populates the Calls tab and unanswered 1:1 in-chat call cards immediately on pairing).
-    function handleHistoryCalls(callLogRecords) {
+    // (populates the Calls tab and 1:1 in-chat call cards — both answered with duration and unanswered).
+    function handleHistoryCalls(callLogRecords, opts = {}) {
         try {
             if (!Array.isArray(callLogRecords) || !callLogRecords.length) return 0;
+            const live = opts?.live === true;
             ensureCallsRepaired();
             let synced = 0;
-            let cardsAdded = 0;
+            let cardsTouched = 0;
+            const touchedPeers = new Set();
 
             for (const rec of callLogRecords) {
                 if (!rec) continue;
-                const ts = toTsMs(rec.startTime);
+                const ts = toTsMs(rec.startTime || rec._fallbackTs);
                 if (!ts || ts <= 0) continue;
 
                 const groupJid = (typeof rec.groupJid === 'string' && rec.groupJid.endsWith('@g.us'))
@@ -2005,20 +2007,23 @@ function attachChatUI(app, deps) {
                 const partJids = Array.isArray(rec.participants)
                     ? rec.participants.map((p) => p?.userJid).filter(Boolean)
                     : [];
+                const extraJids = Array.isArray(rec._indexPeerJids) ? rec._indexPeerJids : [];
                 const peerJid = isGroup
                     ? groupJid
                     : pickRemoteCallPeer(
                         outgoing
-                            ? [...partJids, rec.callCreatorJid]
-                            : [rec.callCreatorJid, ...partJids]
+                            ? [...partJids, ...extraJids, rec.callCreatorJid]
+                            : [rec.callCreatorJid, ...partJids, ...extraJids]
                     );
                 if (!peerJid) continue;
 
-                const durationSec = Math.max(0, toLongNumber(rec.duration) || 0);
+                const durationSec = Math.max(0, Math.round(toLongNumber(rec.duration) || 0));
                 const rawRes = rec.callResult;
                 let outcome = null;
                 if (rawRes === 0 || rawRes === 'CONNECTED' || rawRes === 3 || rawRes === 'ACCEPTEDELSEWHERE' || durationSec > 0) {
                     outcome = 'answered';
+                } else if (rawRes === 10 || rawRes === 'ONGOING') {
+                    outcome = 'ringing';
                 } else if (rawRes === 4 || rawRes === 'MISSED') {
                     outcome = 'missed';
                 } else if (rawRes === 1 || rawRes === 'REJECTED') {
@@ -2033,40 +2038,106 @@ function attachChatUI(app, deps) {
                 }
                 if (!outcome) continue;
 
-                const callId = String(rec.callId || '').trim() || `HIST-${ts}-${digits(peerJid) || 'call'}`;
+                let callId = String(rec.callId || '').trim();
+                if (!callId) {
+                    // If WhatsApp omitted callId on a live callLogAction, match a recent live call
+                    // with the same peer & direction within ±2 minutes so we upgrade in-place.
+                    for (const [cid, ent] of activeCalls.entries()) {
+                        if (ent && ent.peerJid === peerJid && ent.outgoing === outgoing && Math.abs((ent.ts || 0) - ts) <= 120 * 1000) {
+                            callId = cid;
+                            break;
+                        }
+                    }
+                }
+                if (!callId) callId = `HIST-${ts}-${digits(peerJid) || 'call'}`;
+
                 const video = Boolean(rec.isVideo);
                 const dir = outgoing ? 'outgoing' : 'incoming';
 
-                chatStore.recordCall(callId, peerJid, dir, outcome, video, ts, false);
+                // Authoritative call log records (live callLogAction or non-ringing history) update webchat_calls.
+                chatStore.recordCall(callId, peerJid, dir, outcome, video, ts, live || outcome !== 'ringing');
                 synced++;
 
-                const shouldLogCard = !isGroup && (
-                    (!outgoing && outcome === 'missed') ||
-                    (outgoing && (outcome === 'no answer' || outcome === 'rejected'))
+                // Sync activeCalls tracker so a stale ring timer or stray <terminate> cannot downgrade it.
+                const active = activeCalls.get(callId);
+                if (active) {
+                    if (outcome !== 'ringing' && active.ringTimer) {
+                        clearTimeout(active.ringTimer);
+                        active.ringTimer = null;
+                    }
+                    if (outcome === 'answered') active.accepted = true;
+                    if (durationSec > (active.durationSecs || 0)) active.durationSecs = durationSec;
+                    active.cardOutcome = outcome;
+                    if (outcome !== 'ringing' && outcome !== 'answered') active.loggedMissed = true;
+                }
+
+                if (isGroup) continue;
+
+                const callOutcomeCode = outcome === 'answered'
+                    ? 0
+                    : (outcome === 'ringing'
+                        ? 5
+                        : (!outgoing ? 1 : (outcome === 'rejected' ? 3 : 2)));
+
+                const existing = getExistingCallCard(peerJid, callId);
+                const shouldUpsert = !existing || (
+                    (existing.outcome === 'ringing' && outcome !== 'ringing') ||
+                    (outcome === 'answered' && existing.outcome !== 'answered') ||
+                    (durationSec > (existing.durationSecs || 0))
                 );
-                if (shouldLogCard && !hasCallMsgInChat(peerJid, callId)) {
-                    const callOutcomeCode = !outgoing ? 1 : (outcome === 'rejected' ? 3 : 2);
-                    const callMsg = {
-                        key: { id: 'CALL-' + callId, remoteJid: peerJid, fromMe: outgoing },
-                        message: { callLogMessage: { isVideo: video, callOutcome: callOutcomeCode } },
-                        messageTimestamp: Math.floor(ts / 1000),
-                        pushName: '',
-                    };
-                    try { store?.storeMessage?.(peerJid, callMsg, getJidMap().related(peerJid)); } catch (_) {}
-                    logMessage(callMsg, { silent: true });
-                    cardsAdded++;
+                if (shouldUpsert) {
+                    const effectiveDur = Math.max(durationSec, existing?.durationSecs || 0);
+                    const latest = chatStore.latestKey?.(peerJid);
+                    const isLatest = !latest || ts >= (Number(latest.ts) || 0) - 5000;
+                    upsertCallCard(peerJid, callId, outgoing, video, callOutcomeCode, effectiveDur, ts, {
+                        silent: !live,
+                        skipPreviewBump: !live && !isLatest,
+                        targetMsgId: existing?.msgId || null,
+                    });
+                    cardsTouched++;
+                    touchedPeers.add(peerJid);
                 }
             }
 
             if (synced > 0) {
-                log(`[ WEB ] History sync calls: ${synced} calls (${cardsAdded} chat cards)`, 'green');
+                log(`[ WEB ] ${live ? 'Live call-log sync' : 'History sync calls'}: ${synced} calls (${cardsTouched} chat cards)`, 'green');
                 emitEvent('calls', { synced: true });
-                if (cardsAdded > 0) {
+                if (cardsTouched > 0 && !live) {
                     emitEvent('chats', { synced: true });
                     emitEvent('message', { synced: true });
                 }
             }
             return synced;
+        } catch (_) {
+            return 0;
+        }
+    }
+
+    // Intercept live WhatsApp App-State Sync mutations that Baileys' processSyncAction skips
+    // (most critically SyncActionValue.callLogAction, which is how the primary phone delivers
+    // completed incoming & outgoing call durations like "22 min" / "41 sec" to linked devices!).
+    function handleSyncAction(syncAction) {
+        try {
+            const value = syncAction?.syncAction?.value;
+            if (!value) return 0;
+            const callAction = value.callLogAction;
+            const rec = callAction?.callLogRecord;
+            if (!rec) return 0;
+
+            const idx = Array.isArray(syncAction.index) ? syncAction.index : [];
+            const idxStrings = idx.slice(1).map((x) => (x != null ? String(x).trim() : '')).filter(Boolean);
+            const indexPeerJids = idxStrings.filter((s) => s.includes('@'));
+            const fallbackCallId = !rec.callId
+                ? (idxStrings.find((s) => !s.includes('@') && s.length >= 6) || '')
+                : '';
+
+            const enriched = {
+                ...rec,
+                callId: rec.callId || fallbackCallId || '',
+                _fallbackTs: value.timestamp || 0,
+                _indexPeerJids: indexPeerJids,
+            };
+            return handleHistoryCalls([enriched], { live: true });
         } catch (_) {
             return 0;
         }
@@ -7007,30 +7078,54 @@ function attachChatUI(app, deps) {
         return null;
     }
 
-    function hasCallMsgInChat(chatJid, callId) {
+    function getExistingCallCard(chatJid, callId) {
         const rawId = String(callId || '').replace(/^CALL-/, '');
-        if (!chatJid || !rawId) return false;
-        const ids = [rawId, 'CALL-' + rawId];
+        if (!chatJid || !rawId) return null;
+        const ids = ['CALL-' + rawId, rawId];
         for (const rj of getJidMap().related(chatJid)) {
             const bucket = store?.messages?.get(rj);
-            if (bucket && ids.some((id) => bucket.has(id))) return true;
+            if (bucket) {
+                for (const id of ids) {
+                    const m = bucket.get(id);
+                    if (m) {
+                        const info = callLogInfoOf(m);
+                        return { msgId: id, outcome: info?.outcome || null, durationSecs: info?.durationSecs || 0 };
+                    }
+                }
+            }
             for (const id of ids) {
-                if (chatStore.getIndexed?.(rj, id)) return true;
+                const raw = chatStore.getRaw?.(rj, id);
+                if (raw) {
+                    const info = callLogInfoOf(raw);
+                    return { msgId: id, outcome: info?.outcome || null, durationSecs: info?.durationSecs || 0 };
+                }
+                const idx = chatStore.getIndexed?.(rj, id);
+                if (idx) {
+                    const info = callLogInfoOf(idx, null, idx.text);
+                    return { msgId: id, outcome: info?.outcome || null, durationSecs: info?.durationSecs || 0 };
+                }
             }
         }
-        return false;
+        return null;
     }
 
-    function upsertCallCard(peerJid, callId, outgoing, video, callOutcomeCode, durationSecs, ts) {
+    function hasCallMsgInChat(chatJid, callId) {
+        return !!getExistingCallCard(chatJid, callId);
+    }
+
+    function upsertCallCard(peerJid, callId, outgoing, video, callOutcomeCode, durationSecs, ts, opts = {}) {
         if (!peerJid || !callId) return;
-        const msgId = 'CALL-' + String(callId).replace(/^CALL-/, '');
+        const silent = opts?.silent === true;
+        const skipPreviewBump = opts?.skipPreviewBump === true;
+        const msgId = opts?.targetMsgId || ('CALL-' + String(callId).replace(/^CALL-/, ''));
+        const dur = Math.max(0, Math.round(Number(durationSecs) || 0));
         const callMsg = {
             key: { id: msgId, remoteJid: peerJid, fromMe: !!outgoing },
             message: {
                 callLogMessage: {
                     isVideo: !!video,
                     callOutcome: callOutcomeCode,
-                    ...(durationSecs > 0 ? { durationSecs } : {}),
+                    ...(dur > 0 ? { durationSecs: dur } : {}),
                 },
             },
             messageTimestamp: Math.floor((ts || Date.now()) / 1000),
@@ -7045,17 +7140,21 @@ function attachChatUI(app, deps) {
                 if (bucket && bucket.has(msgId)) bucket.set(msgId, callMsg);
             }
         } catch (_) {}
-        logMessage(callMsg);
-        const previewTxt = messageText(callMsg);
-        if (previewTxt) {
-            try {
-                for (const rj of getJidMap().related(peerJid)) {
-                    chatStore.updateChatPreviewForMsg?.(rj, msgId, previewTxt);
-                }
-            } catch (_) {}
+        logMessage(callMsg, { silent, skipCallDedup: true });
+        if (!skipPreviewBump) {
+            const previewTxt = messageText(callMsg);
+            if (previewTxt) {
+                try {
+                    for (const rj of getJidMap().related(peerJid)) {
+                        chatStore.updateChatPreviewForMsg?.(rj, msgId, previewTxt);
+                    }
+                } catch (_) {}
+            }
         }
-        emitEvent('message', { jid: peerJid });
-        emitEvent('chats', { jid: peerJid });
+        if (!silent) {
+            emitEvent('message', { jid: peerJid });
+            emitEvent('chats', { jid: peerJid });
+        }
     }
 
     function logCall(call) {
@@ -7115,6 +7214,7 @@ function attachChatUI(app, deps) {
                 isVideo: video,
                 isGroup,
                 accepted: dbRow?.outcome === 'answered',
+                durationSecs: 0,
                 ts,
                 loggedMissed: false,
                 cardOutcome: null,
@@ -7127,9 +7227,15 @@ function attachChatUI(app, deps) {
             pruneCallMap(activeCalls);
 
             const reason = String(call.reason || raw?.reason || '').toLowerCase();
-            const durationSec = Math.max(0, Number(call.duration ?? raw?.duration ?? 0) || 0);
-            const answeredElsewhere = reason === 'accepted_elsewhere' || reason === 'answered_elsewhere';
-            const wasAccepted = Boolean(entry.accepted || dbRow?.outcome === 'answered' || answeredElsewhere || durationSec > 0);
+            const durationSec = Math.max(0, Math.round(Number(call.duration ?? raw?.duration ?? 0) || 0));
+            if (durationSec > (entry.durationSecs || 0)) entry.durationSecs = durationSec;
+            const answeredElsewhere = reason === 'accepted_elsewhere'
+                || reason === 'answered_elsewhere'
+                || reason === 'accepted'
+                || reason === 'accepted_on_other_device'
+                || reason === 'elsewhere'
+                || reason.includes('accept');
+            const wasAccepted = Boolean(entry.accepted || dbRow?.outcome === 'answered' || answeredElsewhere || entry.durationSecs > 0);
             const alreadyFinal = dbRow && ['answered', 'missed', 'rejected', 'no answer', 'declined'].includes(dbRow.outcome);
 
             let finalOutcome = null;
@@ -7197,11 +7303,12 @@ function attachChatUI(app, deps) {
             // 2) Transition the live card (or create a final card) when the call is answered / missed / declined.
             if (!finalOutcome) return;
             if (finalOutcome === 'answered') {
-                // Only update/create an answered card when a live ringing card already exists or duration arrived.
-                if (entry.cardOutcome === 'ringing' || entry.cardOutcome === 'answered' || durationSec > 0) {
-                    entry.cardOutcome = 'answered';
-                    upsertCallCard(peerJid, callId, outgoing, video, 0, durationSec, entry.ts);
-                }
+                entry.cardOutcome = 'answered';
+                const existing = getExistingCallCard(peerJid, callId);
+                const effDur = Math.max(entry.durationSecs || 0, existing?.durationSecs || 0);
+                upsertCallCard(peerJid, callId, outgoing, video, 0, effDur, entry.ts, {
+                    targetMsgId: existing?.msgId || null,
+                });
                 return;
             }
             const shouldLogUnanswered = (
@@ -7327,15 +7434,18 @@ function attachChatUI(app, deps) {
                     canon = recovered;
                     msg = { ...msg, key: { ...msg.key, remoteJid: recovered } };
                 }
-                // Deduplicate Baileys' CALL_MISSED_* stub (`id`) against logCall's `CALL-${id}` (and vice versa).
+                // Deduplicate Baileys' CALL_MISSED_* stub (`id`) against logCall's `CALL-${id}` (and vice versa),
+                // unless upsertCallCard is performing an authoritative in-place upgrade.
                 if (canon && rawCallId) {
-                    const curId = String(msg.key.id);
-                    const altId = curId.startsWith('CALL-') ? rawCallId : ('CALL-' + rawCallId);
-                    let hasAlt = false;
-                    for (const rj of getJidMap().related(canon)) {
-                        if (chatStore.getIndexed?.(rj, altId)) { hasAlt = true; break; }
+                    if (opts?.skipCallDedup !== true) {
+                        const curId = String(msg.key.id);
+                        const altId = curId.startsWith('CALL-') ? rawCallId : ('CALL-' + rawCallId);
+                        let hasAlt = false;
+                        for (const rj of getJidMap().related(canon)) {
+                            if (chatStore.getIndexed?.(rj, altId)) { hasAlt = true; break; }
+                        }
+                        if (hasAlt) return;
                     }
-                    if (hasAlt) return;
                     // Backfill synced/incoming call-log messages & stubs into webchat_calls so the Calls tab stays complete.
                     if (canon !== 'status@broadcast' && !canon.endsWith('@newsletter') && !canon.endsWith('@broadcast')) {
                         chatStore.recordCall(rawCallId, canon, callInfo.direction, callInfo.outcome, callInfo.isVideo, msgTs(msg) || Date.now(), false);
@@ -7827,6 +7937,7 @@ function attachChatUI(app, deps) {
         handleHistorySync,
         handleHistoryStatuses,
         handleHistoryCalls,
+        handleSyncAction,
         handleHistoryStatus,
         handleMemberTagUpdate,
         handleNewsletterReaction,

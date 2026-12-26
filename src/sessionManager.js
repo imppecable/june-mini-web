@@ -28,6 +28,31 @@ const SILENT_LOGGER = pino({ level: 'silent' });
 let cachedWaVersion = null;
 let cachedWaVersionAt = 0;
 
+// Silent Baileys logger wrapper that intercepts unhandled WhatsApp App-State Sync
+// mutations (notably SyncActionValue.callLogAction, which carries completed incoming
+// and outgoing calls + exact durations from the primary phone) from Baileys'
+// `logger?.debug({ syncAction, id }, 'unprocessable update')` hook with zero log output.
+function createSyncActionLogger(onSyncAction) {
+    const inspect = (obj) => {
+        if (!obj || typeof obj !== 'object') return;
+        const sa = obj.syncAction;
+        if (sa && sa.syncAction && sa.syncAction.value) {
+            try { onSyncAction(sa); } catch (_) {}
+        }
+    };
+    const logger = {
+        level: 'silent',
+        child() { return logger; },
+        trace() {},
+        debug(obj) { inspect(obj); },
+        info() {},
+        warn() {},
+        error() {},
+        fatal() {},
+    };
+    return logger;
+}
+
 async function resolveWaVersion() {
     if (cachedWaVersion && Date.now() - cachedWaVersionAt < 6 * 60 * 60 * 1000) {
         return cachedWaVersion;
@@ -69,15 +94,18 @@ function defaultSocketFactory() {
         Browsers,
     } = require('@whiskeysockets/baileys');
 
-    return async function createBaileysSocket({ authDir, store }) {
+    return async function createBaileysSocket({ authDir, store, onSyncAction }) {
         fs.mkdirSync(authDir, { recursive: true });
         const { state, saveCreds } = await useMultiFileAuthState(authDir);
         const version = await resolveWaVersion();
         const msgRetryCounterCache = createRetryCounterCache(300);
+        const sessionLogger = typeof onSyncAction === 'function'
+            ? createSyncActionLogger(onSyncAction)
+            : SILENT_LOGGER;
         const sock = makeWASocket({
             waVersion: version,
             version,
-            logger: SILENT_LOGGER,
+            logger: sessionLogger,
             printQRInTerminal: false,
             browser: Browsers.ubuntu('Chrome'),
             auth: {
@@ -603,6 +631,10 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             phone: sess.phone,
             authDir: paths.authDir,
             store: sess.store,
+            onSyncAction: (syncAction) => {
+                if (sess.destroyed || shuttingDown) return;
+                try { sess.webChatHandle?.handleSyncAction?.(syncAction); } catch (_) {}
+            },
         });
         // Cache every outgoing message in sess.store so Baileys getMessage(key) can
         // immediately fulfill WhatsApp Signal decryption retry receipts (prevents
@@ -1008,4 +1040,4 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
     };
 }
 
-module.exports = { createSessionManager };
+module.exports = { createSessionManager, createSyncActionLogger };

@@ -8,16 +8,20 @@ const path = require('node:path');
 const { EventEmitter } = require('node:events');
 
 const { startServer } = require('../index');
+const { createSyncActionLogger } = require('../src/sessionManager');
 
 function createMockSocketFactory() {
     const sockets = new Map(); // phone -> mockSock
 
-    const factory = async ({ phone, authDir }) => {
+    const factory = async ({ phone, authDir, onSyncAction }) => {
         fs.mkdirSync(authDir, { recursive: true });
         const ev = new EventEmitter();
         const ws = new EventEmitter();
         const sent = [];
         const readCalls = [];
+        const interceptLogger = typeof onSyncAction === 'function'
+            ? createSyncActionLogger(onSyncAction).child({ class: 'baileys' })
+            : null;
         const sock = {
             ev,
             ws,
@@ -25,6 +29,9 @@ function createMockSocketFactory() {
             authState: { creds: { registered: false } },
             sent,
             readCalls,
+            emitSyncAction(syncAction, id = '') {
+                interceptLogger?.debug({ syncAction, id }, 'unprocessable update');
+            },
             async requestPairingCode(num) {
                 return `AB12CD${String(num).slice(-2)}`;
             },
@@ -579,6 +586,99 @@ test('4. Persistent LID<->PN seeding, live incoming/outgoing call cards, no stal
         assert.equal(calls.status, 200);
         assert.ok((calls.json.calls || []).filter((c) => c.jid === peerPn).length >= 2);
 
+        // 3b. Answered incoming call (ringing -> accepted_elsewhere -> App-State callLogAction 22 min)
+        //     AND answered outgoing call placed directly from primary phone (App-State callLogAction 41 sec)!
+        const t5 = t4 + 10;
+        const t6 = t5 + 1380;
+        sock.ev.emit('call', [{
+            id: 'IN_ANS_22M',
+            chatId: peerLid,
+            from: peerLid,
+            status: 'offer',
+            isVideo: false,
+            date: new Date(t5 * 1000),
+        }]);
+        sock.ws.emit('CB:call', {
+            tag: 'call',
+            attrs: { from: `${phone}@s.whatsapp.net`, t: String(t5 + 3) },
+            content: [{ tag: 'terminate', attrs: { 'call-id': 'IN_ANS_22M', 'call-creator': peerLid, reason: 'accepted_elsewhere' } }],
+        });
+        sock.ev.emit('call', [{
+            id: 'IN_ANS_22M',
+            chatId: `${phone}@s.whatsapp.net`,
+            from: peerLid,
+            status: 'terminate',
+            isVideo: false,
+            date: new Date((t5 + 3) * 1000),
+        }]);
+        // Live card immediately stops ringing and shows answered call before hangup:
+        const msgsMidCall = await reqJson(base, `/api/messages?jid=${encodeURIComponent(peerPn)}`, { cookie });
+        const midCard = (msgsMidCall.json.messages || []).find((m) => m.id === 'CALL-IN_ANS_22M');
+        assert.ok(midCard && midCard.callLog, 'answered incoming call card exists immediately on accepted_elsewhere');
+        assert.equal(midCard.callLog.outcome, 'answered');
+        assert.equal(midCard.callLog.direction, 'incoming');
+
+        // 22 min later, primary phone pushes SyncActionValue.callLogAction with duration: 1320 (22 min):
+        sock.emitSyncAction({
+            index: ['call_log', peerPn, 'IN_ANS_22M'],
+            syncAction: {
+                value: {
+                    timestamp: (t5 + 1320) * 1000,
+                    callLogAction: {
+                        callLogRecord: {
+                            callId: 'IN_ANS_22M',
+                            callCreatorJid: peerPn,
+                            isIncoming: true,
+                            isVideo: false,
+                            callResult: 0, // CONNECTED
+                            startTime: t5,
+                            duration: 1320,
+                        },
+                    },
+                },
+            },
+        });
+
+        // Outgoing call placed directly from primary phone (NO live <offer> stanza) -> 41 sec callLogAction:
+        sock.emitSyncAction({
+            index: ['call_log', 'OUT_ANS_41S'],
+            syncAction: {
+                value: {
+                    timestamp: (t6 + 41) * 1000,
+                    callLogAction: {
+                        callLogRecord: {
+                            callId: 'OUT_ANS_41S',
+                            callCreatorJid: `${phone}@s.whatsapp.net`,
+                            participants: [{ userJid: peerPn, callResult: 0 }],
+                            isIncoming: false,
+                            isVideo: false,
+                            callResult: 0, // CONNECTED
+                            startTime: t6,
+                            duration: 41,
+                        },
+                    },
+                },
+            },
+        });
+
+        const msgsAfterAnswered = await reqJson(base, `/api/messages?jid=${encodeURIComponent(peerPn)}`, { cookie });
+        const allCards = (msgsAfterAnswered.json.messages || []).filter((m) => m.callLog);
+        assert.equal(allCards.length, 4, 'all 4 calls (2 unanswered + 2 answered with duration) appear without duplicates');
+        const card22m = allCards.find((m) => m.id === 'CALL-IN_ANS_22M');
+        assert.ok(card22m, 'incoming answered call upgraded in-place');
+        assert.equal(card22m.callLog.outcome, 'answered');
+        assert.equal(card22m.callLog.direction, 'incoming');
+        assert.equal(card22m.callLog.durationSecs, 1320);
+        assert.equal(card22m.text, '📞 Voice call · 22 min');
+
+        const card41s = allCards.find((m) => m.id === 'CALL-OUT_ANS_41S');
+        assert.ok(card41s, 'outgoing answered call from primary phone appears in chat');
+        assert.equal(card41s.fromMe, true);
+        assert.equal(card41s.callLog.outcome, 'answered');
+        assert.equal(card41s.callLog.direction, 'outgoing');
+        assert.equal(card41s.callLog.durationSecs, 41);
+        assert.equal(card41s.text, '📞 Voice call · 41 sec');
+
         // 4. Archive & Unarchive resumed safely: skips synthetic call_* IDs, matches canon remoteJid, omits participant on 1:1 DM
         const modCalls = [];
         sock.chatModify = async (mod, jid) => { modCalls.push({ mod, jid }); };
@@ -793,14 +893,16 @@ test('5. HistorySync statusV3Messages (24h statuses + viewed state) & callLogRec
         assert.ok(calls.some((c) => c.jid === posterBPn && c.direction === 'outgoing' && c.outcome === 'no answer' && c.isVideo));
         assert.ok(calls.some((c) => c.jid === posterBPn && c.direction === 'incoming' && c.outcome === 'answered'));
 
-        // In-chat call bubbles created for unanswered 1:1 calls (and NOT for answered call)
+        // In-chat call bubbles created for ALL 1:1 calls (both unanswered AND answered with duration)
         const msgsA = await reqJson(base, `/api/messages?jid=${encodeURIComponent(posterAPn)}`, { cookie });
         assert.equal((msgsA.json.messages || []).filter((m) => m.callLog).length, 1);
         const msgsB = await reqJson(base, `/api/messages?jid=${encodeURIComponent(posterBPn)}`, { cookie });
         const bCards = (msgsB.json.messages || []).filter((m) => m.callLog);
-        assert.equal(bCards.length, 1, 'only unanswered outgoing video call gets in-chat card, not answered call');
-        assert.equal(bCards[0].callLog.isVideo, true);
-        assert.equal(bCards[0].callLog.outcome, 'no answer');
+        assert.equal(bCards.length, 2, 'both unanswered outgoing video call and answered incoming voice call get in-chat cards');
+        const bUnans = bCards.find((m) => m.callLog.outcome === 'no answer');
+        const bAns = bCards.find((m) => m.callLog.outcome === 'answered');
+        assert.ok(bUnans && bUnans.callLog.isVideo === true, 'unanswered outgoing video call card present');
+        assert.ok(bAns && bAns.callLog.isVideo === false && bAns.callLog.durationSecs === 45, 'answered incoming voice call card preserves 45 sec duration');
 
         // 3. Manual sync button has been removed from WebChat UI
         const uiHtml = fs.readFileSync(path.join(__dirname, '..', 'src', 'webchat', 'public', 'index.html'), 'utf8');
