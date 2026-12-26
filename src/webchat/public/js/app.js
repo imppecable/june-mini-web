@@ -377,6 +377,12 @@ function scheduleChatsRefresh() {
   chatDebounce = setTimeout(() => loadChats(), 160);
 }
 
+let updatesDebounce = null;
+function scheduleUpdatesRefresh() {
+  clearTimeout(updatesDebounce);
+  updatesDebounce = setTimeout(() => loadUpdates(), 350);
+}
+
 const sse = createEventStream({
   onConnection: (open) => { state.sseConnected = open; },
   message: (payload) => {
@@ -386,6 +392,9 @@ const sse = createEventStream({
       applyLiveStatusUpdate(payload.jid, su.id, su.status);
     }
     scheduleChatsRefresh();
+    if (payload?.jid === 'status@broadcast' || String(payload?.jid || '').endsWith('@newsletter')) {
+      scheduleUpdatesRefresh();
+    }
     if (!state.currentJid || !payload?.jid || payload.jid === state.currentJid) {
       scheduleMessagesRefresh();
     }
@@ -405,17 +414,19 @@ const sse = createEventStream({
     }
   },
   calls: () => loadCalls(),
-  updates: () => loadUpdates(),
+  updates: () => scheduleUpdatesRefresh(),
   status: () => loadStatus(),
 });
 sse.connect();
 
 // Adaptive background sync: quiet when SSE is healthy, fast if SSE drops
+let bgTick = 0;
 setInterval(() => {
   if (document.hidden) return;
+  bgTick++;
   loadStatus();
   loadChats();
-  if (state.tab === 'updates') loadUpdates();
+  if (state.tab === 'updates' || bgTick % 2 === 0) loadUpdates();
   if (state.tab === 'calls') loadCalls();
 }, 15000);
 
@@ -428,6 +439,7 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
     loadStatus();
     loadChats();
+    loadUpdates();
     if (state.tab === 'calls') loadCalls();
     if (state.currentJid) loadMessages();
   }

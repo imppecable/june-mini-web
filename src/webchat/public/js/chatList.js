@@ -1,7 +1,7 @@
 // Keyed Chat List, Search, Filter Pills, Swipe Actions, Calls & Updates Tabs
 
 import { api, postJson } from './api.js';
-import { $, el, fmtChatTime, fmtTime, createAvatar, updateAvatar, toast } from './dom.js';
+import { $, el, fmtChatTime, fmtTime, createAvatar, updateAvatar, preloadAvatar, toast } from './dom.js';
 import { iconHtml } from './icons.js';
 import { state } from './state.js';
 
@@ -661,6 +661,23 @@ async function runGlobalSearch(q) {
 }
 
 /* ── Updates Tab (24h Statuses & Channels) ──────────────────────────────── */
+let lastUpdatesSig = '';
+
+function prewarmUpdatesAvatars(data) {
+  if (!data) return;
+  const targets = [];
+  for (const s of (data.statuses || []).slice(0, 16)) {
+    if (s?.sender) targets.push(s.sender);
+  }
+  for (const ch of (data.channels || []).slice(0, 20)) {
+    if (ch?.jid) targets.push(ch.jid);
+  }
+  // Stagger gently (2 at a time every 180ms) so initial chat loading stays fast.
+  targets.forEach((jid, idx) => {
+    setTimeout(() => preloadAvatar(jid), Math.floor(idx / 2) * 180);
+  });
+}
+
 export async function loadUpdates() {
   try {
     const r = await api('/api/updates');
@@ -671,19 +688,33 @@ export async function loadUpdates() {
       badge.hidden = unreadStatuses <= 0;
       if (unreadStatuses > 0) badge.textContent = unreadStatuses > 99 ? '99+' : String(unreadStatuses);
     }
+    prewarmUpdatesAvatars(r);
     if (state.tab === 'updates') renderUpdates();
   } catch (_) {}
 }
 
-export function renderUpdates() {
+export function renderUpdates(force = false) {
   const box = $('updates-list');
   if (!box) return;
-  box.textContent = '';
   const data = state.updates;
   if (!data) {
+    lastUpdatesSig = '';
+    box.textContent = '';
     box.appendChild(el('div', 'list-empty', 'Loading updates…'));
     return;
   }
+
+  const sig = JSON.stringify([
+    state.currentJid || '',
+    (data.statuses || []).map((s) => [s.sender, s.name, s.unread, s.lastTs, s.count]),
+    (data.channels || []).map((c) => [c.jid, c.name, c.lastTs, c.preview, c.unread]),
+  ]);
+  if (!force && sig === lastUpdatesSig && box.childNodes.length > 0) {
+    return; // Nothing changed — zero flicker and zero scroll jump!
+  }
+  lastUpdatesSig = sig;
+  const prevScroll = box.scrollTop;
+  box.textContent = '';
 
   box.appendChild(el('div', 'list-section-head', 'Status'));
   const statuses = data.statuses || [];
@@ -722,6 +753,7 @@ export function renderUpdates() {
       box.appendChild(row);
     }
   }
+  box.scrollTop = prevScroll;
 }
 
 /* ── Calls Tab ──────────────────────────────────────────────────────────── */

@@ -170,6 +170,10 @@
   overscroll-behavior-y: contain;
 }
 
+.side-pane.pane-scroll {
+  display: block;
+}
+
 .mobile-only {
   display: none !important;
 }

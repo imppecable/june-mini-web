@@ -108,6 +108,25 @@ export function avatarInitial(name) {
 // Track known-missing avatars so we never repeatedly hit 404 or flash placeholders
 const failedAvatars = new Set();
 const loadedAvatars = new Set();
+const preloadingAvatars = new Set();
+
+// Quietly pre-warm avatar images in browser cache before the user opens Updates/Calls tabs.
+export function preloadAvatar(jid) {
+  const key = String(jid || '');
+  if (!key || loadedAvatars.has(key) || failedAvatars.has(key) || preloadingAvatars.has(key)) return;
+  preloadingAvatars.add(key);
+  const img = new Image();
+  img.decoding = 'async';
+  img.onload = () => {
+    preloadingAvatars.delete(key);
+    loadedAvatars.add(key);
+  };
+  img.onerror = () => {
+    preloadingAvatars.delete(key);
+    failedAvatars.add(key);
+  };
+  img.src = `/api/avatar?jid=${encodeURIComponent(key)}`;
+}
 
 export function createAvatar(jid, name, sizeClass = '') {
   const box = el('div', `avatar${sizeClass ? ' ' + sizeClass : ''}`);
