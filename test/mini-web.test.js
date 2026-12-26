@@ -773,3 +773,155 @@ test('5. HistorySync statusV3Messages (24h statuses + viewed state) & callLogRec
     }
 });
 
+test('6. WhatsApp Channel (@newsletter): plaintext photo/sticker media without mediaKey, quoted channel name, followers & edited posts', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-chan-'));
+    const mock = createMockSocketFactory();
+    const phone = '2348158109977';
+    const chanJid = '120363402430393036@newsletter';
+
+    const origFetch = global.fetch;
+    // Real JPEG & WEBP magic-byte buffers returned for plaintext Channel CDN URLs
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+    const fakeWebp = Buffer.from([0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20]);
+
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir: tmpDir,
+        socketFactory: mock.factory,
+        silent: true,
+        bootSaved: false,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    global.fetch = async (url, opts) => {
+        const s = String(url);
+        if (s === 'https://mmg.whatsapp.net/o1/v/t24/f2/photo1.jpg') {
+            return new Response(fakeJpeg, { status: 200, headers: { 'content-type': 'image/jpeg' } });
+        }
+        if (s === 'https://mmg.whatsapp.net/o1/v/t24/f2/sticker1.webp') {
+            return new Response(fakeWebp, { status: 200, headers: { 'content-type': 'image/webp' } });
+        }
+        return origFetch(url, opts);
+    };
+
+    try {
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'chan-pass-123' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
+        sock.authState.creds.me = sock.user;
+        sock.authState.creds.registered = true;
+        sock.newsletterMetadata = async () => ({
+            id: chanJid,
+            name: 'J.X.O²',
+            subscribers: 1050,
+            description: 'Official June-X Channel',
+        });
+        sock.ev.emit('connection.update', { connection: 'open' });
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        sock.ev.emit('messages.upsert', {
+            messages: [
+                // 1. Plaintext channel photo (NO mediaKey!)
+                {
+                    key: { id: 'CH_IMG_1', remoteJid: chanJid, fromMe: false },
+                    messageTimestamp: nowSec - 180,
+                    message: {
+                        imageMessage: {
+                            directPath: '/o1/v/t24/f2/photo1.jpg',
+                            mimetype: 'image/jpeg',
+                            caption: 'DEEPSEEK UNCENSORED',
+                        },
+                    },
+                },
+                // 2. Plaintext channel sticker (NO mediaKey!)
+                {
+                    key: { id: 'CH_STK_1', remoteJid: chanJid, fromMe: false },
+                    messageTimestamp: nowSec - 120,
+                    message: {
+                        stickerMessage: {
+                            directPath: '/o1/v/t24/f2/sticker1.webp',
+                            mimetype: 'image/webp',
+                        },
+                    },
+                },
+                // 3. Channel quoted reply referencing CH_IMG_1 with raw channel JID participant
+                {
+                    key: { id: 'CH_REPLY_1', remoteJid: chanJid, fromMe: false },
+                    messageTimestamp: nowSec - 60,
+                    message: {
+                        extendedTextMessage: {
+                            text: 'Happy Christmas day to you all',
+                            contextInfo: {
+                                stanzaId: 'CH_IMG_1',
+                                participant: chanJid,
+                                quotedMessage: { imageMessage: { caption: 'DEEPSEEK UNCENSORED' } },
+                            },
+                        },
+                    },
+                },
+                // 4. Edited channel post whose original row wasn't stored yet
+                {
+                    key: { id: 'CH_EDIT_WRAP', remoteJid: chanJid, fromMe: false },
+                    messageTimestamp: nowSec - 30,
+                    message: {
+                        protocolMessage: {
+                            type: 14,
+                            key: { id: 'CH_POST_EDITED', remoteJid: chanJid, fromMe: false },
+                            editedMessage: {
+                                extendedTextMessage: {
+                                    text: 'JuneX Apis — Multi-Provider API Hub',
+                                },
+                            },
+                        },
+                    },
+                },
+            ],
+        });
+
+        // Verify GET /api/messages returns channel name on quoted reply (NOT raw 120363402430393036!),
+        // subscriber count, and the synthesized edited post!
+        const msgsRes = await reqJson(base, `/api/messages?jid=${encodeURIComponent(chanJid)}`, { cookie });
+        assert.equal(msgsRes.status, 200);
+        assert.equal(msgsRes.json.channelInfo?.name, 'J.X.O²');
+        assert.equal(msgsRes.json.channelInfo?.subscribers, 1050);
+
+        const msgs = msgsRes.json.messages || [];
+        const replyMsg = msgs.find((m) => m.id === 'CH_REPLY_1');
+        assert.ok(replyMsg?.quoted, 'quoted reply metadata present');
+        assert.equal(replyMsg.quoted.pushName, 'J.X.O²', 'quoted channel name resolves to J.X.O² instead of numeric ID');
+
+        const editedMsg = msgs.find((m) => m.id === 'CH_POST_EDITED');
+        assert.ok(editedMsg, 'edited channel post without prior original row is preserved');
+        assert.equal(editedMsg.edited, true);
+        assert.ok(editedMsg.text.includes('JuneX Apis'));
+
+        // Verify plaintext channel photo & sticker download via /api/media with HTTP 200!
+        const photoRes = await origFetch(`${base}/api/media?jid=${encodeURIComponent(chanJid)}&id=CH_IMG_1`, {
+            headers: { cookie },
+        });
+        assert.equal(photoRes.status, 200, 'channel photo without mediaKey serves HTTP 200');
+        assert.equal(photoRes.headers.get('content-type'), 'image/jpeg');
+        assert.deepEqual(Buffer.from(await photoRes.arrayBuffer()), fakeJpeg);
+
+        const stickerRes = await origFetch(`${base}/api/media?jid=${encodeURIComponent(chanJid)}&id=CH_STK_1`, {
+            headers: { cookie },
+        });
+        assert.equal(stickerRes.status, 200, 'channel sticker without mediaKey serves HTTP 200');
+        assert.equal(stickerRes.headers.get('content-type'), 'image/webp');
+        assert.deepEqual(Buffer.from(await stickerRes.arrayBuffer()), fakeWebp);
+    } finally {
+        global.fetch = origFetch;
+        await srv.stop();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+

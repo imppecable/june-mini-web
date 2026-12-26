@@ -183,12 +183,133 @@ function withTimeout(promise, ms) {
 
 // Lazy require: Baileys is already loaded by index.js in production, and this
 // keeps the module loadable in tests without the full Baileys dependency tree.
-async function defaultDownloadMedia(content, kind) {
-    const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
-    const stream = await downloadContentFromMessage(content, kind);
-    const chunks = [];
-    for await (const chunk of stream) chunks.push(chunk);
-    return Buffer.concat(chunks);
+function isWhatsAppMediaUrl(raw) {
+    try {
+        const u = new URL(String(raw || ''));
+        if (u.protocol !== 'https:') return false;
+        const host = u.hostname.toLowerCase();
+        return host === 'whatsapp.net' || host.endsWith('.whatsapp.net') ||
+            host === 'whatsapp.com' || host.endsWith('.whatsapp.com') ||
+            host.endsWith('.fbcdn.net');
+    } catch (_) {
+        return false;
+    }
+}
+
+function hasValidMediaKey(mk) {
+    if (!mk) return false;
+    if (Buffer.isBuffer(mk)) return mk.length > 0;
+    if (ArrayBuffer.isView(mk)) return mk.byteLength > 0;
+    if (typeof mk === 'string') return mk.trim().length > 0;
+    if (typeof mk === 'object') return Object.keys(mk).length > 0;
+    return false;
+}
+
+function looksLikePlaintextMedia(buf, contentType = '', kind = '') {
+    if (!buf || !buf.length) return false;
+    const ct = String(contentType || '').toLowerCase();
+    if (ct.includes('text/html') || ct.includes('application/xml')) return false;
+    if (ct.startsWith('image/') || ct.startsWith('video/') || ct.startsWith('audio/') || ct === 'application/pdf') {
+        return true;
+    }
+    if (buf.length >= 4) {
+        if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true; // JPEG
+        if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return true; // PNG
+        if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return true; // GIF
+        if (buf.length >= 12 && buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') return true; // WEBP
+        if (buf.length >= 8 && buf.slice(4, 8).toString('ascii') === 'ftyp') return true; // MP4/M4A
+        if (buf.slice(0, 4).toString('ascii') === 'OggS') return true; // OGG/Opus
+        if (buf.slice(0, 3).toString('ascii') === 'ID3' || (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)) return true; // MP3
+        if (buf.slice(0, 4).toString('ascii') === '%PDF') return true; // PDF
+        if (buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) return true; // ZIP/OOXML
+    }
+    return kind === 'document' && !ct.includes('text/plain');
+}
+
+function buildPlaintextMediaUrls(content) {
+    const urls = [];
+    const add = (u) => {
+        if (u && isWhatsAppMediaUrl(u) && !urls.includes(u)) urls.push(u);
+    };
+    if (typeof content?.url === 'string') add(content.url.trim());
+    const dp = typeof content?.directPath === 'string' ? content.directPath.trim() : '';
+    if (dp) {
+        if (dp.startsWith('https://')) add(dp);
+        else if (dp.startsWith('/')) {
+            add('https://mmg.whatsapp.net' + dp);
+            add('https://pps.whatsapp.net' + dp);
+        }
+    }
+    const tdp = typeof content?.thumbnailDirectPath === 'string' ? content.thumbnailDirectPath.trim() : '';
+    if (tdp) {
+        if (tdp.startsWith('https://')) add(tdp);
+        else if (tdp.startsWith('/')) {
+            add('https://mmg.whatsapp.net' + tdp);
+            add('https://pps.whatsapp.net' + tdp);
+        }
+    }
+    return urls;
+}
+
+async function fetchPlaintextMedia(content, kind) {
+    const urls = buildPlaintextMediaUrls(content);
+    let lastErr = null;
+    for (const url of urls) {
+        try {
+            const resp = await withTimeout(fetch(url, {
+                headers: {
+                    Origin: 'https://web.whatsapp.com',
+                    Referer: 'https://web.whatsapp.com/',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+                },
+            }), 15000);
+            if (!resp.ok) {
+                lastErr = new Error(`HTTP ${resp.status} fetching channel media`);
+                continue;
+            }
+            const buf = Buffer.from(await resp.arrayBuffer());
+            const ct = resp.headers.get('content-type') || '';
+            if (looksLikePlaintextMedia(buf, ct, kind)) return buf;
+            lastErr = new Error('response was not valid plaintext media');
+        } catch (err) {
+            lastErr = err;
+        }
+    }
+    throw (lastErr || new Error('no valid plaintext media URL available'));
+}
+
+async function defaultDownloadMedia(content, kind, opts = {}) {
+    const hasKey = hasValidMediaKey(content?.mediaKey);
+    const dp = String(content?.directPath || '');
+    const rawUrl = String(content?.url || '');
+    const isPlaintextPath = Boolean(
+        !hasKey ||
+        dp.startsWith('/o1/') ||
+        dp.startsWith('/m1/') ||
+        rawUrl.includes('/o1/') ||
+        rawUrl.includes('/m1/')
+    );
+
+    // WhatsApp Channels (@newsletter) host media unencrypted on mmg.whatsapp.net (no mediaKey).
+    if (!hasKey) {
+        return fetchPlaintextMedia(content, kind);
+    }
+
+    try {
+        const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
+        const stream = await downloadContentFromMessage(content, kind);
+        const chunks = [];
+        for await (const chunk of stream) chunks.push(chunk);
+        return Buffer.concat(chunks);
+    } catch (err) {
+        // Fallback for channel / plaintext CDN paths that may carry a dummy or stripped mediaKey.
+        if (opts?.isNewsletter || isPlaintextPath) {
+            try {
+                return await fetchPlaintextMedia(content, kind);
+            } catch (_) {}
+        }
+        throw err;
+    }
 }
 
 const MAX_VOICE_BYTES = 10 * 1024 * 1024;
@@ -2130,21 +2251,22 @@ function attachChatUI(app, deps) {
         let buf = null;
         let playMime = media.mime;
         let lastErr = null;
+        const isNewsletter = String(jid || '').endsWith('@newsletter');
         try {
-            buf = await downloadMedia(media.content, media.kind);
+            buf = await downloadMedia(media.content, media.kind, { isNewsletter });
         } catch (err) {
             lastErr = err;
             // Historical media CDN links expire after a while; ask the primary phone
-            // to re-upload via Baileys' updateMediaMessage when connected.
+            // to re-upload via Baileys' updateMediaMessage when connected (not applicable to public Channels).
             const sock = getSock();
-            if (sock && typeof sock.updateMediaMessage === 'function') {
+            if (!isNewsletter && sock && typeof sock.updateMediaMessage === 'function') {
                 try {
                     const refreshed = await withTimeout(sock.updateMediaMessage(msg), 12000);
                     const refreshedMedia = extractMedia(unwrapMessage((refreshed || msg).message || {}));
                     if (refreshedMedia) {
                         media = refreshedMedia;
                         playMime = media.mime;
-                        buf = await downloadMedia(media.content, media.kind);
+                        buf = await downloadMedia(media.content, media.kind, { isNewsletter });
                         try { chatStore.saveRaw(foundJid, msgId, msgTs(refreshed || msg) || Date.now(), refreshed || msg); } catch (_) {}
                         lastErr = null;
                     }
@@ -2226,6 +2348,9 @@ function attachChatUI(app, deps) {
     function chatDisplayName(jid, lastMsg) {
         const canon = canonicalChat(jid);
         if (canon.endsWith('@g.us')) return cleanDisplayName(groupNames.get(canon)) || null;
+        if (canon.endsWith('@newsletter')) {
+            return cleanDisplayName(channelMeta.get(canon)?.name || channelNames.get(canon)) || null;
+        }
         if (isMetaAiJid(canon)) return 'Meta AI';
         const own = ownChatLabel(canon);
         if (own) return own;
@@ -2378,8 +2503,15 @@ function attachChatUI(app, deps) {
     const channelMeta = new Map();
     async function loadChannelMeta(jid) {
         const cached = channelMeta.get(jid);
-        if (cached && Date.now() - cached.ts < 60 * 60 * 1000) return cached;
-        const entry = { name: '', pictureUrl: '', ts: Date.now() };
+        const ttl = cached?.name ? (60 * 60 * 1000) : 15000;
+        if (cached && Date.now() - cached.ts < ttl) return cached;
+        const entry = {
+            name: channelNames.get(jid) || cached?.name || '',
+            pictureUrl: cached?.pictureUrl || '',
+            description: cached?.description || '',
+            subscribers: cached?.subscribers || 0,
+            ts: Date.now(),
+        };
         const sock = getSock();
         if (sock && typeof sock.newsletterMetadata === 'function') {
             let meta = null;
@@ -2391,9 +2523,19 @@ function attachChatUI(app, deps) {
             // WhatsApp shape (thread_metadata.name.text, thread_metadata.picture.direct_path).
             const tm = meta?.thread_metadata || {};
             const nm = meta?.name ?? tm?.name?.text;
-            entry.name = typeof nm === 'string' ? nm : '';
-            const dp = meta?.picture?.directPath ?? tm?.picture?.direct_path;
-            entry.pictureUrl = typeof dp === 'string' && dp.startsWith('/') ? 'https://pps.whatsapp.net' + dp : '';
+            if (typeof nm === 'string' && nm.trim()) {
+                entry.name = nm.trim();
+                channelNames.set(jid, entry.name);
+            }
+            const desc = meta?.description ?? tm?.description?.text;
+            if (typeof desc === 'string' && desc.trim()) entry.description = desc.trim();
+            const subs = Number(meta?.subscribers ?? tm?.subscribers_count ?? 0);
+            if (Number.isFinite(subs) && subs > 0) entry.subscribers = subs;
+            const dp = meta?.picture?.directPath ?? tm?.picture?.direct_path ?? meta?.picture?.url ?? tm?.picture?.url;
+            if (typeof dp === 'string') {
+                if (dp.startsWith('/')) entry.pictureUrl = 'https://pps.whatsapp.net' + dp;
+                else if (dp.startsWith('https://')) entry.pictureUrl = dp;
+            }
         }
         channelMeta.set(jid, entry);
         return entry;
@@ -3443,15 +3585,22 @@ function attachChatUI(app, deps) {
         }
     }
 
-    function enrichQuotedNames(dtos, jids, canon, mine) {
+    function enrichQuotedNames(dtos, jids, canon, mine, chanMeta = null) {
         const isGroup = canon.endsWith('@g.us');
-        const dmSavedName = !isGroup ? savedContactName(canon) : null;
+        const isChannel = canon.endsWith('@newsletter');
+        const channelDisplayName = isChannel
+            ? cleanDisplayName(chanMeta?.name || channelMeta.get(canon)?.name || channelNames.get(canon) || '')
+            : '';
+        const dmSavedName = (!isGroup && !isChannel) ? savedContactName(canon) : null;
         const memberLabels = isGroup ? (chatStore.getMemberLabels?.(canon) || new Map()) : null;
         for (const d of dtos) {
             // Never let a group JID (@g.us) leak as a group message sender or avatar.
             if (isGroup && d.sender && String(d.sender).endsWith('@g.us')) {
                 d.sender = '';
                 d.avatarJid = '';
+            }
+            if (isChannel && channelDisplayName && !d.fromMe) {
+                d.pushName = channelDisplayName;
             }
             // Saved address-book contact names always win over raw WhatsApp pushNames
             // on both incoming sender labels and quoted reply cards.
@@ -3536,11 +3685,25 @@ function attachChatUI(app, deps) {
                 if (isGroup && d.quoted.sender && String(d.quoted.sender).endsWith('@g.us')) {
                     d.quoted.sender = '';
                 }
-                const quotedIsMe = d.quoted.fromMe === true ||
-                    (d.quoted.fromMe !== false && !!d.quoted.sender && mine.has(digits(d.quoted.sender)));
-                if (quotedIsMe) {
+                const quotedIsMe = !isChannel && (
+                    d.quoted.fromMe === true ||
+                    (d.quoted.fromMe !== false && !!d.quoted.sender && mine.has(digits(d.quoted.sender)))
+                );
+                if (isChannel) {
+                    // Inside a WhatsApp Channel, replies quote the channel itself — show channel name,
+                    // never the raw numeric newsletter ID (e.g. 120363402430393036).
+                    d.quoted.pushName = channelDisplayName ||
+                        cleanDisplayName(d.quoted.pushName) ||
+                        'Channel';
+                    d.quoted.fromMe = false;
+                } else if (quotedIsMe) {
                     d.quoted.pushName = 'You';
                     d.quoted.fromMe = true;
+                } else if (d.quoted.sender && String(d.quoted.sender).endsWith('@newsletter')) {
+                    const qChan = String(d.quoted.sender);
+                    d.quoted.pushName = cleanDisplayName(channelMeta.get(qChan)?.name || channelNames.get(qChan)) ||
+                        cleanDisplayName(d.quoted.pushName) ||
+                        'Channel';
                 } else if (isGroup) {
                     const resolvedQ = resolveGroupSenderName(d.quoted.sender, d.quoted.pushName);
                     if (resolvedQ) {
@@ -3611,8 +3774,9 @@ function attachChatUI(app, deps) {
             const oldDtos = page.map((r) => dbRowToDto(r, oldMetas.get(r.id) || {}, mineOld))
                 .filter((d) => !d.hidden);
             if (jid.endsWith('@g.us')) await groupAccess(jid);
+            const oldChanMeta = jid.endsWith('@newsletter') ? await loadChannelMeta(jid) : null;
             applyDmStatusInference(oldDtos, canonJid);
-            enrichQuotedNames(oldDtos, jids, canonJid, mineOld);
+            enrichQuotedNames(oldDtos, jids, canonJid, mineOld, oldChanMeta);
             await hydrateGroupInvites(oldDtos);
             return res.json({
                 ok: true, jid, history: true, hasMore,
@@ -3680,8 +3844,9 @@ function attachChatUI(app, deps) {
             .sort((a, b) => (a.ts || 0) - (b.ts || 0) || String(a.id).localeCompare(String(b.id)))
             .slice(-limit);
         const access = jid.endsWith('@g.us') ? await groupAccess(jid) : null;
+        const chanMeta = jid.endsWith('@newsletter') ? await loadChannelMeta(jid) : null;
         applyDmStatusInference(dtos, canonJid);
-        enrichQuotedNames(dtos, jids, canonJid, mine);
+        enrichQuotedNames(dtos, jids, canonJid, mine, chanMeta);
         await hydrateGroupInvites(dtos);
         // Cursor = oldest message on screen. With nothing in memory, ask the
         // index for anything at all, so chats that only exist in SQLite still page.
@@ -3707,9 +3872,11 @@ function attachChatUI(app, deps) {
             pendingRequestsCount = pendingReqs.length;
         }
         let channelInfo = null;
-        if (jid.endsWith('@newsletter')) {
-            const meta = await loadChannelMeta(jid);
-            if (meta?.name) channelInfo = { name: meta.name };
+        if (chanMeta && (chanMeta.name || chanMeta.subscribers > 0)) {
+            channelInfo = {
+                name: chanMeta.name || '',
+                subscribers: chanMeta.subscribers || 0,
+            };
         }
         let pinnedMessage = chatStore.getPinnedMsg?.(canonJid) || null;
         if (pinnedMessage && pinnedMessage.msgId && (!pinnedMessage.text || (canonJid.endsWith('@g.us') && !pinnedMessage.sender))) {
@@ -6310,6 +6477,33 @@ function attachChatUI(app, deps) {
                 chatStore.setMsgMeta(c, id, { editText: text, edited: true });
                 chatStore.updateIndexText(c, id, text);
                 chatStore.updateChatPreviewForMsg?.(c, id, text);
+            }
+            // If the original message wasn't in our local store yet (e.g. an edited Channel post
+            // delivered only as its edited protocolMessage), synthesize and index the target row
+            // so edited posts never disappear from the thread.
+            const primaryChat = canonicalChat(target.remoteJid || msg?.key?.remoteJid || '');
+            if (primaryChat && proto?.editedMessage) {
+                const alreadyExists = chats.some((c) => Boolean(
+                    store?.messages?.get(c)?.get(id) || chatStore.getIndexed?.(c, id)
+                ));
+                if (!alreadyExists) {
+                    const synthesized = {
+                        key: {
+                            remoteJid: primaryChat,
+                            id,
+                            fromMe: Boolean(target.fromMe ?? msg?.key?.fromMe),
+                            ...(target.participant || msg?.key?.participant
+                                ? { participant: target.participant || msg?.key?.participant }
+                                : {}),
+                        },
+                        message: proto.editedMessage,
+                        messageTimestamp: msg?.messageTimestamp || Math.floor(Date.now() / 1000),
+                        pushName: msg?.pushName || '',
+                    };
+                    const textOpts = { resolveName: resolveStubActorName };
+                    chatStore.logMessage(synthesized, textOpts);
+                    try { store?.storeMessage?.(primaryChat, synthesized, getJidMap().related(primaryChat)); } catch (_) {}
+                }
             }
         }
     }

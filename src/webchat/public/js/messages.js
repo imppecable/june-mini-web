@@ -166,6 +166,7 @@ export function resetThreadDom() {
   if (btn) btn.hidden = true;
   const badge = $('scroll-bottom-badge');
   if (badge) badge.hidden = true;
+  state.channelSubscribers = 0;
   setHistoryStatus('');
 }
 
@@ -276,10 +277,15 @@ export async function loadMessages(force = false) {
     state.groupParticipantsPreview = groupParticipantsPreview;
     state.pinnedMessage = pinnedMessage;
     state.pendingRequestsCount = pendingRequestsCount;
-    if (r.channelInfo?.name && state.readOnly) {
-      state.currentName = r.channelInfo.name;
-      const titleEl = $('chat-title');
-      if (titleEl) titleEl.textContent = state.currentName;
+    if (r.channelInfo && state.readOnly) {
+      if (r.channelInfo.name) {
+        state.currentName = r.channelInfo.name;
+        const titleEl = $('chat-title');
+        if (titleEl) titleEl.textContent = state.currentName;
+      }
+      if (typeof r.channelInfo.subscribers === 'number' && r.channelInfo.subscribers > 0) {
+        state.channelSubscribers = r.channelInfo.subscribers;
+      }
     }
     if (!state.history.length) state.hasMore = !!r.hasMore;
     if (r.groupAccess) state.groupCanSend = r.groupAccess.canSend !== false;
@@ -301,6 +307,14 @@ export async function loadMessages(force = false) {
       loadMessages(nextForce);
     }
   }
+}
+
+function formatFollowers(n) {
+  const count = Number(n) || 0;
+  if (count <= 0) return 'WhatsApp Channel';
+  if (count >= 1000000) return `${(count / 1000000).toFixed(count >= 10000000 ? 0 : 1).replace(/\.0$/, '')}M followers`;
+  if (count >= 1000) return `${(count / 1000).toFixed(count >= 10000 ? 0 : 1).replace(/\.0$/, '')}K followers`;
+  return `${count} ${count === 1 ? 'follower' : 'followers'}`;
 }
 
 export function renderPresence() {
@@ -330,7 +344,7 @@ export function renderPresence() {
     else if (state.groupAnnounce) text = 'only admins can send messages';
     else text = state.groupParticipantsPreview || 'Group conversation';
   } else if (state.readOnly) {
-    text = 'WhatsApp Channel';
+    text = formatFollowers(state.channelSubscribers);
   }
   if (pc.textContent !== text) pc.textContent = text;
   if (pc.className !== cls) pc.className = cls;
