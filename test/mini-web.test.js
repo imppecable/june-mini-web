@@ -576,3 +576,200 @@ test('4. Persistent LID<->PN seeding, live incoming/outgoing call cards, no stal
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
+
+test('5. HistorySync statusV3Messages (24h statuses + viewed state) & callLogRecords extraction + no manual sync toggle', async () => {
+    const zlib = require('zlib');
+    const { proto } = require('@whiskeysockets/baileys');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-hist-'));
+    const mock = createMockSocketFactory();
+    const phone = '2348158109977';
+    const posterALid = '777888999000@lid';
+    const posterAPn = '2348011112222@s.whatsapp.net';
+    const posterBPn = '2348033334444@s.whatsapp.net';
+    const posterCPn = '2348055556666@s.whatsapp.net';
+
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // CDN-style HistorySync payload returned for syncType = 5 (NON_BLOCKING_DATA)
+    const cdnCallsSync = proto.HistorySync.create({
+        syncType: proto.HistorySync.HistorySyncType.NON_BLOCKING_DATA,
+        callLogRecords: [
+            {
+                callId: 'HIST_CALL_MISSED',
+                callCreatorJid: posterAPn,
+                isIncoming: true,
+                isVideo: false,
+                callResult: proto.CallLogRecord.CallResult.MISSED,
+                startTime: nowSec - 900,
+                duration: 0,
+            },
+            {
+                callId: 'HIST_CALL_OUT_VID',
+                callCreatorJid: `${phone}@s.whatsapp.net`,
+                participants: [{ userJid: posterBPn, callResult: proto.CallLogRecord.CallResult.CANCELLED }],
+                isIncoming: false,
+                isVideo: true,
+                callResult: proto.CallLogRecord.CallResult.CANCELLED,
+                startTime: nowSec - 600,
+                duration: 0,
+            },
+            {
+                callId: 'HIST_CALL_ANSWERED',
+                callCreatorJid: posterBPn,
+                isIncoming: true,
+                isVideo: false,
+                callResult: proto.CallLogRecord.CallResult.CONNECTED,
+                startTime: nowSec - 300,
+                duration: 45,
+            },
+        ],
+    });
+
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir: tmpDir,
+        socketFactory: mock.factory,
+        historyDownloader: async () => cdnCallsSync,
+        silent: true,
+        bootSaved: false,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'status-pass-123' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, lid: '444555666777@lid', name: 'Owner' };
+        sock.authState.creds.me = sock.user;
+        sock.authState.creds.registered = true;
+        sock.ev.emit('connection.update', { connection: 'open' });
+
+        // Inline HistorySync payload for syncType = 1 (INITIAL_STATUS_V3)
+        const statusSyncBuf = proto.HistorySync.encode({
+            syncType: proto.HistorySync.HistorySyncType.INITIAL_STATUS_V3,
+            phoneNumberToLidMappings: [{ lidJid: posterALid, pnJid: posterAPn }],
+            statusV3Messages: [
+                {
+                    key: { id: 'ST_A_1', remoteJid: 'status@broadcast', fromMe: false, participant: posterALid },
+                    participant: posterALid,
+                    pushName: 'Sister Grace',
+                    messageTimestamp: nowSec - 3600,
+                    statusAlreadyViewed: true,
+                    message: { extendedTextMessage: { text: 'Morning prayer!', backgroundArgb: 0xff1f7a5c } },
+                },
+                {
+                    key: { id: 'ST_A_2', remoteJid: 'status@broadcast', fromMe: false },
+                    participant: posterALid,
+                    pushName: 'Sister Grace',
+                    messageTimestamp: nowSec - 1200,
+                    statusAlreadyViewed: false,
+                    message: { conversation: 'New unviewed update!' },
+                },
+                {
+                    key: { id: 'ST_B_1', remoteJid: 'status@broadcast', fromMe: false, participant: `${posterBPn.split('@')[0]}:4@s.whatsapp.net` },
+                    pushName: 'Daniel',
+                    messageTimestamp: nowSec - 2400,
+                    statusAlreadyViewed: true,
+                    message: { conversation: 'Already viewed on phone' },
+                },
+                {
+                    key: { id: 'ST_C_OLD', remoteJid: 'status@broadcast', fromMe: false, participant: posterCPn },
+                    pushName: 'Expired',
+                    messageTimestamp: nowSec - (72 * 3600),
+                    message: { conversation: 'Expired 72h status' },
+                },
+            ],
+        }).finish();
+        const inlineCompressed = zlib.deflateSync(Buffer.from(statusSyncBuf));
+
+        // Emit BOTH HistorySync notifications via messages.upsert (just like Baileys does on pairing!)
+        sock.ev.emit('messages.upsert', {
+            messages: [
+                {
+                    key: { id: 'HIST_NOTIF_STATUS', remoteJid: `${phone}@s.whatsapp.net`, fromMe: true },
+                    message: {
+                        protocolMessage: {
+                            type: proto.Message.ProtocolMessage.Type.HISTORY_SYNC_NOTIFICATION,
+                            historySyncNotification: {
+                                syncType: proto.HistorySync.HistorySyncType.INITIAL_STATUS_V3,
+                                initialHistBootstrapInlinePayload: inlineCompressed,
+                            },
+                        },
+                    },
+                },
+                {
+                    key: { id: 'HIST_NOTIF_CALLS', remoteJid: `${phone}@s.whatsapp.net`, fromMe: true },
+                    message: {
+                        protocolMessage: {
+                            type: proto.Message.ProtocolMessage.Type.HISTORY_SYNC_NOTIFICATION,
+                            historySyncNotification: {
+                                syncType: proto.HistorySync.HistorySyncType.NON_BLOCKING_DATA,
+                                directPath: '/mms/md-msg-hist/fake-calls',
+                            },
+                        },
+                    },
+                },
+            ],
+        });
+
+        // Wait briefly for async inflate + historyDownloader handlers to settle
+        await new Promise((r) => setTimeout(r, 150));
+
+        // 1. Updates API returns BOTH 24h posters (with LID->PN canonicalized & viewed counts preserved!), excluding 72h expired status
+        const updates = await reqJson(base, '/api/updates', { cookie });
+        assert.equal(updates.status, 200);
+        const statuses = updates.json.statuses || [];
+        assert.equal(statuses.length, 2, `expected 2 active 24h status posters, got ${statuses.length}`);
+
+        const stA = statuses.find((s) => s.sender === posterAPn);
+        assert.ok(stA, 'LID status poster canonicalized to PN via phoneNumberToLidMappings');
+        assert.equal(stA.count, 2);
+        assert.equal(stA.unread, 1, 'status #1 viewed on phone, status #2 unviewed -> unread === 1');
+
+        const stB = statuses.find((s) => s.sender === posterBPn);
+        assert.ok(stB, 'device-suffixed status poster normalized cleanly');
+        assert.equal(stB.count, 1);
+        assert.equal(stB.unread, 0, 'status already viewed on phone -> unread === 0');
+
+        // Status viewer opens at firstUnreadIndex = 1 for Poster A
+        const detailA = await reqJson(base, `/api/updates/status?sender=${encodeURIComponent(posterAPn)}`, { cookie });
+        assert.equal(detailA.status, 200);
+        assert.equal(detailA.json.items.length, 2);
+        assert.equal(detailA.json.firstUnreadIndex, 1);
+        assert.equal(detailA.json.items[0].bgColor, '#1f7a5c');
+
+        // 2. Calls tab populated from HistorySync.callLogRecords
+        const callsRes = await reqJson(base, '/api/calls', { cookie });
+        assert.equal(callsRes.status, 200);
+        const calls = callsRes.json.calls || [];
+        assert.equal(calls.length, 3, 'all 3 historical calls imported into Calls tab');
+        assert.ok(calls.some((c) => c.jid === posterAPn && c.direction === 'incoming' && c.outcome === 'missed'));
+        assert.ok(calls.some((c) => c.jid === posterBPn && c.direction === 'outgoing' && c.outcome === 'no answer' && c.isVideo));
+        assert.ok(calls.some((c) => c.jid === posterBPn && c.direction === 'incoming' && c.outcome === 'answered'));
+
+        // In-chat call bubbles created for unanswered 1:1 calls (and NOT for answered call)
+        const msgsA = await reqJson(base, `/api/messages?jid=${encodeURIComponent(posterAPn)}`, { cookie });
+        assert.equal((msgsA.json.messages || []).filter((m) => m.callLog).length, 1);
+        const msgsB = await reqJson(base, `/api/messages?jid=${encodeURIComponent(posterBPn)}`, { cookie });
+        const bCards = (msgsB.json.messages || []).filter((m) => m.callLog);
+        assert.equal(bCards.length, 1, 'only unanswered outgoing video call gets in-chat card, not answered call');
+        assert.equal(bCards[0].callLog.isVideo, true);
+        assert.equal(bCards[0].callLog.outcome, 'no answer');
+
+        // 3. Manual sync button has been removed from WebChat UI
+        const uiHtml = fs.readFileSync(path.join(__dirname, '..', 'src', 'webchat', 'public', 'index.html'), 'utf8');
+        assert.ok(!uiHtml.includes('id="sync-btn"'), 'manual #sync-btn toggle removed from WebChat header');
+    } finally {
+        await srv.stop();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+

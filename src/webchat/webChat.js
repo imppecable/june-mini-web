@@ -1763,7 +1763,176 @@ function attachChatUI(app, deps) {
                 emitEvent('updates', {});
                 emitEvent('status', { botState: getBotState() });
             }
+
+            if (Array.isArray(payload?.statusV3Messages) && payload.statusV3Messages.length) {
+                handleHistoryStatuses(payload.statusV3Messages);
+            }
+            if (Array.isArray(payload?.callLogRecords) && payload.callLogRecords.length) {
+                handleHistoryCalls(payload.callLogRecords);
+            }
         } catch (_) {}
+    }
+
+    // Import recent 24h status updates carried inside HistorySync.statusV3Messages
+    // (which Baileys' processHistoryMessage drops during INITIAL_STATUS_V3 sync).
+    function handleHistoryStatuses(statusMessages) {
+        try {
+            if (!Array.isArray(statusMessages) || !statusMessages.length) return 0;
+            const cutoffTs = Date.now() - (STATUS_WINDOW_MS * 2);
+            const viewedTracker = new Map(); // posterCanon -> { maxViewed, minUnviewed }
+            let synced = 0;
+
+            for (const raw of statusMessages) {
+                if (!raw?.key?.id) continue;
+                const ts = msgTs(raw);
+                if (ts > 0 && ts < cutoffTs) continue;
+
+                const rawKey = raw.key || {};
+                const rawPart = rawKey.participant || raw.participant || rawKey.participantAlt || '';
+                const cleanPart = stripDeviceJid(rawPart);
+                const normalizedKey = {
+                    ...rawKey,
+                    remoteJid: 'status@broadcast',
+                    ...(cleanPart && !rawKey.fromMe ? { participant: cleanPart } : {}),
+                };
+                const normalized = {
+                    ...raw,
+                    key: normalizedKey,
+                    ...(cleanPart && !raw.participant ? { participant: cleanPart } : {}),
+                };
+
+                logMessage(normalized, { silent: true });
+                try { store?.storeMessage?.('status@broadcast', normalized); } catch (_) {}
+                synced++;
+
+                // Preserve viewed/unviewed status ring state synced from primary phone.
+                if (!normalizedKey.fromMe && cleanPart && ts > 0) {
+                    const posterCanon = canonicalChat(cleanPart) || cleanPart;
+                    let tr = viewedTracker.get(posterCanon);
+                    if (!tr) {
+                        tr = { maxViewed: 0, minUnviewed: Infinity };
+                        viewedTracker.set(posterCanon, tr);
+                    }
+                    if (raw.statusAlreadyViewed === true) {
+                        if (ts > tr.maxViewed) tr.maxViewed = ts;
+                    } else if (ts < tr.minUnviewed) {
+                        tr.minUnviewed = ts;
+                    }
+                }
+            }
+
+            for (const [posterCanon, tr] of viewedTracker) {
+                if (tr.maxViewed > 0 && (tr.minUnviewed === Infinity || tr.maxViewed < tr.minUnviewed)) {
+                    const cur = chatStore.getRead('status:' + posterCanon) || 0;
+                    if (tr.maxViewed > cur) chatStore.setRead('status:' + posterCanon, tr.maxViewed);
+                }
+            }
+
+            if (synced > 0) {
+                log(`[ WEB ] History sync statuses: ${synced} status updates imported`, 'green');
+                emitEvent('updates', { synced: true });
+                emitEvent('chats', { synced: true });
+            }
+            return synced;
+        } catch (_) {
+            return 0;
+        }
+    }
+
+    // Import historical call logs carried inside HistorySync.callLogRecords
+    // (populates the Calls tab and unanswered 1:1 in-chat call cards immediately on pairing).
+    function handleHistoryCalls(callLogRecords) {
+        try {
+            if (!Array.isArray(callLogRecords) || !callLogRecords.length) return 0;
+            ensureCallsRepaired();
+            let synced = 0;
+            let cardsAdded = 0;
+
+            for (const rec of callLogRecords) {
+                if (!rec) continue;
+                const ts = toTsMs(rec.startTime);
+                if (!ts || ts <= 0) continue;
+
+                const groupJid = (typeof rec.groupJid === 'string' && rec.groupJid.endsWith('@g.us'))
+                    ? canonicalChat(rec.groupJid)
+                    : null;
+                const isGroup = Boolean(groupJid);
+
+                let outgoing = false;
+                if (typeof rec.isIncoming === 'boolean') {
+                    outgoing = !rec.isIncoming;
+                } else if (rec.callCreatorJid) {
+                    outgoing = isOwnCallJid(rec.callCreatorJid);
+                }
+
+                const partJids = Array.isArray(rec.participants)
+                    ? rec.participants.map((p) => p?.userJid).filter(Boolean)
+                    : [];
+                const peerJid = isGroup
+                    ? groupJid
+                    : pickRemoteCallPeer(
+                        outgoing
+                            ? [...partJids, rec.callCreatorJid]
+                            : [rec.callCreatorJid, ...partJids]
+                    );
+                if (!peerJid) continue;
+
+                const durationSec = Math.max(0, toLongNumber(rec.duration) || 0);
+                const rawRes = rec.callResult;
+                let outcome = null;
+                if (rawRes === 0 || rawRes === 'CONNECTED' || rawRes === 3 || rawRes === 'ACCEPTEDELSEWHERE' || durationSec > 0) {
+                    outcome = 'answered';
+                } else if (rawRes === 4 || rawRes === 'MISSED') {
+                    outcome = 'missed';
+                } else if (rawRes === 1 || rawRes === 'REJECTED') {
+                    outcome = outgoing ? 'rejected' : 'missed';
+                } else if (
+                    rawRes === 2 || rawRes === 'CANCELLED' ||
+                    rawRes === 6 || rawRes === 'UNAVAILABLE' ||
+                    rawRes === 8 || rawRes === 'FAILED' ||
+                    rawRes === 9 || rawRes === 'ABANDONED'
+                ) {
+                    outcome = outgoing ? 'no answer' : 'missed';
+                }
+                if (!outcome) continue;
+
+                const callId = String(rec.callId || '').trim() || `HIST-${ts}-${digits(peerJid) || 'call'}`;
+                const video = Boolean(rec.isVideo);
+                const dir = outgoing ? 'outgoing' : 'incoming';
+
+                chatStore.recordCall(callId, peerJid, dir, outcome, video, ts, false);
+                synced++;
+
+                const shouldLogCard = !isGroup && (
+                    (!outgoing && outcome === 'missed') ||
+                    (outgoing && (outcome === 'no answer' || outcome === 'rejected'))
+                );
+                if (shouldLogCard && !hasCallMsgInChat(peerJid, callId)) {
+                    const callOutcomeCode = !outgoing ? 1 : (outcome === 'rejected' ? 3 : 2);
+                    const callMsg = {
+                        key: { id: 'CALL-' + callId, remoteJid: peerJid, fromMe: outgoing },
+                        message: { callLogMessage: { isVideo: video, callOutcome: callOutcomeCode } },
+                        messageTimestamp: Math.floor(ts / 1000),
+                        pushName: '',
+                    };
+                    try { store?.storeMessage?.(peerJid, callMsg, getJidMap().related(peerJid)); } catch (_) {}
+                    logMessage(callMsg, { silent: true });
+                    cardsAdded++;
+                }
+            }
+
+            if (synced > 0) {
+                log(`[ WEB ] History sync calls: ${synced} calls (${cardsAdded} chat cards)`, 'green');
+                emitEvent('calls', { synced: true });
+                if (cardsAdded > 0) {
+                    emitEvent('chats', { synced: true });
+                    emitEvent('message', { synced: true });
+                }
+            }
+            return synced;
+        } catch (_) {
+            return 0;
+        }
     }
 
     function handleHistoryStatus(st) {
@@ -5765,7 +5934,12 @@ function attachChatUI(app, deps) {
             // Drop silent control/key/pin/history frames before indexing so they
             // never turn into "· Unsupported message ·" ghost bubbles.
             if (isSilentRow(msg)) return;
-            if (msg?.key?.remoteJid === 'status@broadcast' && msg.key.id && (extractMedia(inner) || inner?.extendedTextMessage?.backgroundArgb)) {
+            if (msg?.key?.remoteJid === 'status@broadcast' && msg.key.id && (
+                extractMedia(inner) ||
+                inner?.extendedTextMessage?.backgroundArgb ||
+                inner?.extendedTextMessage?.textArgb ||
+                inner?.audioMessage?.backgroundArgb
+            )) {
                 chatStore.saveRaw('status@broadcast', msg.key.id, msgTs(msg), msg);
             }
             // Index under the canonical chat so search + phonebook see one chat.
@@ -6244,6 +6418,8 @@ function attachChatUI(app, deps) {
         handleBlocklist,
         refreshBlocklist,
         handleHistorySync,
+        handleHistoryStatuses,
+        handleHistoryCalls,
         handleHistoryStatus,
         handleMemberTagUpdate,
         invalidateJoinRequests,

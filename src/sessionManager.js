@@ -3,9 +3,19 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
+const { promisify } = require('util');
 const express = require('express');
 const pino = require('pino');
 const QRCode = require('qrcode');
+
+const inflateAsync = promisify(zlib.inflate);
+// HistorySync types that can carry statusV3Messages (INITIAL_STATUS_V3=1) or callLogRecords (0, 3, 5).
+// Explicitly skip FULL=2 (multi-year archive) and PUSH_NAME=4.
+const EXTRA_HISTORY_SYNC_TYPES = new Set([
+    0, 1, 3, 5,
+    'INITIAL_BOOTSTRAP', 'INITIAL_STATUS_V3', 'RECENT', 'NON_BLOCKING_DATA',
+]);
 
 const { createWebChatStore } = require('./webchat/webChatStore');
 const { attachChatUI } = require('./webchat/webChat');
@@ -92,7 +102,86 @@ function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
 }
 
-function createSessionManager({ config, authStore, socketFactory, onSessionChange, log = console.log }) {
+function getBaileysHistoryTools() {
+    try {
+        const b = require('@whiskeysockets/baileys');
+        return {
+            getHistoryMsg: typeof b.getHistoryMsg === 'function' ? b.getHistoryMsg : null,
+            downloadHistory: typeof b.downloadHistory === 'function' ? b.downloadHistory : null,
+            HistorySync: b.proto?.HistorySync || null,
+        };
+    } catch (_) {
+        return { getHistoryMsg: null, downloadHistory: null, HistorySync: null };
+    }
+}
+
+function extractHistorySyncExtras(sess, m, { isCurrent, log, historyDownloader } = {}) {
+    try {
+        // Baileys' own security guard: HISTORY_SYNC_NOTIFICATION is self-only.
+        if (!m?.key?.fromMe || !m?.message) return;
+        const tools = getBaileysHistoryTools();
+        const histNotif = tools.getHistoryMsg
+            ? tools.getHistoryMsg(m.message)
+            : m.message?.protocolMessage?.historySyncNotification;
+        if (!histNotif || !EXTRA_HISTORY_SYNC_TYPES.has(histNotif.syncType)) return;
+
+        if (!sess.processedHistExtra) sess.processedHistExtra = new Set();
+        const shaKey = histNotif.fileSha256
+            ? Buffer.from(histNotif.fileSha256).toString('base64')
+            : '';
+        const dedupKey = String(m.key.id || shaKey || `${histNotif.syncType}:${histNotif.chunkOrder ?? 0}`);
+        if (sess.processedHistExtra.has(dedupKey)) return;
+        sess.processedHistExtra.add(dedupKey);
+        if (sess.processedHistExtra.size > 256) {
+            const first = sess.processedHistExtra.values().next().value;
+            if (first !== undefined) sess.processedHistExtra.delete(first);
+        }
+
+        (async () => {
+            try {
+                let syncData = null;
+                if (histNotif.initialHistBootstrapInlinePayload) {
+                    if (!tools.HistorySync?.decode) return;
+                    const inflated = await inflateAsync(Buffer.from(histNotif.initialHistBootstrapInlinePayload));
+                    syncData = tools.HistorySync.decode(inflated);
+                } else {
+                    const dl = typeof historyDownloader === 'function' ? historyDownloader : tools.downloadHistory;
+                    if (!dl) return;
+                    try {
+                        syncData = await dl(histNotif, {});
+                    } catch (_) {
+                        // One soft retry for transient CDN hiccups during initial link burst.
+                        await sleep(2000);
+                        if (isCurrent && !isCurrent()) return;
+                        syncData = await dl(histNotif, {});
+                    }
+                }
+                if (!syncData || (isCurrent && !isCurrent())) return;
+
+                // Link any LID <-> PN mappings carried inside this HistorySync blob first so
+                // status posters and call peers resolve to phone numbers & saved contact names.
+                for (const pair of (syncData.phoneNumberToLidMappings || [])) {
+                    if (pair?.lidJid && pair?.pnJid) {
+                        try { sess.webChatHandle?.handleLidMapping?.({ lid: pair.lidJid, pn: pair.pnJid }); } catch (_) {}
+                    }
+                }
+
+                const statusCount = Array.isArray(syncData.statusV3Messages) && syncData.statusV3Messages.length
+                    ? (sess.webChatHandle?.handleHistoryStatuses?.(syncData.statusV3Messages) || 0)
+                    : 0;
+                const callCount = Array.isArray(syncData.callLogRecords) && syncData.callLogRecords.length
+                    ? (sess.webChatHandle?.handleHistoryCalls?.(syncData.callLogRecords) || 0)
+                    : 0;
+
+                if (statusCount > 0 || callCount > 0) {
+                    log?.(`[mini] HistorySync extra (${sess.phone}, type=${histNotif.syncType}): ${statusCount} statuses, ${callCount} calls`);
+                }
+            } catch (_) {}
+        })();
+    } catch (_) {}
+}
+
+function createSessionManager({ config, authStore, socketFactory, historyDownloader, onSessionChange, log = console.log }) {
     const makeSocket = socketFactory || defaultSocketFactory();
     const notifyChange = () => { try { onSessionChange?.(); } catch (_) {} };
 
@@ -330,6 +419,9 @@ function createSessionManager({ config, authStore, socketFactory, onSessionChang
             if (!isCurrent()) return;
             for (const m of messages || []) {
                 try {
+                    // Baileys drops HistorySync.statusV3Messages and callLogRecords during
+                    // processHistoryMessage; decode those extra fields alongside normal sync.
+                    extractHistorySyncExtras(sess, m, { isCurrent, log, historyDownloader });
                     sess.webChatHandle?.logMessage?.(m);
                     if (m?.key?.remoteJid) {
                         sess.store?.storeMessage(m.key.remoteJid, m, sess.jidMap?.related?.(m.key.remoteJid));

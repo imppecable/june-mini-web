@@ -54,6 +54,7 @@ function createApp(overrides = {}) {
         config,
         authStore,
         socketFactory: overrides.socketFactory,
+        historyDownloader: overrides.historyDownloader,
         onSessionChange: () => workerAgent?.sendHeartbeat?.().catch?.(() => {}),
         log,
     });

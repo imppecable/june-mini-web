@@ -396,63 +396,6 @@ export async function loadChats(force = false) {
   return loadChatsInFlight;
 }
 
-export async function triggerSync() {
-  if (state.syncing) return;
-  state.syncing = true;
-  const btn = $('sync-btn');
-  if (btn) btn.classList.add('spinning');
-  renderChats();
-  try {
-    const r = await postJson('/api/sync', {});
-    await loadChats(true);
-    const g = Number(r.groupsSynced) || 0;
-    const c = Number(r.contactsCount) || 0;
-    const ch = Number(r.chatsCount) || state.chats.length;
-    toast(`Synced ${ch} chats, ${g} groups & ${c} contacts`);
-  } catch (err) {
-    toast(err.message || 'Sync failed');
-  } finally {
-    state.syncing = false;
-    if (btn && !state.syncInfo?.running) btn.classList.remove('spinning');
-    renderChats();
-  }
-}
-
-function buildSyncHint() {
-  const card = el('div', 'sync-hint');
-  const head = el('div', 'sync-hint-head');
-  const busy = state.syncing || !!state.syncInfo?.running;
-  head.appendChild(el('span', 'sync-hint-title', busy ? 'Syncing WhatsApp chats…' : 'Sync your WhatsApp chats'));
-  const close = el('button', 'sync-hint-close');
-  close.type = 'button';
-  close.setAttribute('aria-label', 'Dismiss');
-  close.innerHTML = iconHtml('close');
-  close.addEventListener('click', () => {
-    state.syncHintDismissed = true;
-    renderChats();
-  });
-  head.appendChild(close);
-  card.appendChild(head);
-
-  const body = el(
-    'div',
-    '',
-    busy
-      ? 'Fetching your groups, saved contact names, and archived/pinned chats…'
-      : 'Tap Sync now to pull your groups, saved contacts & archived chats. For full past 1-on-1 message previews & unread counts (like web.whatsapp.com), re-link your session once so your phone pushes initial chat history.'
-  );
-  card.appendChild(body);
-
-  const actions = el('div', 'sync-hint-actions');
-  const btn = el('button', 'sync-hint-btn', busy ? 'Syncing…' : 'Sync now');
-  btn.type = 'button';
-  btn.disabled = busy;
-  btn.addEventListener('click', () => triggerSync());
-  actions.appendChild(btn);
-  card.appendChild(actions);
-  return card;
-}
-
 function updateTotalUnreadBadge(serverTotal = null) {
   const localTotal = state.chats.filter((c) => !c.archived && (c.unread || 0) > 0).length;
   const total = typeof serverTotal === 'number' && serverTotal >= localTotal ? serverTotal : localTotal;
@@ -533,10 +476,6 @@ export function renderChats() {
       }
       desiredNodes.push(entry.wrap);
     }
-  }
-
-  if (state.chats.length <= 2 && state.connected && !state.syncHintDismissed && state.chatFilter === 'all' && !state.showArchived) {
-    desiredNodes.push(buildSyncHint());
   }
 
   // Reconcile DOM nodes in-place without destroying unchanged keyed rows

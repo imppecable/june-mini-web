@@ -4,7 +4,7 @@ import { api, postJson, createEventStream } from './api.js';
 import { $, createAvatar, toast } from './dom.js';
 import { hydrateIcons, iconHtml } from './icons.js';
 import { state, getTheme, setTheme, isTouchDevice } from './state.js';
-import { initChatList, loadChats, renderChats, highlightActiveChat, triggerSync, loadUpdates, renderUpdates, loadCalls, renderCalls, applyLiveChatStatus } from './chatList.js';
+import { initChatList, loadChats, renderChats, highlightActiveChat, loadUpdates, renderUpdates, loadCalls, renderCalls, applyLiveChatStatus } from './chatList.js';
 import { initMessages, loadMessages, renderMessages, renderPresence, resetThreadDom, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup, applyLiveStatusUpdate } from './messages.js';
 import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
 import { initModals, openForwardModal, openInfoModal, openStatusViewer, closeNewChat, closeStatusViewer } from './modals.js';
@@ -13,7 +13,10 @@ import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncCha
 hydrateIcons(document);
 syncThemeIcons();
 
-/* ── Connection Status ──────────────────────────────────────────────────── */
+/* ── Connection Status & Automatic Background Sync ─────────────────────── */
+let autoSyncTriggered = false;
+let initialChatsLoaded = false;
+
 async function loadStatus() {
   try {
     const s = await api('/api/status');
@@ -28,8 +31,6 @@ async function loadStatus() {
     $('logged-out').hidden = !loggedOut;
 
     const isSyncing = state.syncing || !!s.sync?.running;
-    const syncBtn = $('sync-btn');
-    if (syncBtn) syncBtn.classList.toggle('spinning', isSyncing);
 
     const dot = $('conn-dot');
     const txt = $('conn-text');
@@ -45,8 +46,26 @@ async function loadStatus() {
       else txt.textContent = String(state.botState || 'Connecting…');
     }
     updateComposerState();
-    if (state.chats.length <= 2 && (prevConnected !== state.connected || prevSyncRunning !== !!s.sync?.running)) {
-      renderChats();
+
+    // Seamlessly refresh chats, statuses & calls when connecting or finishing a sync pass.
+    if ((!prevConnected && state.connected) || (prevSyncRunning && !s.sync?.running)) {
+      loadChats(true);
+      loadUpdates();
+      loadCalls();
+    }
+
+    // Auto-bootstrap silently once if connected to an empty local DB (no manual toggle needed).
+    if (initialChatsLoaded && state.connected && !isSyncing && state.chats.length === 0 && !autoSyncTriggered) {
+      autoSyncTriggered = true;
+      state.syncing = true;
+      postJson('/api/sync', {})
+        .then(() => {
+          loadChats(true);
+          loadUpdates();
+          loadCalls();
+        })
+        .catch(() => {})
+        .finally(() => { state.syncing = false; });
     }
   } catch (_) {}
 }
@@ -306,7 +325,6 @@ async function doLogout() {
 
 $('logout')?.addEventListener('click', doLogout);
 $('mobile-logout-btn')?.addEventListener('click', doLogout);
-$('sync-btn')?.addEventListener('click', () => triggerSync());
 $('lo-reload')?.addEventListener('click', () => window.location.reload());
 
 /* ── Mobile Keyboard VisualViewport Stability ───────────────────────────── */
@@ -447,6 +465,9 @@ document.addEventListener('visibilitychange', () => {
 
 // Initial boot
 loadStatus();
-loadChats(true);
+loadChats(true).finally(() => {
+  initialChatsLoaded = true;
+  if (state.connected && state.chats.length === 0) loadStatus();
+});
 loadUpdates();
 loadCalls();
