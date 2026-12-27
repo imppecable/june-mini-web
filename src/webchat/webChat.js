@@ -3242,6 +3242,10 @@ function attachChatUI(app, deps) {
                 createdAt: now,
                 updatedAt: now,
             });
+            // Web-Only mode: mute newly created Canonical thread immediately so Main WhatsApp never buzzes
+            if (isIsolatedBotJid(created.jid)) {
+                scheduleHideCanonicalOnPhone(sock, mod, { targetJid: created.jid, muteOnly: true });
+            }
             const threads = buildMergedMetaAiThreads();
             const thread = threads.find((t) => t.jid === created.jid) || {
                 jid: created.jid,
@@ -3265,6 +3269,39 @@ function attachChatUI(app, deps) {
         '867051314767696@c.us',
     ];
     const metaAiClearedAt = new Map(); // threadJid -> unixSec when user explicitly cleared local history
+    const metaAiHideDelayMs = Number.isFinite(Number(deps.metaAiHideDelayMs))
+        ? Math.max(0, Number(deps.metaAiHideDelayMs))
+        : (Number.isFinite(Number(process.env.META_AI_HIDE_DELAY_MS))
+            ? Math.max(0, Number(process.env.META_AI_HIDE_DELAY_MS))
+            : 850);
+
+    function isIsolatedBotJid(jid) {
+        return typeof jid === 'string' && jid.endsWith('@bot') && jid !== META_AI_MAIN_JID;
+    }
+
+    function scheduleHideCanonicalOnPhone(sock, mod, { targetJid, promptMsgId, promptTimestamp, replyMsgId, replyTimestamp, muteOnly = false } = {}) {
+        if (!sock || !mod || typeof mod.hideCanonicalThreadOnWhatsApp !== 'function') return;
+        if (!isIsolatedBotJid(targetJid)) return;
+        const run = () => {
+            Promise.resolve(
+                mod.hideCanonicalThreadOnWhatsApp(sock, {
+                    targetJid,
+                    promptMsgId,
+                    promptTimestamp,
+                    replyMsgId,
+                    replyTimestamp,
+                    muteOnly,
+                    deleteMedia: true,
+                })
+            ).catch(() => {});
+        };
+        if (muteOnly || metaAiHideDelayMs === 0) {
+            run();
+            return;
+        }
+        const t = setTimeout(run, metaAiHideDelayMs);
+        t.unref?.();
+    }
 
     function canonicalMetaAiThreadJid(raw) {
         const s = String(raw || '').trim();
@@ -3570,6 +3607,18 @@ function attachChatUI(app, deps) {
                 assistantMsg,
                 thread,
             });
+
+            // Web-Only mode for isolated Canonical threads: keep full history in June Web SQLite
+            // and AI context on Meta's server, while muting & removing the chat row on Main WhatsApp.
+            if (isIsolated && isIsolatedBotJid(finalThreadJid)) {
+                scheduleHideCanonicalOnPhone(sock, mod, {
+                    targetJid: finalThreadJid,
+                    promptMsgId: result?.promptMsgId || null,
+                    promptTimestamp: result?.promptTimestamp || now,
+                    replyMsgId: result?.replyMsgId || null,
+                    replyTimestamp: result?.replyTimestamp || Math.floor(Date.now() / 1000),
+                });
+            }
 
             res.json({
                 ok: true,
@@ -4576,7 +4625,7 @@ function attachChatUI(app, deps) {
         const seenIdsByCanon = new Map(); // canonical jid → Set<msgId> (dedup alias-indexed store buckets)
         if (byJid) {
             for (const [jid, msgs] of byJid) {
-                if (!jid || jid === 'status@broadcast' || jid.endsWith('@newsletter') || jid.endsWith('@broadcast') || !msgs || msgs.size === 0) continue;
+                if (!jid || jid === 'status@broadcast' || jid.endsWith('@newsletter') || jid.endsWith('@broadcast') || isIsolatedBotJid(jid) || !msgs || msgs.size === 0) continue;
                 const canon = canonicalChat(jid);
                 const isGroup = jid.endsWith('@g.us');
                 const lastRead = chatStore.getRead(canon);
@@ -4659,7 +4708,7 @@ function attachChatUI(app, deps) {
         // Chats that only exist in the SQLite message index (memory is empty after a restart).
         for (const row of chatStore.latestPerChat(500)) {
             const canon = canonicalChat(row.chatJid);
-            if (!canon || canon === 'status@broadcast' || canon.endsWith('@newsletter') || canon.endsWith('@broadcast') || merged.has(canon)) continue;
+            if (!canon || canon === 'status@broadcast' || canon.endsWith('@newsletter') || canon.endsWith('@broadcast') || isIsolatedBotJid(canon) || merged.has(canon)) continue;
             const isGroup = canon.endsWith('@g.us');
             const lastRead = chatStore.getRead(canon);
             const jids = getJidMap().related(canon);
@@ -4697,7 +4746,7 @@ function attachChatUI(app, deps) {
         if (typeof chatStore.listChats === 'function') {
             for (const row of chatStore.listChats(500)) {
                 const canon = canonicalChat(row.chatJid);
-                if (!canon || canon === 'status@broadcast' || canon.endsWith('@newsletter') || canon.endsWith('@broadcast')) continue;
+                if (!canon || canon === 'status@broadcast' || canon.endsWith('@newsletter') || canon.endsWith('@broadcast') || isIsolatedBotJid(canon)) continue;
                 const isGroup = row.isGroup || canon.endsWith('@g.us');
                 if (isGroup && row.name && !groupNames.has(canon)) groupNames.set(canon, row.name);
                 const resolvedName = chatDisplayName(canon, null) || cleanDisplayName(row.name) || canon.split('@')[0];

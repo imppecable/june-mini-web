@@ -2905,6 +2905,168 @@ test('14. 2-way Meta AI sync: phone deviceSentMessage prompt + msmsg reply decry
     }
 });
 
+test('15. Web-Only Canonical Meta AI: mute forever + auto-deleteChat on WhatsApp, full SQLite history kept, hidden from /api/chats, Main Meta AI untouched', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-metaai-webonly-'));
+    const mock = createMockSocketFactory();
+    const realMetaAiMod = await import('../src/webchat/metaAiClient.mjs');
+    const prevDelay = process.env.META_AI_HIDE_DELAY_MS;
+    process.env.META_AI_HIDE_DELAY_MS = '25';
+
+    const canonJid = '1998877665544@bot';
+    const mainJid = '867051314767696@bot';
+    const deletedCanonicalThreads = [];
+
+    const mockMetaAiClient = {
+        META_AI_FBID_JID: mainJid,
+        META_AI_DEFAULT_THREAD_NAME: 'June Meta AI',
+        hideCanonicalThreadOnWhatsApp: realMetaAiMod.hideCanonicalThreadOnWhatsApp,
+        deleteMetaAiExchangeForMe: realMetaAiMod.deleteMetaAiExchangeForMe,
+        async listMetaAiThreads() {
+            return [{ jid: canonJid, name: 'Private AI', generatedEmoji: '✨', createdAt: 1700000000 }];
+        },
+        async createMetaAiThread(_sock, { name }) {
+            return { jid: canonJid, name, generatedEmoji: '🔒' };
+        },
+        async deleteMetaAiThread(_sock, jid) {
+            deletedCanonicalThreads.push(jid);
+            return { ok: true };
+        },
+        async askMetaAi(_sock, prompt, opts) {
+            const target = opts.targetBotJid || canonJid;
+            const nowS = Math.floor(Date.now() / 1000);
+            return {
+                text: `Reply to: ${prompt}`,
+                targetJid: target,
+                route: 'shared-bot',
+                isolatedThreadUsed: target !== mainJid,
+                threadName: target === mainJid ? 'Main Meta AI' : 'Private AI',
+                promptMsgId: `P_${target === mainJid ? 'MAIN' : 'CANON'}_${nowS}`,
+                replyMsgId: `R_${target === mainJid ? 'MAIN' : 'CANON'}_${nowS}`,
+                promptTimestamp: nowS - 1,
+                replyTimestamp: nowS,
+                sources: [],
+            };
+        },
+    };
+
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        maxSessions: 5,
+        socketFactory: mock.factory,
+        metaAiClient: mockMetaAiClient,
+        silent: true,
+    });
+
+    try {
+        const base = `http://127.0.0.1:${srv.port}`;
+        const phone = '2348099988877';
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'webonly-password' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+
+        const sock = mock.sockets.get(phone);
+        const modCalls = [];
+        sock.chatModify = async (mod, jid) => {
+            modCalls.push({ mod, jid });
+            return { ok: true };
+        };
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Impeccable' };
+        sock.authState.creds.registered = true;
+        sock.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 50));
+
+        // 1) Creating a Canonical thread immediately mutes it forever on Main WhatsApp
+        const createRes = await reqJson(base, '/api/meta-ai/threads', {
+            method: 'POST',
+            cookie,
+            body: { name: 'Private AI' },
+        });
+        assert.equal(createRes.status, 200);
+        await new Promise((r) => setTimeout(r, 40));
+        const muteCall = modCalls.find((c) => c.jid === canonJid && 'mute' in c.mod);
+        assert.ok(muteCall, 'Creating a Canonical thread immediately mutes it on WhatsApp');
+        assert.ok(muteCall.mod.mute > Date.now() + 5 * 365 * 24 * 60 * 60 * 1000, 'Mute timestamp is long-term (~10 years)');
+
+        // 2) Asking the Canonical thread saves history in June Web SQLite AND sends deleteChat to Main WhatsApp
+        const askCanon = await reqJson(base, '/api/meta-ai/ask', {
+            method: 'POST',
+            cookie,
+            body: { prompt: 'Secret June Web question', threadJid: canonJid },
+        });
+        assert.equal(askCanon.status, 200);
+        await new Promise((r) => setTimeout(r, 120));
+
+        const delChatCall = modCalls.find((c) => c.jid === canonJid && c.mod.delete === true);
+        assert.ok(delChatCall, 'Canonical exchange triggers native deleteChat app-state sync to hide chat on Main WhatsApp');
+        assert.equal(delChatCall.mod.lastMessages.length, 2, 'deleteChat includes both prompt and reply in lastMessages');
+        assert.equal(delChatCall.mod.lastMessages[0].key.fromMe, true, 'first message in ascending range is user prompt');
+        assert.equal(delChatCall.mod.lastMessages[1].key.fromMe, false, 'last message in ascending range is Meta AI reply');
+        assert.ok(delChatCall.mod.lastMessages[1].messageTimestamp >= delChatCall.mod.lastMessages[0].messageTimestamp, 'timestamps ordered ascending');
+        assert.equal(deletedCanonicalThreads.length, 0, 'Canonical thread on Meta server is NOT deleted (AI memory preserved)');
+
+        // Full conversation history remains permanently in June Web SQLite
+        const canonHist = await reqJson(base, `/api/meta-ai/messages?thread=${encodeURIComponent(canonJid)}`, { cookie });
+        assert.equal(canonHist.status, 200);
+        assert.equal(canonHist.json.messages.length, 2, 'June Web keeps full Canonical conversation history');
+
+        // Canonical @bot JID is also hidden from June Web's regular /api/chats list!
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { id: 'LEAK_CHECK_1', remoteJid: canonJid, fromMe: false },
+                message: { conversation: 'Should stay only in June Meta AI' },
+                messageTimestamp: Math.floor(Date.now() / 1000),
+            }],
+        });
+        const chatsRes = await reqJson(base, '/api/chats', { cookie });
+        assert.equal((chatsRes.json.chats || []).some((c) => c.jid === canonJid), false,
+            'Isolated Canonical @bot chat is excluded from regular /api/chats list');
+
+        // 3) Asking Main Meta AI (867051314767696@bot) NEVER mutes or deletes Main Meta AI on WhatsApp!
+        const beforeMain = modCalls.length;
+        const askMain = await reqJson(base, '/api/meta-ai/ask', {
+            method: 'POST',
+            cookie,
+            body: { prompt: 'Public Main Meta AI question', threadJid: mainJid },
+        });
+        assert.equal(askMain.status, 200);
+        await new Promise((r) => setTimeout(r, 120));
+        assert.equal(modCalls.slice(beforeMain).some((c) => c.jid === mainJid), false,
+            'Main Meta AI is NEVER muted or deleted on WhatsApp (2-way sync intact)');
+
+        // 4) Fallback test: if deleteChat throws, hideCanonicalThreadOnWhatsApp falls back to deleteForMe
+        const fbCalls = [];
+        const fallbackSock = {
+            chatModify: async (mod, jid) => {
+                fbCalls.push({ mod, jid });
+                if (mod.delete) throw new Error('app-state v6 unavailable');
+                return { ok: true };
+            },
+        };
+        const fbRes = await realMetaAiMod.hideCanonicalThreadOnWhatsApp(fallbackSock, {
+            targetJid: '1887766554433@bot',
+            promptMsgId: 'FB_P1',
+            promptTimestamp: 1700000010,
+            replyMsgId: 'FB_R1',
+            replyTimestamp: 1700000012,
+        });
+        assert.equal(fbRes.muted, true);
+        assert.equal(fbRes.chatDeleted, false);
+        assert.equal(fbRes.fallbackDeleted?.replyDeleted, true, 'fell back to deleteForMe for reply');
+        assert.equal(fbRes.fallbackDeleted?.promptDeleted, true, 'fell back to deleteForMe for prompt');
+    } finally {
+        if (prevDelay === undefined) delete process.env.META_AI_HIDE_DELAY_MS;
+        else process.env.META_AI_HIDE_DELAY_MS = prevDelay;
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

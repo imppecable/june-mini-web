@@ -163,8 +163,8 @@ function syncHeader() {
     }
     if (subEl) {
       subEl.textContent = cur.isMain
-        ? 'Main WhatsApp Meta AI · No API keys'
-        : 'Isolated Canonical Thread · Private from main chat';
+        ? 'Main WhatsApp Meta AI · 2-way synced'
+        : 'Web-only Canonical Thread · Hidden on WhatsApp';
     }
   } else {
     if (titleEl) titleEl.textContent = 'June Meta AI';
@@ -172,7 +172,7 @@ function syncHeader() {
       badgeEl.textContent = 'Canonical';
       badgeEl.classList.remove('is-main');
     }
-    if (subEl) subEl.textContent = 'Native WhatsApp Meta AI · Auto Canonical Thread';
+    if (subEl) subEl.textContent = 'Web-only Canonical Thread · Hidden on WhatsApp';
   }
 }
 

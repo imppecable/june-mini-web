@@ -517,6 +517,7 @@ function getSocketState(sock) {
             sentBotPrompts: new Map(), // msgId -> { botJid, messageProto, extraEncAttrs, isImage, ts }
             externalPromptSecrets: new Map(), // promptMsgId -> { messageSecret, threadJid, ts } (phone-sent Meta AI prompts)
             outboundBotRecipients: new Map(), // msgId -> canonical @bot JID (from CB:message attrs.recipient before Baileys rewrites chatId=from)
+            mutedWebOnlyThreads: new Set(), // canonical @bot JIDs already muted forever on WhatsApp for Web-Only mode
         };
         socketStates.set(sock, state);
     }
@@ -2332,6 +2333,97 @@ async function deleteMetaAiExchangeForMe(sock, { targetJid, promptMsgId, promptT
     }
     return summary;
 }
+/**
+ * Web-Only mode for isolated Canonical META_AI_THREAD chats (`{bot_fbid}@bot`):
+ * mutes notifications forever on WhatsApp and sends a native `deleteChatAction`
+ * app-state sync so the chat row is removed from Main WhatsApp while June Web
+ * keeps full history in SQLite and Meta's server keeps full AI memory.
+ * Never touches Main Meta AI (`867051314767696@bot`).
+ */
+async function hideCanonicalThreadOnWhatsApp(sock, { targetJid, promptMsgId, promptTimestamp, replyMsgId, replyTimestamp, muteOnly = false, deleteMedia = true, } = {}) {
+    const summary = {
+        skipped: false,
+        muted: false,
+        chatDeleted: false,
+        fallbackDeleted: null,
+        errors: [],
+    };
+    const canonJid = normalizeBotThreadJid(targetJid);
+    if (!canonJid || !canonJid.endsWith('@bot') || canonJid === META_AI_FBID_JID) {
+        summary.skipped = true;
+        return summary;
+    }
+    if (typeof sock?.chatModify !== 'function') {
+        summary.errors.push('Socket lacks chatModify()');
+        return summary;
+    }
+    const state = getSocketState(sock);
+    if (!state.mutedWebOnlyThreads)
+        state.mutedWebOnlyThreads = new Set();
+    if (!state.mutedWebOnlyThreads.has(canonJid)) {
+        try {
+            const muteEndMs = Date.now() + 10 * 365 * 24 * 60 * 60 * 1000;
+            await sock.chatModify({ mute: muteEndMs }, canonJid);
+            state.mutedWebOnlyThreads.add(canonJid);
+            summary.muted = true;
+        }
+        catch (err) {
+            summary.errors.push(`mute: ${err?.message || err}`);
+        }
+    }
+    else {
+        summary.muted = true;
+    }
+    if (muteOnly) {
+        return summary;
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    const toSec = (v, fallback) => {
+        const n = Number(v) || 0;
+        if (n <= 0)
+            return fallback;
+        return n > 1e12 ? Math.floor(n / 1000) : Math.floor(n);
+    };
+    const promptTs = toSec(promptTimestamp, nowSec);
+    const replyTs = toSec(replyTimestamp, Math.max(promptTs, nowSec));
+    const lastMessages = [];
+    if (promptMsgId) {
+        lastMessages.push({
+            key: { id: String(promptMsgId), remoteJid: canonJid, fromMe: true },
+            messageTimestamp: promptTs,
+        });
+    }
+    if (replyMsgId) {
+        lastMessages.push({
+            key: { id: String(replyMsgId), remoteJid: canonJid, fromMe: false },
+            messageTimestamp: Math.max(replyTs, promptTs),
+        });
+    }
+    lastMessages.sort((a, b) => a.messageTimestamp - b.messageTimestamp);
+    if (lastMessages.length > 0) {
+        try {
+            await sock.chatModify({ delete: true, lastMessages }, canonJid);
+            summary.chatDeleted = true;
+        }
+        catch (err) {
+            summary.errors.push(`deleteChat: ${err?.message || err}`);
+            try {
+                summary.fallbackDeleted = await deleteMetaAiExchangeForMe(sock, {
+                    targetJid: canonJid,
+                    promptMsgId,
+                    promptTimestamp: promptTs,
+                    replyMsgId,
+                    replyTimestamp: replyTs,
+                    deleteMedia,
+                });
+            }
+            catch (err2) {
+                summary.errors.push(`deleteForMe: ${err2?.message || err2}`);
+            }
+        }
+    }
+    return summary;
+}
 async function sendViaBotFbid(sock, state, { botJid = META_AI_FBID_JID, msgId, messageProto, thinkHard, useSharedBundle, includeOwnFanout = true, baileys }) {
     const b = baileys || getBaileys();
     const repo = sock.signalRepository;
@@ -2979,4 +3071,4 @@ async function askMetaAi(sock, prompt, options = {}) {
     }
     return result;
 }
-export { META_AI_FBID_JID, META_AI_PN_JID, META_AI_CUS_JID, META_AI_LID_JID, META_AI_SIDECHAT_JID, META_AI_SIDECHAT_LEGACY_JID, META_AI_TEE_JID, HIDDEN_META_AI_JIDS, SHARED_PREKEY_BUNDLE_JID, META_AI_THREAD_REGISTER_DOC_ID, META_AI_THREAD_LIST_DOC_ID, META_AI_THREAD_DELETE_DOC_ID, WA_WEB_MEX_CACHED_TOKEN_DOC_ID, PEER_DATA_OP_CANONICAL_NONCE_FETCH, META_AI_THREAD_CAP_REACHED_CODE, META_AI_DEFAULT_THREAD_NAME, isMetaAiJid, isSideChatBotJid, isTeeBotJid, isHiddenMetaAiJid, probeHiddenMetaAiJids, normalizeBareUserJid, normalizeBotThreadJid, extractBotFbid, computeJazoest, extractCompanionDeviceId, extractCompanionNoiseCredentials, generateRsaOaepKeyPair, decryptRsaOaepAesGcmPayload, fetchCachedCanonicalTokenViaMex, requestCanonicalNonceFromPrimary, exchangeCanonicalAuthToken, authenticateWhatsAppWebCanonical, deriveBotMessageKey, aesGcmEncrypt, aesGcmDecrypt, decryptMsmsgPayload, extractMetaAiContent, parseRichResponseMessage, extractPrekeyBundleFromIq, wrapDeviceSentMessage, normalizeDeviceJid, resolveOwnCompanionDevices, authenticateWhatsAppWebNoise, executeMetaAiThreadGraphQL, listMetaAiThreads, createMetaAiThread, deleteMetaAiThread, getOrCreateMetaAiThread, deleteMetaAiExchangeForMe, getOutboundBotRecipient, attachMetaAiHook, handleIncomingMessage, askMetaAi, };
+export { META_AI_FBID_JID, META_AI_PN_JID, META_AI_CUS_JID, META_AI_LID_JID, META_AI_SIDECHAT_JID, META_AI_SIDECHAT_LEGACY_JID, META_AI_TEE_JID, HIDDEN_META_AI_JIDS, SHARED_PREKEY_BUNDLE_JID, META_AI_THREAD_REGISTER_DOC_ID, META_AI_THREAD_LIST_DOC_ID, META_AI_THREAD_DELETE_DOC_ID, WA_WEB_MEX_CACHED_TOKEN_DOC_ID, PEER_DATA_OP_CANONICAL_NONCE_FETCH, META_AI_THREAD_CAP_REACHED_CODE, META_AI_DEFAULT_THREAD_NAME, isMetaAiJid, isSideChatBotJid, isTeeBotJid, isHiddenMetaAiJid, probeHiddenMetaAiJids, normalizeBareUserJid, normalizeBotThreadJid, extractBotFbid, computeJazoest, extractCompanionDeviceId, extractCompanionNoiseCredentials, generateRsaOaepKeyPair, decryptRsaOaepAesGcmPayload, fetchCachedCanonicalTokenViaMex, requestCanonicalNonceFromPrimary, exchangeCanonicalAuthToken, authenticateWhatsAppWebCanonical, deriveBotMessageKey, aesGcmEncrypt, aesGcmDecrypt, decryptMsmsgPayload, extractMetaAiContent, parseRichResponseMessage, extractPrekeyBundleFromIq, wrapDeviceSentMessage, normalizeDeviceJid, resolveOwnCompanionDevices, authenticateWhatsAppWebNoise, executeMetaAiThreadGraphQL, listMetaAiThreads, createMetaAiThread, deleteMetaAiThread, getOrCreateMetaAiThread, deleteMetaAiExchangeForMe, hideCanonicalThreadOnWhatsApp, getOutboundBotRecipient, attachMetaAiHook, handleIncomingMessage, askMetaAi, };
