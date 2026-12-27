@@ -60,7 +60,7 @@ const {
     isForwardedMsg, isViewOnceMsg, viewOnceInfo, viewOnceLabel, toLongNumber,
 } = require('./webChatText');
 const { decryptEdit } = require('./msgSecret');
-const { proto: waProto, getBinaryNodeChild, getBinaryNodeChildren } = require('@whiskeysockets/baileys');
+const { proto: waProto, getBinaryNodeChild, getBinaryNodeChildren, generateMessageIDV2 } = require('@whiskeysockets/baileys');
 const { createWebChatStore } = require('./webChatStore');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -1394,8 +1394,44 @@ function attachChatUI(app, deps) {
             if (!attrs || !attrs.from) return 0;
             const rawFrom = String(attrs.from);
             const rawRecipient = attrs.recipient ? String(attrs.recipient) : '';
-            if (rawFrom.endsWith('@newsletter')) return 0;
             const type = attrs.type;
+            if (rawFrom.endsWith('@newsletter')) {
+                if (type === 'read-self' || type === 'played-self' || type === 'view') {
+                    const receiptTsMs = toTsMs(attrs.t) || Date.now();
+                    const nlIds = new Set();
+                    if (attrs.id) nlIds.add(String(attrs.id));
+                    const collectNlIds = (children, depth) => {
+                        if (!Array.isArray(children) || depth > 3) return;
+                        for (const ch of children) {
+                            if (!ch || typeof ch !== 'object') continue;
+                            if (ch.tag === 'item') {
+                                if (ch.attrs?.id) nlIds.add(String(ch.attrs.id));
+                                if (ch.attrs?.server_id) nlIds.add(String(ch.attrs.server_id));
+                            }
+                            if (Array.isArray(ch.content)) collectNlIds(ch.content, depth + 1);
+                        }
+                    };
+                    collectNlIds(node.content, 0);
+                    const since = Date.now() - STATUS_WINDOW_MS;
+                    const chItems = chatStore.channelStatusItems?.(rawFrom, since) || [];
+                    const matched = attrs.class === 'status' || chItems.some((item) => {
+                        if (nlIds.has(String(item.id))) return true;
+                        const raw = store?.messages?.get('channel_status@broadcast')?.get(item.id)
+                            || chatStore.getRaw?.('channel_status@broadcast', item.id);
+                        const sid = String(raw?.key?.server_id || '');
+                        const stId = String(raw?.key?.stanza_id || '');
+                        return (sid && nlIds.has(sid)) || (stId && nlIds.has(stId));
+                    });
+                    if (matched && chItems.length > 0) {
+                        const prev = chatStore.getRead('chstatus:' + rawFrom) || 0;
+                        const nextTs = Math.max(prev, receiptTsMs, chItems[chItems.length - 1]?.ts || 0);
+                        chatStore.setRead('chstatus:' + rawFrom, nextTs);
+                        emitEvent('updates', { sender: rawFrom, channelStatusViewed: true });
+                        return 1;
+                    }
+                }
+                return 0;
+            }
             const isSelfReadType = type === 'read-self' || type === 'played-self';
             const isStatusReceipt = rawFrom === 'status@broadcast' || rawRecipient === 'status@broadcast';
             if (isStatusReceipt && !isSelfReadType) return 0;
@@ -4087,7 +4123,9 @@ function attachChatUI(app, deps) {
         try {
             if (!cs || !cs.channelJid || !String(cs.channelJid).endsWith('@newsletter')) return false;
             const channelJid = String(cs.channelJid);
-            const id = String(cs.id || (cs.serverId ? `CS_${cs.serverId}` : '')).trim();
+            const realStanzaId = String(cs.id || '').trim();
+            const serverId = String(cs.serverId || '').trim();
+            const id = realStanzaId || (serverId ? `CS_${serverId}` : '');
             if (!id) return false;
             const rawTs = Number(cs.messageTimestamp || 0);
             const tsMs = rawTs > 1e12 ? rawTs : (rawTs > 0 ? rawTs * 1000 : Date.now());
@@ -4110,7 +4148,8 @@ function attachChatUI(app, deps) {
                     id,
                     fromMe: false,
                     participant: channelJid,
-                    ...(cs.serverId ? { server_id: String(cs.serverId) } : {}),
+                    ...(serverId ? { server_id: serverId } : {}),
+                    ...(realStanzaId ? { stanza_id: realStanzaId } : {}),
                 },
                 message: msg,
                 messageTimestamp: Math.floor(tsMs / 1000),
@@ -4125,6 +4164,225 @@ function attachChatUI(app, deps) {
         } catch (_) {
             return false;
         }
+    }
+
+    function genNewsletterStanzaId(sock) {
+        try {
+            if (typeof generateMessageIDV2 === 'function') {
+                return generateMessageIDV2(sock?.authState?.creds?.me?.id || sock?.user?.id);
+            }
+        } catch (_) {}
+        return '3EB0' + crypto.randomBytes(9).toString('hex').toUpperCase();
+    }
+
+    async function resolveChannelStatusIds(channelJid, itemId, { refresh = false } = {}) {
+        const lookup = () => {
+            const raw = store?.messages?.get('channel_status@broadcast')?.get(itemId)
+                || chatStore.getRaw?.('channel_status@broadcast', itemId);
+            let serverId = String(raw?.key?.server_id || '').trim();
+            if (!serverId) {
+                const m = /^CS_(\d+)$/.exec(String(itemId || ''));
+                if (m) serverId = m[1];
+            }
+            const rawStanzaId = String(raw?.key?.stanza_id || '').trim();
+            const stanzaId = rawStanzaId || (itemId && !String(itemId).startsWith('CS_') ? String(itemId) : '');
+            return { raw, serverId, stanzaId };
+        };
+        let found = lookup();
+        if (!found.serverId && refresh) {
+            await fetchOneChannelStatus(channelJid, { force: true }).catch(() => {});
+            found = lookup();
+        }
+        return found;
+    }
+
+    async function sendChannelStatusViewReceipts(sock, channelJid, targetItems = []) {
+        if (!sock || !channelJid || !targetItems.length) return { viewSent: false, readSelfSent: false };
+        const serverIds = [];
+        const readSelfIds = [];
+        for (const item of targetItems) {
+            const { serverId, stanzaId } = await resolveChannelStatusIds(channelJid, item.id, { refresh: false });
+            if (serverId && /^\d+$/.test(serverId) && !serverIds.includes(serverId)) serverIds.push(serverId);
+            const readId = stanzaId || serverId;
+            if (readId && !readSelfIds.includes(readId)) readSelfIds.push(readId);
+        }
+        if (!serverIds.length && targetItems.length) {
+            await fetchOneChannelStatus(channelJid, { force: true }).catch(() => {});
+            for (const item of targetItems) {
+                const { serverId, stanzaId } = await resolveChannelStatusIds(channelJid, item.id, { refresh: false });
+                if (serverId && /^\d+$/.test(serverId) && !serverIds.includes(serverId)) serverIds.push(serverId);
+                const readId = stanzaId || serverId;
+                if (readId && !readSelfIds.includes(readId)) readSelfIds.push(readId);
+            }
+        }
+
+        let viewSent = false;
+        let readSelfSent = false;
+
+        // 1) Official WhatsApp newsletter view-count receipt (increments owner's view count):
+        //    <receipt to="...@newsletter" type="view" id="..."><list><item server_id="..."/></list></receipt>
+        if (serverIds.length) {
+            const buildViewNode = (withStatusClass) => ({
+                tag: 'receipt',
+                attrs: {
+                    ...(withStatusClass ? { class: 'status' } : {}),
+                    to: channelJid,
+                    type: 'view',
+                    id: genNewsletterStanzaId(sock),
+                },
+                content: [{
+                    tag: 'list',
+                    attrs: {},
+                    content: serverIds.map((sid) => ({
+                        tag: 'item',
+                        attrs: { server_id: String(sid) },
+                    })),
+                }],
+            });
+            if (typeof sock.query === 'function') {
+                try {
+                    const ack1 = await withTimeout(sock.query(buildViewNode(false), 4500), 5000);
+                    if (!ack1?.attrs?.error) {
+                        viewSent = true;
+                    } else {
+                        log(`[ WEB ] Channel status view receipt rejected (${ack1.attrs.error}), retrying with class=status`, 'yellow');
+                        const ack2 = await withTimeout(sock.query(buildViewNode(true), 4500), 5000);
+                        if (!ack2?.attrs?.error) viewSent = true;
+                        else log(`[ WEB ] Channel status class=status view receipt rejected (${ack2.attrs.error})`, 'yellow');
+                    }
+                } catch (err) {
+                    if (typeof sock.sendNode === 'function') {
+                        try {
+                            await sock.sendNode(buildViewNode(false));
+                            viewSent = true;
+                        } catch (_) {}
+                    } else {
+                        log(`[ WEB ] Channel status view receipt error: ${err?.message || err}`, 'yellow');
+                    }
+                }
+            } else if (typeof sock.sendNode === 'function') {
+                await sock.sendNode(buildViewNode(false));
+                viewSent = true;
+            } else if (typeof sock.newsletterSendStatusViewReceipt === 'function') {
+                const last = targetItems[targetItems.length - 1];
+                const lastSid = Number(serverIds[serverIds.length - 1]);
+                if (last && Number.isFinite(lastSid) && lastSid > 0) {
+                    await sock.newsletterSendStatusViewReceipt(channelJid, readSelfIds[readSelfIds.length - 1] || last.id, lastSid);
+                    viewSent = true;
+                }
+            }
+        }
+
+        // 2) Linked-device read-self receipt so WhatsApp Web & Primary Phone clear the green ring too!
+        if (readSelfIds.length) {
+            const buildReadSelfNode = (withStatusClass) => ({
+                tag: 'receipt',
+                attrs: {
+                    ...(withStatusClass ? { class: 'status' } : {}),
+                    to: channelJid,
+                    type: 'read-self',
+                    id: readSelfIds[0],
+                    t: String(Math.floor(Date.now() / 1000)),
+                },
+                ...(readSelfIds.length > 1 ? {
+                    content: [{
+                        tag: 'list',
+                        attrs: {},
+                        content: readSelfIds.slice(1).map((rid) => ({
+                            tag: 'item',
+                            attrs: { id: rid },
+                        })),
+                    }],
+                } : {}),
+            });
+            if (typeof sock.query === 'function') {
+                try {
+                    const rack1 = await withTimeout(sock.query(buildReadSelfNode(true), 4500), 5000);
+                    if (!rack1?.attrs?.error) {
+                        readSelfSent = true;
+                    } else {
+                        const rack2 = await withTimeout(sock.query(buildReadSelfNode(false), 4500), 5000);
+                        if (!rack2?.attrs?.error) readSelfSent = true;
+                    }
+                } catch (_) {
+                    if (typeof sock.sendReceipt === 'function') {
+                        try {
+                            await sock.sendReceipt(channelJid, undefined, readSelfIds, 'read-self', 'status');
+                            readSelfSent = true;
+                        } catch (_) {}
+                    } else if (typeof sock.sendNode === 'function') {
+                        try {
+                            await sock.sendNode(buildReadSelfNode(true));
+                            readSelfSent = true;
+                        } catch (_) {}
+                    }
+                }
+            } else if (typeof sock.sendReceipt === 'function') {
+                await sock.sendReceipt(channelJid, undefined, readSelfIds, 'read-self', 'status');
+                readSelfSent = true;
+            } else if (typeof sock.sendNode === 'function') {
+                await sock.sendNode(buildReadSelfNode(true));
+                readSelfSent = true;
+            }
+        }
+
+        return { viewSent, readSelfSent, serverIds, readSelfIds };
+    }
+
+    async function sendChannelStatusReaction(sock, channelJid, serverId, reactionText) {
+        const cleanCode = String(reactionText || '').trim();
+        const buildNode = (tag) => ({
+            tag,
+            attrs: {
+                to: channelJid,
+                ...(cleanCode ? {} : { edit: '7' }),
+                type: 'reaction',
+                server_id: String(serverId),
+                id: genNewsletterStanzaId(sock),
+            },
+            content: [{
+                tag: 'reaction',
+                attrs: cleanCode ? { code: cleanCode } : {},
+            }],
+        });
+
+        // Preferred path: send directly via sock.query with a proper WA message stanza ID (3EB0...)
+        // and inspect <ack error="..."> (JuneX-baileys channelStatus.reactChannelStatus wrongly used
+        // generateMessageTag() IQ tags causing 479 smax-invalid and silently ignored <ack error>).
+        if (typeof sock.query === 'function') {
+            let lastErrCode = null;
+            let lastErr = null;
+            for (const tag of ['message', 'status']) {
+                try {
+                    const ack = await withTimeout(sock.query(buildNode(tag), 8000), 9000);
+                    if (ack?.attrs?.error) {
+                        lastErrCode = String(ack.attrs.error);
+                        log(`[ WEB ] Channel status reaction via <${tag}> rejected by WhatsApp (error=${lastErrCode})`, 'yellow');
+                        continue;
+                    }
+                    return { ok: true, tag };
+                } catch (err) {
+                    lastErr = err;
+                    const code = err?.output?.statusCode || err?.data?.attrs?.error || err?.statusCode || '';
+                    log(`[ WEB ] Channel status reaction via <${tag}> failed (${code || err?.message || err})`, 'yellow');
+                }
+            }
+            const errMsg = lastErrCode
+                ? `WhatsApp rejected reaction (code ${lastErrCode})`
+                : (lastErr?.message || 'WhatsApp rejected channel status reaction');
+            const outErr = new Error(errMsg);
+            outErr.statusCode = 502;
+            throw outErr;
+        }
+        if (typeof sock.newsletterReactMessage === 'function') {
+            await sock.newsletterReactMessage(channelJid, String(serverId), cleanCode || undefined);
+            return { ok: true, tag: 'newsletterReactMessage' };
+        }
+        if (typeof sock.newsletterReactStatus === 'function') {
+            await sock.newsletterReactStatus(channelJid, String(serverId), cleanCode || null);
+            return { ok: true, tag: 'newsletterReactStatus' };
+        }
+        throw new Error('Socket does not support channel reactions');
     }
 
     async function fetchOneChannelStatus(jid, { force = false } = {}) {
@@ -5142,20 +5400,26 @@ function attachChatUI(app, deps) {
         const since = Date.now() - STATUS_WINDOW_MS;
         if (sender.endsWith('@newsletter')) {
             const items = chatStore.channelStatusItems?.(sender, since) || [];
-            chatStore.setRead('chstatus:' + sender, Date.now());
+            const idx = viewedId ? items.findIndex((i) => i.id === viewedId) : -1;
+            const targetItems = idx >= 0 ? items.slice(0, idx + 1) : items;
+            const isLast = !viewedId || idx < 0 || idx >= items.length - 1;
+            const prevRead = chatStore.getRead('chstatus:' + sender) || 0;
+            const nextRead = isLast ? Date.now() : Math.max(prevRead, Number(items[idx]?.ts || 0));
+            chatStore.setRead('chstatus:' + sender, nextRead);
+            let receiptRes = { viewSent: false, readSelfSent: false };
             try {
                 const sock = getSock();
-                if (sock && typeof sock.newsletterSendStatusViewReceipt === 'function') {
-                    const target = viewedId ? items.find((i) => i.id === viewedId) : items[items.length - 1];
-                    const raw = target && (store?.messages?.get('channel_status@broadcast')?.get(target.id) || chatStore.getRaw?.('channel_status@broadcast', target.id));
-                    const sid = Number(raw?.key?.server_id);
-                    if (target && Number.isFinite(sid) && sid > 0) {
-                        await sock.newsletterSendStatusViewReceipt(sender, target.id, sid);
-                    }
+                if (sock && isSockOnline() && targetItems.length) {
+                    receiptRes = await sendChannelStatusViewReceipts(sock, sender, targetItems);
                 }
             } catch (_) {}
             emitEvent('updates', { sender, channelStatusViewed: true });
-            return res.json({ ok: true, viewed: items.length });
+            return res.json({
+                ok: true,
+                viewed: targetItems.length,
+                viewSent: Boolean(receiptRes.viewSent),
+                readSelfSent: Boolean(receiptRes.readSelfSent),
+            });
         }
         const related = relatedStatusJids(sender, since);
         const canon = canonicalChat(sender) || sender;
@@ -5247,20 +5511,22 @@ function attachChatUI(app, deps) {
             return res.status(503).json({ ok: false, error: 'WhatsApp is offline' });
         }
         if (sender.endsWith('@newsletter')) {
-            const rawCh = store?.messages?.get('channel_status@broadcast')?.get(id) || chatStore.getRaw?.('channel_status@broadcast', id);
-            const serverId = String(rawCh?.key?.server_id || '');
+            const { serverId } = await resolveChannelStatusIds(sender, id, { refresh: true });
+            if (!serverId) {
+                return res.status(400).json({ ok: false, error: 'Channel status server ID unavailable' });
+            }
             const isLikeAction = typeof like === 'boolean';
-            const reactionText = isLikeAction ? (like ? '💚' : '') : String(emoji || '').trim().slice(0, 16);
+            // WhatsApp Channels default to BASIC reaction allowlist (👍 ❤️ 😂 😮 😢 🙏);
+            // use ❤️ instead of 💚 so channel status likes are accepted on every channel.
+            const reactionText = isLikeAction ? (like ? '❤️' : '') : String(emoji || '').trim().slice(0, 16);
             try {
-                if (serverId && typeof sock.newsletterReactStatus === 'function') {
-                    await sock.newsletterReactStatus(sender, serverId, reactionText || null);
-                }
+                await sendChannelStatusReaction(sock, sender, serverId, reactionText);
                 const prevMeta = chatStore.getMsgMeta('channel_status@broadcast', id) || {};
                 const nextLiked = isLikeAction
                     ? Boolean(like)
-                    : (reactionText === '💚' || reactionText === '❤️' ? true : Boolean(prevMeta.statusLiked));
+                    : (reactionText === '❤️' || reactionText === '💚' ? true : Boolean(prevMeta.statusLiked));
                 const nextReaction = isLikeAction
-                    ? (like ? '💚' : '')
+                    ? (like ? '❤️' : '')
                     : reactionText;
                 chatStore.setMsgMeta('channel_status@broadcast', id, {
                     statusLiked: nextLiked,
@@ -5269,7 +5535,11 @@ function attachChatUI(app, deps) {
                 emitEvent('updates', { sender, channelStatusReacted: id });
                 return res.json({ ok: true, id, liked: nextLiked, myReaction: nextReaction });
             } catch (err) {
-                return res.status(500).json({ ok: false, error: err?.message || 'Failed to react to channel status' });
+                const code = Number(err?.statusCode) || 500;
+                return res.status(code >= 400 && code < 600 ? code : 500).json({
+                    ok: false,
+                    error: err?.message || 'Failed to react to channel status',
+                });
             }
         }
         const { raw, indexed } = findRawStatusMessage(id, sender);

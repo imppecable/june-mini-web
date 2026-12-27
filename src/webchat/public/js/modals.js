@@ -415,6 +415,7 @@ function svRenderFooter(item) {
     reshareBtn.setAttribute('aria-label', tip);
   }
   document.querySelectorAll('#sv-react-tray .sv-rx-btn').forEach((btn) => {
+    btn.hidden = isChStatus ? btn.dataset.chBasic !== '1' : btn.dataset.chOnly === '1';
     btn.classList.toggle('picked', Boolean(item.myReaction && btn.dataset.emoji === item.myReaction));
   });
   svSyncReplyInputUi();
@@ -494,7 +495,7 @@ async function svToggleLike() {
   likeBtn.classList.remove('pop');
   void likeBtn.offsetWidth;
   likeBtn.classList.add('pop');
-  if (nextLiked) svSpawnBurst('💚');
+  if (nextLiked) svSpawnBurst(item.isChannelStatus ? '❤️' : '💚');
   try {
     await postJson('/api/updates/react', {
       sender: svSender,

@@ -3540,8 +3540,12 @@ test('18. Subscribed empty Channels (xwa2_newsletter_subscribed) + Channel Statu
         const tuesdayS = nowS - 3 * 86400; // newer than Test401's Monday post
         const mondayS = nowS - 4 * 86400;
 
-        // Mock w:mex xwa2_newsletter_subscribed (query_id 6388546374527196) returning Test 400 (0 feed posts!)
+        // Mock w:mex xwa2_newsletter_subscribed (query_id 6388546374527196) + reaction/view/read-self ACKs
+        const queryStanzas = [];
+        let reactMode = 'ok'; // 'ok' | 'fallback_status' | 'reject_all'
+        const origQuery = sock.query;
         sock.query = async (stanza) => {
+            queryStanzas.push(stanza);
             const qNode = Array.isArray(stanza?.content) ? stanza.content[0] : null;
             if (stanza?.attrs?.xmlns === 'w:mex' && qNode?.attrs?.query_id === '6388546374527196') {
                 return {
@@ -3570,6 +3574,19 @@ test('18. Subscribed empty Channels (xwa2_newsletter_subscribed) + Channel Statu
                     }],
                 };
             }
+            if ((stanza?.tag === 'message' || stanza?.tag === 'status') && stanza?.attrs?.type === 'reaction') {
+                if (reactMode === 'reject_all') {
+                    return { tag: 'ack', attrs: { class: stanza.tag, id: stanza.attrs.id, error: '479' } };
+                }
+                if (reactMode === 'fallback_status' && stanza.tag === 'message') {
+                    return { tag: 'ack', attrs: { class: 'message', id: stanza.attrs.id, error: '479' } };
+                }
+                return { tag: 'ack', attrs: { class: stanza.tag, id: stanza.attrs.id } };
+            }
+            if (stanza?.tag === 'receipt') {
+                return { tag: 'ack', attrs: { class: 'receipt', id: stanza.attrs.id } };
+            }
+            if (typeof origQuery === 'function') return origQuery(stanza);
             return { tag: 'iq', attrs: { type: 'result' }, content: [] };
         };
 
@@ -3593,15 +3610,6 @@ test('18. Subscribed empty Channels (xwa2_newsletter_subscribed) + Channel Statu
                     },
                 }],
             };
-        };
-
-        const chReactCalls = [];
-        sock.newsletterReactStatus = async (jid, serverId, reaction) => {
-            chReactCalls.push({ jid, serverId, reaction });
-        };
-        const chViewCalls = [];
-        sock.newsletterSendStatusViewReceipt = async (jid, id, sortId) => {
-            chViewCalls.push({ jid, id, sortId });
         };
 
         sock.ev.emit('connection.update', { connection: 'open' });
@@ -3660,7 +3668,8 @@ test('18. Subscribed empty Channels (xwa2_newsletter_subscribed) + Channel Statu
         assert.equal(stRes.json.items[0].mediaJid, 'channel_status@broadcast');
         assert.equal(stRes.json.items[1].text, 'Second live channel status!');
 
-        // 4) Reacting to a channel status invokes sock.newsletterReactStatus with serverId
+        // 4a) Liking a channel status sends real WA message stanza ID (not IQ tag) + BASIC-safe '❤️'
+        queryStanzas.length = 0;
         const rxRes = await reqJson(base, '/api/updates/react', {
             method: 'POST',
             cookie,
@@ -3668,25 +3677,87 @@ test('18. Subscribed empty Channels (xwa2_newsletter_subscribed) + Channel Statu
         });
         assert.equal(rxRes.status, 200);
         assert.equal(rxRes.json.liked, true);
-        assert.equal(chReactCalls.length, 1);
-        assert.equal(chReactCalls[0].jid, test400Jid);
-        assert.equal(chReactCalls[0].serverId, '137');
-        assert.equal(chReactCalls[0].reaction, '💚');
+        assert.equal(rxRes.json.myReaction, '❤️');
+        const rxNode = queryStanzas.find((n) => n.tag === 'message' && n.attrs?.type === 'reaction');
+        assert.ok(rxNode, 'Sent newsletter reaction stanza via sock.query');
+        assert.equal(rxNode.attrs.to, test400Jid);
+        assert.equal(rxNode.attrs.server_id, '137');
+        assert.ok(!/^\d+\.\d+-\d+$/.test(rxNode.attrs.id), 'Reaction id is a real WA stanza ID, not an IQ tag');
+        assert.equal(rxNode.content?.[0]?.attrs?.code, '❤️');
 
-        // 5) Viewing clears the green ring (statusUnread -> 0) and sends view receipt
+        // 4b) If WhatsApp rejects <message type="reaction"> with error 479, fallback tries <status type="reaction">
+        queryStanzas.length = 0;
+        reactMode = 'fallback_status';
+        const rxFallback = await reqJson(base, '/api/updates/react', {
+            method: 'POST',
+            cookie,
+            body: { sender: test400Jid, id: 'CH_ST_2', emoji: '😂' },
+        });
+        assert.equal(rxFallback.status, 200);
+        assert.equal(rxFallback.json.myReaction, '😂');
+        assert.ok(queryStanzas.some((n) => n.tag === 'message' && n.attrs?.type === 'reaction'));
+        assert.ok(queryStanzas.some((n) => n.tag === 'status' && n.attrs?.type === 'reaction' && n.content?.[0]?.attrs?.code === '😂'));
+
+        // 4c) If WhatsApp rejects both <message> and <status>, endpoint returns 502 (never fakes success)
+        reactMode = 'reject_all';
+        const rxFail = await reqJson(base, '/api/updates/react', {
+            method: 'POST',
+            cookie,
+            body: { sender: test400Jid, id: 'CH_ST_2', emoji: '👍' },
+        });
+        assert.equal(rxFail.status, 502);
+        reactMode = 'ok';
+
+        // 5) Viewing sends BOTH newsletter view-count receipt (<list><item server_id="..."/></list>)
+        //    AND linked-device read-self receipt (class="status"), and clears June Web's green ring
+        queryStanzas.length = 0;
         const viewRes = await reqJson(base, '/api/updates/viewed', {
             method: 'POST',
             cookie,
             body: { sender: test400Jid, id: 'CH_ST_2' },
         });
         assert.equal(viewRes.status, 200);
-        assert.equal(chViewCalls.length, 1);
-        assert.equal(chViewCalls[0].sortId, 137);
+        assert.equal(viewRes.json.viewSent, true);
+        assert.equal(viewRes.json.readSelfSent, true);
+        const viewReceipt = queryStanzas.find((n) => n.tag === 'receipt' && n.attrs?.type === 'view');
+        assert.ok(viewReceipt, 'Sent WhatsApp newsletter view receipt');
+        assert.equal(viewReceipt.attrs.to, test400Jid);
+        const viewServerIds = (viewReceipt.content?.[0]?.content || []).map((it) => it.attrs?.server_id);
+        assert.deepEqual(viewServerIds, ['136', '137'], 'View receipt lists all viewed server_ids in <list><item/></list>');
+        const readSelfReceipt = queryStanzas.find((n) => n.tag === 'receipt' && n.attrs?.type === 'read-self');
+        assert.ok(readSelfReceipt, 'Sent cross-device read-self receipt to clear WhatsApp Web green ring');
+        assert.equal(readSelfReceipt.attrs.to, test400Jid);
+        assert.equal(readSelfReceipt.attrs.class, 'status');
 
         const upd2 = await reqJson(base, '/api/updates', { cookie });
         const c400After = (upd2.json.channels || []).find((c) => c.jid === test400Jid);
         assert.equal(c400After.statusCount, 2);
         assert.equal(c400After.statusUnread, 0, 'Channel status green ring clears after viewing');
+
+        // 6) Incoming read-self receipt from WhatsApp Web / Primary Phone clears a new channel status green ring too
+        sock.ev.emit('newsletter.status', {
+            id: 'CH_ST_3',
+            channelJid: test400Jid,
+            type: 'text',
+            serverId: '138',
+            messageTimestamp: nowS + 10,
+            text: 'Third channel status!',
+            message: { extendedTextMessage: { text: 'Third channel status!' } },
+        });
+        const upd3 = await reqJson(base, '/api/updates', { cookie });
+        assert.equal((upd3.json.channels || []).find((c) => c.jid === test400Jid)?.statusUnread, 1);
+        sock.ws.emit('CB:receipt', {
+            tag: 'receipt',
+            attrs: {
+                from: test400Jid,
+                type: 'read-self',
+                class: 'status',
+                id: 'CH_ST_3',
+                t: String(nowS + 15),
+            },
+        });
+        const upd4 = await reqJson(base, '/api/updates', { cookie });
+        assert.equal((upd4.json.channels || []).find((c) => c.jid === test400Jid)?.statusUnread, 0, 'WA Web read-self clears June Web green ring');
     } finally {
         await srv.stop().catch(() => {});
         fs.rmSync(dataDir, { recursive: true, force: true });

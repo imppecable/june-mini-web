@@ -602,11 +602,13 @@
   <div id="sv-footer">
     <div id="sv-caption"></div>
     <div id="sv-react-tray" hidden role="toolbar" aria-label="Quick reactions">
-      <button type="button" class="sv-rx-btn" data-emoji="😂" aria-label="Laugh">😂</button>
-      <button type="button" class="sv-rx-btn" data-emoji="😮" aria-label="Surprised">😮</button>
+      <button type="button" class="sv-rx-btn" data-emoji="👍" data-ch-basic="1" data-ch-only="1" hidden aria-label="Like">👍</button>
+      <button type="button" class="sv-rx-btn" data-emoji="❤️" data-ch-basic="1" data-ch-only="1" hidden aria-label="Heart">❤️</button>
+      <button type="button" class="sv-rx-btn" data-emoji="😂" data-ch-basic="1" aria-label="Laugh">😂</button>
+      <button type="button" class="sv-rx-btn" data-emoji="😮" data-ch-basic="1" aria-label="Surprised">😮</button>
       <button type="button" class="sv-rx-btn" data-emoji="😍" aria-label="Love">😍</button>
-      <button type="button" class="sv-rx-btn" data-emoji="😢" aria-label="Sad">😢</button>
-      <button type="button" class="sv-rx-btn" data-emoji="🙏" aria-label="Thanks">🙏</button>
+      <button type="button" class="sv-rx-btn" data-emoji="😢" data-ch-basic="1" aria-label="Sad">😢</button>
+      <button type="button" class="sv-rx-btn" data-emoji="🙏" data-ch-basic="1" aria-label="Thanks">🙏</button>
       <button type="button" class="sv-rx-btn" data-emoji="👏" aria-label="Clap">👏</button>
       <button type="button" class="sv-rx-btn" data-emoji="🎉" aria-label="Celebrate">🎉</button>
       <button type="button" class="sv-rx-btn" data-emoji="💯" aria-label="100">💯</button>
@@ -617,10 +619,10 @@
         <div id="sv-quick-inline">
           <button type="button" class="sv-inline-rx" data-emoji="😂" title="Quick reply 😂" aria-label="Quick reply 😂">😂</button>
           <button type="button" class="sv-inline-rx" data-emoji="😢" title="Quick reply 😢" aria-label="Quick reply 😢">😢</button>
-          <button type="button" id="sv-react-toggle" class="sv-pill-icon" title="React to status" aria-label="React to status" data-icon="emoji"></button>
         </div>
         <button type="button" id="sv-reply-send" class="sv-send-btn" hidden title="Send reply" aria-label="Send reply" data-icon="send"></button>
       </div>
+      <button type="button" id="sv-react-toggle" class="sv-circle-btn" title="React to status" aria-label="React to status" data-icon="emoji"></button>
       <button type="button" id="sv-reshare-btn" class="sv-circle-btn" hidden title="Reshare to your status" aria-label="Reshare to your status" data-icon="reshare"></button>
       <button type="button" id="sv-like-btn" class="sv-circle-btn" title="Like status" aria-label="Like status" data-icon="heart"></button>
     </div>
