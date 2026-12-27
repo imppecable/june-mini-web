@@ -431,6 +431,7 @@ function createVoipBridge(opts = {}) {
         canonicalChat = (j) => String(j || ''),
         displayNameFor = (j) => String(j || ''),
         onIncoming = () => {},
+        onCallActive = () => {},
         onCallEnded = () => {},
         onEndedElsewhere = () => {},
         onMissed = () => {},
@@ -658,11 +659,22 @@ function createVoipBridge(opts = {}) {
         videoInput.push(Buffer.from(buf));
     }
 
+    function resolveCallerName(peerJid, notifyName) {
+        const saved = String(displayNameFor(peerJid) || '').trim();
+        const rawUser = String(peerJid || '').split('@')[0].replace(/\D/g, '');
+        const savedDigits = saved.replace(/\D/g, '');
+        const isSavedJustNumber = !saved || (rawUser && savedDigits === rawUser && /^[+\d\s\-()]+$/.test(saved));
+        if (saved && !isSavedJustNumber) return saved;
+        const notify = String(notifyName || '').trim();
+        if (notify && /[a-zA-Z0-9\p{L}]/u.test(notify)) return notify;
+        return saved || notify || String(peerJid || '').split('@')[0];
+    }
+
     function snapshotState() {
         const ringList = [...ringing.values()].map((r) => ({
             id: r.id,
             peerJid: r.peerJid,
-            name: r.name || displayNameFor(r.peerJid),
+            name: resolveCallerName(r.peerJid, r.notify || r.name),
             isVideo: !!r.isVideo,
             isGroup: !!r.isGroup,
             groupJid: r.groupJid || null,
@@ -672,7 +684,7 @@ function createVoipBridge(opts = {}) {
             ? {
                 id: active.id,
                 peerJid: active.peerJid,
-                name: active.name || displayNameFor(active.peerJid),
+                name: resolveCallerName(active.peerJid, active.notify || active.name),
                 direction: active.direction,
                 isVideo: !!active.isVideo,
                 isGroup: !!active.isGroup,
@@ -724,13 +736,15 @@ function createVoipBridge(opts = {}) {
             call,
             id: call.id,
             peerJid,
-            name: meta.name || displayNameFor(peerJid),
+            name: resolveCallerName(peerJid, meta.notify || meta.name),
+            notify: meta.notify || null,
             direction: meta.direction,
             isVideo: !!meta.isVideo,
             isGroup: !!meta.isGroup,
             status: call.status || (meta.direction === 'outgoing' ? 'offering' : 'connecting'),
             startedAt: meta.ts || Date.now(),
             activeSinceMs: null,
+            notifiedActive: false,
             muted: false,
             videoEnabled: !!meta.isVideo,
             peerVideo: meta.isVideo ? 'enabled' : 'disabled',
@@ -741,6 +755,25 @@ function createVoipBridge(opts = {}) {
             finalized: false,
         };
         active = rec;
+
+        const markActive = () => {
+            if (active !== rec || rec.finalized) return;
+            if (!rec.activeSinceMs) rec.activeSinceMs = Date.now();
+            attachRemoteStreams();
+            if (!rec.notifiedActive) {
+                rec.notifiedActive = true;
+                try {
+                    onCallActive({
+                        callId: rec.id,
+                        peerJid: rec.peerJid,
+                        direction: rec.direction,
+                        isVideo: rec.isVideo,
+                        isGroup: rec.isGroup,
+                        ts: rec.startedAt,
+                    });
+                } catch (_) {}
+            }
+        };
 
         if (audioPlayer && typeof call.subscribe === 'function') {
             rec.audioSub = call.subscribe(audioPlayer);
@@ -779,11 +812,10 @@ function createVoipBridge(opts = {}) {
             const nextStatus = typeof newState === 'string' ? newState : newState?.status;
             rec.status = nextStatus || call.status;
             if (rec.status === 'active' || rec.status === mods?.CallStatus?.Active) {
-                if (!rec.activeSinceMs) rec.activeSinceMs = Date.now();
-                attachRemoteStreams();
+                markActive();
             }
             if (rec.status === 'ended' || rec.status === mods?.CallStatus?.Ended) {
-                finalizeActiveCall(rec, newState?.reason || call.state?.reason || 'ended');
+                finalizeActiveCall(rec, newState?.reason || newState?.endReason || call.state?.reason || 'ended');
                 return;
             }
             emitState();
@@ -814,9 +846,9 @@ function createVoipBridge(opts = {}) {
         });
 
         if (rec.status === 'active' || rec.status === mods?.CallStatus?.Active) {
-            rec.activeSinceMs = Date.now();
-            attachRemoteStreams();
+            markActive();
         }
+        try { call.refresh?.(); } catch (_) {}
         emitState();
         return rec;
     }
@@ -888,7 +920,8 @@ function createVoipBridge(opts = {}) {
                     peerJid,
                     rawFrom: wire.from,
                     caller: action.call_creator,
-                    name: wire.notify || displayNameFor(peerJid),
+                    notify: wire.notify || null,
+                    name: resolveCallerName(peerJid, wire.notify),
                     isVideo: Boolean(action.is_video),
                     isGroup,
                     groupJid,
@@ -1020,9 +1053,15 @@ function createVoipBridge(opts = {}) {
             };
             onSockCallEv = (events) => {
                 for (const ev of events || []) {
-                    if (ev?.status === 'ringing' && active && active.id === ev.id) {
+                    if (
+                        ev?.status === 'ringing' &&
+                        active &&
+                        active.id === ev.id &&
+                        active.direction === 'outgoing' &&
+                        (active.status === 'offering' || active.status === mods?.CallStatus?.Offering)
+                    ) {
                         try { active.call.ringing?.(); } catch (_) {}
-                        active.status = 'ringing';
+                        active.status = active.call.status || 'ringing';
                         emitState();
                     }
                 }
@@ -1064,10 +1103,10 @@ function createVoipBridge(opts = {}) {
                 kind: entry.isGroup ? 'group' : 'direct',
                 video: !!video,
             });
-            call.refresh?.();
             bindActiveCall(call, {
                 peerJid: entry.peerJid,
                 name: entry.name,
+                notify: entry.notify,
                 direction: 'incoming',
                 isVideo: !!video,
                 isGroup: entry.isGroup,

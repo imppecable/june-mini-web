@@ -2290,13 +2290,14 @@ function formatCallDuration(secs) {
 function renderCallLogCard(m) {
   const cl = m.callLog || {};
   const ringing = cl.outcome === 'ringing';
+  const inCall = cl.outcome === 'in_call';
   const isVideo = !!cl.isVideo;
   const outgoing = cl.direction === 'outgoing' || !!m.fromMe;
   // On WhatsApp (Web & Mobile), ONLY incoming missed calls use the red missed styling/title;
   // outgoing unanswered/declined calls render as neutral "Voice call / No answer" or "Video call / No answer".
   const isIncomingMissed = !outgoing && !!cl.missed;
-  const card = el('div', 'call-log-card' + (isIncomingMissed ? ' is-missed' : '') + (ringing ? ' is-ringing' : ''));
-  const ico = el('div', 'call-card-ico' + (isIncomingMissed ? ' is-missed' : '') + (ringing ? ' is-ringing' : ''));
+  const card = el('div', 'call-log-card' + (isIncomingMissed ? ' is-missed' : '') + (ringing || inCall ? ' is-ringing' : ''));
+  const ico = el('div', 'call-card-ico' + (isIncomingMissed ? ' is-missed' : '') + (ringing || inCall ? ' is-ringing' : ''));
   const icoKey = isIncomingMissed
     ? (isVideo ? 'callMissedVideo' : 'callMissed')
     : (isVideo ? (outgoing ? 'callVideoOutgoing' : 'callVideoIncoming') : (outgoing ? 'callOutgoing' : 'callIncoming'));
@@ -2310,7 +2311,9 @@ function renderCallLogCard(m) {
   col.appendChild(el('div', 'call-card-title', title));
 
   let sub = '';
-  if (ringing) {
+  if (inCall) {
+    sub = 'In call';
+  } else if (ringing) {
     sub = 'Ringing';
   } else if (cl.durationSecs > 0) {
     sub = formatCallDuration(cl.durationSecs);
@@ -2331,7 +2334,7 @@ function renderCallLogCard(m) {
   subRow.appendChild(el('span', 'call-card-time', fmtTime(m.ts)));
   col.appendChild(subRow);
   card.append(ico, col);
-  if (!ringing && !cl.isGroup && state.currentJid && !state.currentIsGroup && !state.currentIsChannel) {
+  if (!ringing && !inCall && !cl.isGroup && state.currentJid && !state.currentIsGroup && !state.currentIsChannel) {
     card.classList.add('is-callable');
     card.title = isVideo ? 'Click to start video call' : 'Click to start voice call';
     card.addEventListener('click', (ev) => {

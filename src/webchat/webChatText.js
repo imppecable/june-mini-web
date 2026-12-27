@@ -718,6 +718,9 @@ function messageText(msg, opts) {
         const info = callLogInfoOf(msg, inner);
         if (info) {
             const kind = info.isVideo ? 'video' : 'voice';
+            if (info.outcome === 'in_call') {
+                return `📞 ${info.isVideo ? 'Video' : 'Voice'} call · In call`;
+            }
             if (info.outcome === 'ringing') {
                 return `📞 ${info.isVideo ? 'Video' : 'Voice'} call · Ringing`;
             }
@@ -1072,6 +1075,8 @@ function callLogInfoOf(msg, innerOpt, fallbackText) {
             outcome = 'declined';
         } else if (rawOut === 5 || rawOut === 'ONGOING') {
             outcome = 'ringing';
+        } else if (rawOut === 8 || rawOut === 'IN_CALL') {
+            outcome = 'in_call';
         } else if (rawOut === 1 || rawOut === 'MISSED' || rawOut === 6 || rawOut === 'SILENCED_BY_DND' || rawOut === 7 || rawOut === 'SILENCED_UNKNOWN_CALLER' || rawOut == null) {
             outcome = 'missed';
         }
@@ -1113,6 +1118,9 @@ function callLogInfoOf(msg, innerOpt, fallbackText) {
         }
         if (lower.includes('unanswered') || lower.includes('no answer')) {
             return { isVideo, isGroup: groupHint, outcome: 'no answer', direction: 'outgoing', durationSecs: 0, missed: true };
+        }
+        if (lower.includes('in call')) {
+            return { isVideo, isGroup: groupHint, outcome: 'in_call', direction: msg?.fromMe ? 'outgoing' : 'incoming', durationSecs: 0, missed: false };
         }
         if (lower.includes('ringing')) {
             return { isVideo, isGroup: groupHint, outcome: 'ringing', direction: msg?.fromMe ? 'outgoing' : 'incoming', durationSecs: 0, missed: false };

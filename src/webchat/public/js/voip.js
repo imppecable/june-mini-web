@@ -25,6 +25,7 @@ const MIC_CHUNK_SAMPLES = 960; // 60 ms at 16 kHz (matches MLow/Opus frame size)
 let callbacks = {
   onOpenChat: () => {},
   onRefreshCalls: () => {},
+  onRefreshChats: () => {},
   onRefreshMessages: () => {},
 };
 
@@ -911,6 +912,7 @@ function showVideoUpgradePrompt() {
 export function applyVoipState(next) {
   if (!next || typeof next !== 'object') return;
   const prevActiveId = voipState.active?.id || null;
+  const prevActiveStatus = voipState.active?.status || null;
   voipState = {
     available: Boolean(next.available),
     reason: next.reason || null,
@@ -919,16 +921,20 @@ export function applyVoipState(next) {
     active: next.active || null,
   };
   const nowActiveId = voipState.active?.id || null;
+  const nowActiveStatus = voipState.active?.status || null;
 
   renderIncomingPopup();
   renderActiveDock();
   syncChatHeaderCallButtons();
 
-  // Refresh Calls tab & open chat bubbles when a call finishes so real duration appears immediately.
-  if (prevActiveId && !nowActiveId) {
-    const banner = $('voip-video-upgrade');
-    if (banner) banner.hidden = true;
+  // Refresh Chats, Calls & open chat bubbles when a call becomes active ("In call") or finishes (real duration).
+  if ((prevActiveId && !nowActiveId) || (nowActiveId && prevActiveStatus !== nowActiveStatus && nowActiveStatus === 'active')) {
+    if (prevActiveId && !nowActiveId) {
+      const banner = $('voip-video-upgrade');
+      if (banner) banner.hidden = true;
+    }
     callbacks.onRefreshCalls();
+    callbacks.onRefreshChats();
     callbacks.onRefreshMessages();
   }
 }

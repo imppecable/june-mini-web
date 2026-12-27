@@ -5470,13 +5470,17 @@ test('26) WhatsApp Web Live VoIP Calling (/ws/call, accept/hangup duration, Answ
         await new Promise((r) => setTimeout(r, 60));
         assert.ok(wsMsgs.some((m) => m.type === 'voip_state' && m.available === true), 'voip_state reports available: true');
 
+        // Seed contact name "Israel" so punctuation pushName ".." never replaces saved contact name!
+        sock.ev.emit('contacts.upsert', [{ id: PEER, name: 'Israel', notify: '..' }]);
+        await new Promise((r) => setTimeout(r, 30));
+
         // 4) Simulate incoming call offer stanza -> accept -> active -> audio PCM roundtrip -> hangup!
         await registeredHandler({
             ack: 'engine',
             notices: [],
             call: {
                 from: PEER,
-                notify: 'Israel',
+                notify: '..',
                 timestamp: Math.floor(Date.now() / 1000),
                 action: { type: 'offer', call_id: 'IN_CALL_77', caller_pn: PEER, call_creator: PEER, is_video: false },
             },
@@ -5485,6 +5489,7 @@ test('26) WhatsApp Web Live VoIP Calling (/ws/call, accept/hangup duration, Answ
         const liveBefore = await reqJson(base, '/api/call/live', { cookie });
         assert.equal(liveBefore.json.ringing.length, 1, 'Ringing call visible in /api/call/live');
         assert.equal(liveBefore.json.ringing[0].id, 'IN_CALL_77');
+        assert.equal(liveBefore.json.ringing[0].name, 'Israel', 'Saved contact name wins over punctuation pushName ".."');
 
         // Accept call via WebSocket
         clientWs.send(JSON.stringify({ type: 'accept', callId: 'IN_CALL_77', video: false, reqId: 2 }));
@@ -5492,10 +5497,18 @@ test('26) WhatsApp Web Live VoIP Calling (/ws/call, accept/hangup duration, Answ
         const callObj = mockCalls.get('IN_CALL_77');
         assert.ok(callObj, 'MockCall instantiated on accept');
 
-        // Transition to active & stream audio both directions
+        // Transition to active & verify delayed Baileys 'ringing' event CANNOT clobber active status!
         callObj.status = 'active';
         callObj.emit('stateChange', 'connecting', { status: 'active' });
         await new Promise((r) => setTimeout(r, 50));
+        sock.ev.emit('call', [{ id: 'IN_CALL_77', chatId: `${phone}@s.whatsapp.net`, from: PEER, status: 'ringing', isVideo: false }]);
+        await new Promise((r) => setTimeout(r, 40));
+        const liveActive = await reqJson(base, '/api/call/live', { cookie });
+        assert.equal(liveActive.json.active?.status, 'active', 'Delayed ringing event must never overwrite active status');
+        assert.equal(liveActive.json.active?.name, 'Israel', 'Active call dock uses saved contact name Israel');
+        const msgsInCall = await reqJson(base, `/api/messages?jid=${encodeURIComponent(PEER)}`, { cookie });
+        const inCallCard = (msgsInCall.json.messages || []).find((m) => m.id === 'CALL-IN_CALL_77');
+        assert.equal(inCallCard?.callLog?.outcome, 'in_call', 'Chat bubble transitions from Ringing to In call while answered');
 
         // Remote peer -> Browser binary audio (TAG=1)
         const remotePcm = Buffer.alloc(1920, 0x2a);

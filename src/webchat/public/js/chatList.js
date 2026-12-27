@@ -926,7 +926,8 @@ export function renderCalls() {
     const kindLabel = c.isVideo ? 'video' : 'voice';
     const durLabel = formatCallTabDuration(c.durationSecs);
     const detail = durLabel || (
-      c.outcome === 'answered_elsewhere' ? 'Answered on another device'
+      c.outcome === 'in_call' ? 'In call'
+        : c.outcome === 'answered_elsewhere' ? 'Answered on another device'
         : c.outcome === 'no answer' ? 'No answer'
         : c.outcome
     );

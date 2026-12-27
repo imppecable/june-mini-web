@@ -552,6 +552,7 @@ initMetaAi({
 initVoip({
   onOpenChat: openChat,
   onRefreshCalls: () => loadCalls(),
+  onRefreshChats: () => loadChats(),
   onRefreshMessages: () => { if (state.currentJid) loadMessages(true); },
 });
 

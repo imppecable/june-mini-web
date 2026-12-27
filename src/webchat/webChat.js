@@ -8970,6 +8970,30 @@ function attachChatUI(app, deps) {
                 });
             } catch (_) {}
         },
+        onCallActive({ callId, peerJid: rawPeer, direction, isVideo, isGroup, ts }) {
+            try {
+                const peerJid = canonicalChat(rawPeer) || rawPeer;
+                if (!peerJid || !callId) return;
+                const entry = activeCalls.get(callId);
+                if (entry?.ringTimer) {
+                    clearTimeout(entry.ringTimer);
+                    entry.ringTimer = null;
+                }
+                const outgoing = direction === 'outgoing';
+                if (entry) {
+                    entry.accepted = true;
+                    entry.cardOutcome = 'in_call';
+                }
+                chatStore.recordCall(callId, peerJid, outgoing ? 'outgoing' : 'incoming', 'in_call', !!isVideo, ts || Date.now(), false, 0);
+                if (!isGroup && !peerJid.endsWith('@g.us')) {
+                    const existingCard = getExistingCallCard(peerJid, callId);
+                    upsertCallCard(peerJid, callId, outgoing, !!isVideo, 8, 0, ts || Date.now(), {
+                        targetMsgId: existingCard?.msgId || null,
+                    });
+                }
+                emitEvent('calls', { jid: peerJid });
+            } catch (_) {}
+        },
         onCallEnded({ callId, peerJid: rawPeer, direction, isVideo, isGroup, durationSecs, wasActive, reason, ts }) {
             try {
                 const peerJid = canonicalChat(rawPeer) || rawPeer;
@@ -11065,8 +11089,14 @@ function attachChatUI(app, deps) {
             const wasAccepted = Boolean(entry.accepted || dbRow?.outcome === 'answered' || answeredElsewhere || entry.durationSecs > 0);
             const alreadyFinal = dbRow && ['answered', 'missed', 'rejected', 'no answer', 'declined'].includes(dbRow.outcome);
 
+            const isLiveWebCall = voipBridge.snapshotState().active?.id === callId;
             let finalOutcome = null;
-            if (call.status === 'accept' || answeredElsewhere) {
+            if (call.status === 'accept' && isLiveWebCall) {
+                entry.accepted = true;
+                entry.cardOutcome = 'in_call';
+                if (entry.ringTimer) { clearTimeout(entry.ringTimer); entry.ringTimer = null; }
+                return;
+            } else if (call.status === 'accept' || answeredElsewhere) {
                 entry.accepted = true;
                 finalOutcome = 'answered';
             } else if (call.status === 'timeout') {
@@ -11092,7 +11122,7 @@ function attachChatUI(app, deps) {
                     entry.ringTimer = null;
                 }
                 chatStore.recordCall(callId, peerJid, dir, finalOutcome, video, ts, true, entry.durationSecs || 0);
-            } else if (call.status === 'offer' || call.status === 'ringing') {
+            } else if ((call.status === 'offer' || call.status === 'ringing') && !entry.accepted && entry.cardOutcome !== 'in_call' && !isLiveWebCall) {
                 chatStore.recordCall(callId, peerJid, dir, 'ringing', video, ts, false, 0);
             }
             const callNotify = (!finalOutcome && !outgoing && (call.status === 'offer' || call.status === 'ringing'))
