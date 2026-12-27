@@ -615,7 +615,7 @@ test('4. Persistent LID<->PN seeding, live incoming/outgoing call cards, no stal
         const msgsMidCall = await reqJson(base, `/api/messages?jid=${encodeURIComponent(peerPn)}`, { cookie });
         const midCard = (msgsMidCall.json.messages || []).find((m) => m.id === 'CALL-IN_ANS_22M');
         assert.ok(midCard && midCard.callLog, 'answered incoming call card exists immediately on accepted_elsewhere');
-        assert.equal(midCard.callLog.outcome, 'answered');
+        assert.equal(midCard.callLog.outcome, 'answered_elsewhere');
         assert.equal(midCard.callLog.direction, 'incoming');
 
         // 22 min later, primary phone pushes SyncActionValue.callLogAction with duration: 1320 (22 min):
@@ -5279,6 +5279,304 @@ test('25. Channel Unfollow (/api/channel/unfollow), Channel Mute via newsletterM
         const updMuted = await reqJson(base, '/api/updates', { cookie });
         assert.ok((updMuted.json.hiddenStatuses || []).some((s) => s.sender === PEER), 'Native status-mute.update moved poster to hiddenStatuses[]');
         assert.equal((updMuted.json.statuses || []).some((s) => s.sender === PEER), false, 'Native status-mute.update removed poster from visible statuses[]');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+test('26) WhatsApp Web Live VoIP Calling (/ws/call, accept/hangup duration, Answered on another device, browser relay)', async () => {
+    const EventEmitter = require('events');
+    const { Readable } = require('stream');
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-voip-'));
+    const mock = createMockSocketFactory();
+    const PEER = '2348011122233@s.whatsapp.net';
+
+    // Build a deterministic mock baileys-voip runtime to verify full signaling,
+    // binary PCM audio streaming, duration recording, endedElsewhere, and browser relay fallback.
+    let capturedRelayDial = null;
+    const mockCalls = new Map();
+    const sentToPeerAudio = [];
+
+    class MockAudioResource {
+        constructor(stream) { this.stream = stream; this.playbackDuration = 0; }
+    }
+    class MockCall extends EventEmitter {
+        constructor(wasmCall, direction, opts) {
+            super();
+            this.id = wasmCall.id;
+            this.peer = wasmCall.peer;
+            this.direction = direction;
+            this.isVideo = !!opts?.video;
+            this.status = direction === 'outgoing' ? 'offering' : 'connecting';
+            this.muted = false;
+            this.remoteAudioStream = new Readable({ read() {} });
+            this.receiver = {
+                subscribe: () => this.remoteAudioStream,
+                video: () => new Readable({ read() {} }),
+            };
+            this._playerSub = null;
+            mockCalls.set(this.id, this);
+        }
+        refresh() {}
+        subscribe(player) {
+            this._playerSub = player;
+            return { unsubscribe: () => { this._playerSub = null; } };
+        }
+        async setMuted(m) { this.muted = !!m; }
+        async hangup() {
+            this.status = 'ended';
+            this.emit('stateChange', 'active', { status: 'ended', reason: 'hangup' });
+        }
+        signal() {}
+        ringing() { this.status = 'ringing'; }
+        connectionLost() { this.status = 'ended'; }
+    }
+
+    let engineInstance = null;
+    class MockVoipEngine {
+        constructor(host) {
+            this.host = host;
+            capturedRelayDial = host.dialRelay;
+            engineInstance = this;
+        }
+        async ingest(bytes) {
+            const parsed = JSON.parse(Buffer.from(bytes).toString('utf8'));
+            return parsed;
+        }
+        async accept(callId) {
+            return { id: callId, peer: PEER };
+        }
+        async reject() {}
+        async call(target) {
+            return { id: 'OUT_CALL_1', peer: target };
+        }
+        disconnect() {}
+    }
+
+    let audioPlayerInstance = null;
+    const voipRuntimeOverride = {
+        wasm: { VoipEngine: MockVoipEngine },
+        wasmMod: {},
+        Call: MockCall,
+        CallStatus: { Offering: 'offering', Ringing: 'ringing', Connecting: 'connecting', Active: 'active', Ended: 'ended' },
+        createAudioPlayer: () => {
+            audioPlayerInstance = {
+                resource: null,
+                play(res) { this.resource = res; },
+            };
+            return audioPlayerInstance;
+        },
+        AudioResource: MockAudioResource,
+        FRAME_SAMPLES: 960,
+        SAMPLE_RATE: 16000,
+        hasNodeDatachannel: false,
+        openRelay: (events, _opts, onSetup, onTeardown) => {
+            let openResolve, openReject;
+            const opened = new Promise((res, rej) => { openResolve = res; openReject = rej; });
+            let sendFn = null;
+            const connection = {
+                open(fn) {
+                    sendFn = fn;
+                    openResolve({
+                        send: (pkt) => fn(pkt),
+                        close: () => onTeardown?.(),
+                    });
+                },
+                packet(pkt) { events?.onPacket?.(pkt); },
+                fail(reason) { openReject(new Error(reason)); },
+                close() { onTeardown?.(); },
+            };
+            Promise.resolve(onSetup(connection)).catch(openReject);
+            return opened;
+        },
+        baileysMod: {
+            encodeBinaryNode: (node) => Buffer.from(JSON.stringify(node), 'utf8'),
+        },
+        createHostOverride: (_sock, dialRelay) => ({ dialRelay }),
+    };
+
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        socketFactory: mock.factory,
+        voipRuntimeOverride,
+        bootSaved: false,
+        silent: true,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    // Load ws module for client test
+    const wsMod = (() => {
+        try { return require('ws'); } catch (_) {}
+        const { createRequire } = require('module');
+        return createRequire(require.resolve('@whiskeysockets/baileys'))('ws');
+    })();
+
+    try {
+        const phone = '2348019997766';
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'voip-test-pass' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+
+        const sock = mock.sockets.get(phone);
+        let registeredHandler = null;
+        sock.setCallStanzaHandler = (fn) => { registeredHandler = fn; };
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Voip Tester' };
+        sock.authState.creds.registered = true;
+        sock.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 120));
+
+        assert.ok(engineInstance, 'VoipEngine initialized on socket open');
+        assert.equal(typeof registeredHandler, 'function', 'sock.setCallStanzaHandler wired by voipBridge');
+
+        // 1) Frontend assets include VoIP UI elements & voip.js
+        const chatHtml = await (await fetch(`${base}/chat`, { headers: { cookie } })).text();
+        assert.ok(chatHtml.includes('id="voip-incoming-popup"'), '/chat renders WhatsApp Web incoming call popup');
+        assert.ok(chatHtml.includes('id="voip-active-dock"'), '/chat renders active call dock');
+        assert.ok(chatHtml.includes('id="head-call-voice"'), '/chat renders header voice call button');
+        const voipJsRes = await fetch(`${base}/webchat-assets/js/voip.js`);
+        assert.equal(voipJsRes.status, 200);
+        const voipJs = await voipJsRes.text();
+        assert.ok(voipJs.includes('buildRelayAnswerSdp'), 'voip.js includes browser RTCPeerConnection relay fallback');
+
+        // 2) Unauthenticated /ws/call must be rejected (401)
+        await new Promise((resolve) => {
+            const badWs = new wsMod.WebSocket(`ws://127.0.0.1:${srv.port}/ws/call`);
+            badWs.on('unexpected-response', (_req, res) => {
+                assert.equal(res.statusCode, 401);
+                resolve();
+            });
+            badWs.on('error', () => {});
+        });
+
+        // 3) Connect authenticated /ws/call client
+        const wsMsgs = [];
+        const wsBins = [];
+        const clientWs = await new Promise((resolve, reject) => {
+            const w = new wsMod.WebSocket(`ws://127.0.0.1:${srv.port}/ws/call`, { headers: { cookie } });
+            w.on('open', () => resolve(w));
+            w.on('error', reject);
+        });
+        clientWs.on('message', (data, isBinary) => {
+            if (isBinary) wsBins.push(Buffer.from(data));
+            else wsMsgs.push(JSON.parse(data.toString('utf8')));
+        });
+        clientWs.send(JSON.stringify({ type: 'hello', browserRelay: true, reqId: 1 }));
+        await new Promise((r) => setTimeout(r, 60));
+        assert.ok(wsMsgs.some((m) => m.type === 'voip_state' && m.available === true), 'voip_state reports available: true');
+
+        // 4) Simulate incoming call offer stanza -> accept -> active -> audio PCM roundtrip -> hangup!
+        await registeredHandler({
+            ack: 'engine',
+            notices: [],
+            call: {
+                from: PEER,
+                notify: 'Israel',
+                timestamp: Math.floor(Date.now() / 1000),
+                action: { type: 'offer', call_id: 'IN_CALL_77', caller_pn: PEER, call_creator: PEER, is_video: false },
+            },
+        });
+        await new Promise((r) => setTimeout(r, 60));
+        const liveBefore = await reqJson(base, '/api/call/live', { cookie });
+        assert.equal(liveBefore.json.ringing.length, 1, 'Ringing call visible in /api/call/live');
+        assert.equal(liveBefore.json.ringing[0].id, 'IN_CALL_77');
+
+        // Accept call via WebSocket
+        clientWs.send(JSON.stringify({ type: 'accept', callId: 'IN_CALL_77', video: false, reqId: 2 }));
+        await new Promise((r) => setTimeout(r, 60));
+        const callObj = mockCalls.get('IN_CALL_77');
+        assert.ok(callObj, 'MockCall instantiated on accept');
+
+        // Transition to active & stream audio both directions
+        callObj.status = 'active';
+        callObj.emit('stateChange', 'connecting', { status: 'active' });
+        await new Promise((r) => setTimeout(r, 50));
+
+        // Remote peer -> Browser binary audio (TAG=1)
+        const remotePcm = Buffer.alloc(1920, 0x2a);
+        callObj.remoteAudioStream.push(remotePcm);
+        // Browser mic -> Worker LiveAudio (TAG=3)
+        const micFrame = Buffer.alloc(1 + 1920);
+        micFrame[0] = 3;
+        micFrame.fill(0x11, 1);
+        clientWs.send(micFrame);
+        await new Promise((r) => setTimeout(r, 80));
+
+        assert.ok(wsBins.some((b) => b[0] === 1 && b.length === 1921), 'Remote PCM streamed over /ws/call with TAG=1');
+        const micRead = audioPlayerInstance.resource.read();
+        assert.equal(micRead[0], 0x1111, 'Browser mic PCM arrived cleanly into LiveMicResource');
+
+        // Test mute + browser relay fallback dial
+        clientWs.send(JSON.stringify({ type: 'mute', callId: 'IN_CALL_77', muted: true, reqId: 3 }));
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(callObj.muted, true, 'Mute toggled on active call');
+
+        const relayPacketsRx = [];
+        const relayPromise = capturedRelayDial(
+            { ip: '1.2.3.4', port: 3478, iceUfrag: 'u1', icePwd: 'p1' },
+            { onPacket: (pkt) => relayPacketsRx.push(Buffer.from(pkt)) }
+        );
+        await new Promise((r) => setTimeout(r, 40));
+        const dialMsg = wsMsgs.find((m) => m.type === 'relay_dial');
+        assert.ok(dialMsg && dialMsg.relayId, 'Browser relay fallback dispatched relay_dial over /ws/call');
+        clientWs.send(JSON.stringify({ type: 'relay_opened', relayId: dialMsg.relayId }));
+        const relayConn = await relayPromise;
+        relayConn.send(Buffer.from('hello-turn'));
+        const idBuf = Buffer.from(dialMsg.relayId, 'utf8');
+        const backFrame = Buffer.concat([Buffer.from([6, idBuf.length]), idBuf, Buffer.from('turn-ok')]);
+        clientWs.send(backFrame);
+        await new Promise((r) => setTimeout(r, 50));
+        assert.ok(wsBins.some((b) => b[0] === 5 && b.toString('utf8').includes('hello-turn')), 'Relay outbound packet reached browser');
+        assert.ok(relayPacketsRx.some((p) => p.toString('utf8') === 'turn-ok'), 'Relay inbound packet reached WASM engine');
+        relayConn.close();
+
+        // Wait ~1.1s then hangup -> real duration >= 1s recorded in BOTH /api/calls & chat bubble!
+        await new Promise((r) => setTimeout(r, 1050));
+        clientWs.send(JSON.stringify({ type: 'hangup', callId: 'IN_CALL_77', reqId: 4 }));
+        await new Promise((r) => setTimeout(r, 80));
+
+        const callsAfter = await reqJson(base, '/api/calls', { cookie });
+        const answeredRow = (callsAfter.json.calls || []).find((c) => c.id === 'IN_CALL_77');
+        assert.ok(answeredRow, 'Answered Web call stored in /api/calls');
+        assert.equal(answeredRow.outcome, 'answered');
+        assert.ok(answeredRow.durationSecs >= 1, `Real Web call duration recorded (${answeredRow.durationSecs}s)`);
+
+        const msgsAfter = await reqJson(base, `/api/messages?jid=${encodeURIComponent(PEER)}`, { cookie });
+        const callBubble = (msgsAfter.json.messages || []).find((m) => m.id === 'CALL-IN_CALL_77');
+        assert.ok(callBubble && callBubble.callLog, 'Call bubble exists in 1:1 chat');
+        assert.equal(callBubble.callLog.outcome, 'answered');
+        assert.ok(callBubble.callLog.durationSecs >= 1, 'Chat bubble carries real Web call duration');
+
+        // 5) Incoming call answered on primary phone -> "Answered on another device"
+        await registeredHandler({
+            ack: 'engine',
+            notices: [],
+            call: {
+                from: PEER,
+                notify: 'Israel',
+                timestamp: Math.floor(Date.now() / 1000),
+                action: { type: 'offer', call_id: 'ELSEWHERE_88', caller_pn: PEER, call_creator: PEER, is_video: false },
+            },
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        await registeredHandler({
+            ack: 'engine',
+            notices: [{ type: 'endedElsewhere', call_id: 'ELSEWHERE_88', from: PEER, outcome: 'accepted' }],
+        });
+        await new Promise((r) => setTimeout(r, 60));
+
+        const msgsElsewhere = await reqJson(base, `/api/messages?jid=${encodeURIComponent(PEER)}`, { cookie });
+        const elsewhereBubble = (msgsElsewhere.json.messages || []).find((m) => m.id === 'CALL-ELSEWHERE_88');
+        assert.ok(elsewhereBubble && elsewhereBubble.callLog, 'Elsewhere call bubble exists');
+        assert.equal(elsewhereBubble.callLog.outcome, 'answered_elsewhere', 'Maps ACCEPTED_ELSEWHERE to answered_elsewhere');
+        assert.match(elsewhereBubble.text, /Answered on another device/i, 'Renders official WhatsApp Web "Answered on another device"');
+
+        clientWs.close();
     } finally {
         await srv.stop().catch(() => {});
         fs.rmSync(dataDir, { recursive: true, force: true });

@@ -925,11 +925,29 @@ export function renderCalls() {
     const dirLabel = c.direction === 'outgoing' ? '↗ Outgoing' : '↙ Incoming';
     const kindLabel = c.isVideo ? 'video' : 'voice';
     const durLabel = formatCallTabDuration(c.durationSecs);
-    const detail = durLabel || (c.outcome === 'no answer' ? 'No answer' : c.outcome);
+    const detail = durLabel || (
+      c.outcome === 'answered_elsewhere' ? 'Answered on another device'
+        : c.outcome === 'no answer' ? 'No answer'
+        : c.outcome
+    );
     meta.appendChild(el('div', 'call-sub' + (incomingMissed ? ' missed' : ''), `${dirLabel} ${kindLabel} · ${detail}`));
     const right = el('div', 'call-right');
-    const typeIco = el('span', 'call-type-ico' + (incomingMissed ? ' missed' : ''));
+    const typeIco = document.createElement('button');
+    typeIco.type = 'button';
+    typeIco.className = 'call-type-ico call-type-btn' + (incomingMissed ? ' missed' : '');
+    typeIco.title = c.isVideo ? 'Video call' : 'Voice call';
+    typeIco.setAttribute('aria-label', c.isVideo ? `Video call ${c.name || c.number}` : `Voice call ${c.name || c.number}`);
     typeIco.innerHTML = iconHtml(c.isVideo ? 'mediaVideo' : 'mediaCall');
+    if (!c.isGroup) {
+      typeIco.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (typeof callbacks.onPlaceCall === 'function') {
+          callbacks.onPlaceCall(c.jid, { video: !!c.isVideo });
+        }
+      });
+    } else {
+      typeIco.disabled = true;
+    }
     right.append(el('div', 'call-time', fmtChatTime(c.ts) || fmtTime(c.ts)), typeIco);
     row.append(meta, right);
     row.addEventListener('click', () => callbacks.onOpenChat(c.jid, c.name, !!c.isGroup));

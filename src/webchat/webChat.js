@@ -49,6 +49,7 @@ try { sharpMod = require('sharp'); } catch (_) {}
 
 const { spawn } = require('child_process');
 const pollCrypto = require('./webChatPoll');
+const { createVoipBridge } = require('./voipBridge');
 const {
     unwrapMessage, extractMedia, slimMessage, msgTs, STATUS, normalizeStatus,
     extractMessageStatus, cleanDisplayName, applyReaction, quotedFromContext,
@@ -3407,6 +3408,7 @@ function attachChatUI(app, deps) {
             if (activeVisibleTabs > 0) syncWebOnlinePresence(true);
             notifyStatus('connected');
             prewarmChannelMetas();
+            Promise.resolve(voipBridge.attachSocket(sock)).catch(() => {});
             if (!sock || sock.__webChatBootstrapped) return;
             sock.__webChatBootstrapped = true;
             const timer = setTimeout(() => {
@@ -8916,6 +8918,207 @@ function attachChatUI(app, deps) {
         res.json({ ok: true, calls: rows });
     });
 
+    // ─── Live WhatsApp Web Voice & Video Calling Engine (baileys-voip WASM) ───
+    const voipBridge = createVoipBridge({
+        getSock,
+        canonicalChat: (j) => canonicalChat(j) || String(j || ''),
+        displayNameFor: (j) => {
+            try { return chatDisplayName(j, null) || formatPhonePretty(digits(j)) || String(j || '').split('@')[0]; }
+            catch (_) { return String(j || '').split('@')[0]; }
+        },
+        voipRuntimeOverride: deps.voipRuntimeOverride || null,
+        log: (msg) => log(msg, 'cyan'),
+        onIncoming(entry) {
+            try {
+                const peerJid = canonicalChat(entry.peerJid) || entry.peerJid;
+                if (!peerJid) return;
+                const callId = String(entry.id || '');
+                const ts = entry.ts || Date.now();
+                const isVideo = Boolean(entry.isVideo);
+                const isGroup = Boolean(entry.isGroup) || peerJid.endsWith('@g.us');
+                const existing = activeCalls.get(callId) || {
+                    peerJid,
+                    dir: 'incoming',
+                    isVideo,
+                    isGroup,
+                    accepted: false,
+                    durationSecs: 0,
+                    ts,
+                    loggedMissed: false,
+                    cardOutcome: null,
+                    ringTimer: null,
+                };
+                existing.peerJid = peerJid;
+                existing.isVideo = isVideo;
+                existing.isGroup = isGroup;
+                activeCalls.set(callId, existing);
+                pruneCallMap(activeCalls);
+                chatStore.recordCall(callId, peerJid, 'incoming', 'ringing', isVideo, ts, false, 0);
+                if (!isGroup && existing.cardOutcome == null && !hasCallMsgInChat(peerJid, callId)) {
+                    existing.cardOutcome = 'ringing';
+                    upsertCallCard(peerJid, callId, false, isVideo, 5, 0, ts);
+                }
+                emitEvent('calls', {
+                    jid: peerJid,
+                    notify: {
+                        id: callId,
+                        jid: peerJid,
+                        name: entry.name || chatDisplayName(peerJid) || formatPhonePretty(digits(peerJid)) || peerJid.split('@')[0],
+                        isVideo,
+                        incoming: true,
+                    },
+                });
+            } catch (_) {}
+        },
+        onCallEnded({ callId, peerJid: rawPeer, direction, isVideo, isGroup, durationSecs, wasActive, reason, ts }) {
+            try {
+                const peerJid = canonicalChat(rawPeer) || rawPeer;
+                if (!peerJid || !callId) return;
+                const entry = activeCalls.get(callId);
+                if (entry?.ringTimer) {
+                    clearTimeout(entry.ringTimer);
+                    entry.ringTimer = null;
+                }
+                const outgoing = direction === 'outgoing';
+                const dur = Math.max(0, Math.round(Number(durationSecs) || 0));
+                const outcome = wasActive
+                    ? 'answered'
+                    : (reason === 'rejected' ? 'declined' : (outgoing ? 'no answer' : 'missed'));
+                const callOutcomeCode = wasActive ? 0 : (reason === 'rejected' ? 3 : (outgoing ? 2 : 1));
+                if (entry) {
+                    entry.accepted = Boolean(wasActive);
+                    entry.durationSecs = Math.max(entry.durationSecs || 0, dur);
+                    entry.cardOutcome = outcome;
+                    entry.loggedMissed = !wasActive;
+                }
+                chatStore.recordCall(callId, peerJid, outgoing ? 'outgoing' : 'incoming', outcome, !!isVideo, ts || Date.now(), true, dur);
+                if (!isGroup && !peerJid.endsWith('@g.us')) {
+                    const existingCard = getExistingCallCard(peerJid, callId);
+                    upsertCallCard(peerJid, callId, outgoing, !!isVideo, callOutcomeCode, dur, ts || Date.now(), {
+                        targetMsgId: existingCard?.msgId || null,
+                    });
+                }
+                emitEvent('calls', { jid: peerJid });
+            } catch (_) {}
+        },
+        onEndedElsewhere({ callId, peerJid: rawPeer, outcome }) {
+            try {
+                const entry = activeCalls.get(callId);
+                const peerJid = canonicalChat(rawPeer || entry?.peerJid || '') || rawPeer || entry?.peerJid || '';
+                if (!peerJid || !callId) return;
+                if (entry?.ringTimer) {
+                    clearTimeout(entry.ringTimer);
+                    entry.ringTimer = null;
+                }
+                const isVideo = Boolean(entry?.isVideo);
+                const isGroup = Boolean(entry?.isGroup) || peerJid.endsWith('@g.us');
+                const ts = entry?.ts || Date.now();
+                const accepted = outcome === 'accepted';
+                const dbOutcome = accepted ? 'answered_elsewhere' : 'declined';
+                const callOutcomeCode = accepted ? 4 : 3; // 4 = ACCEPTED_ELSEWHERE -> "Answered on another device"
+                if (entry) {
+                    entry.accepted = accepted;
+                    entry.cardOutcome = dbOutcome;
+                    entry.loggedMissed = !accepted;
+                }
+                chatStore.recordCall(callId, peerJid, 'incoming', dbOutcome, isVideo, ts, true, 0);
+                if (!isGroup) {
+                    const existingCard = getExistingCallCard(peerJid, callId);
+                    upsertCallCard(peerJid, callId, false, isVideo, callOutcomeCode, 0, ts, {
+                        targetMsgId: existingCard?.msgId || null,
+                    });
+                }
+                emitEvent('calls', { jid: peerJid });
+            } catch (_) {}
+        },
+        onMissed({ callId, peerJid: rawPeer }) {
+            try {
+                const entry = activeCalls.get(callId);
+                const peerJid = canonicalChat(rawPeer || entry?.peerJid || '') || rawPeer || entry?.peerJid || '';
+                if (!peerJid || !callId) return;
+                if (entry?.ringTimer) {
+                    clearTimeout(entry.ringTimer);
+                    entry.ringTimer = null;
+                }
+                const isVideo = Boolean(entry?.isVideo);
+                const isGroup = Boolean(entry?.isGroup) || peerJid.endsWith('@g.us');
+                const ts = entry?.ts || Date.now();
+                if (entry) {
+                    entry.cardOutcome = 'missed';
+                    entry.loggedMissed = true;
+                }
+                chatStore.recordCall(callId, peerJid, 'incoming', 'missed', isVideo, ts, true, 0);
+                if (!isGroup) {
+                    const existingCard = getExistingCallCard(peerJid, callId);
+                    upsertCallCard(peerJid, callId, false, isVideo, 1, 0, ts, {
+                        targetMsgId: existingCard?.msgId || null,
+                    });
+                }
+                emitEvent('calls', { jid: peerJid });
+            } catch (_) {}
+        },
+        onStateChange(snap) {
+            emitEvent('voip', snap);
+        },
+    });
+
+    app.get('/api/call/live', requireAuth, (req, res) => {
+        res.json({ ok: true, ...voipBridge.snapshotState() });
+    });
+
+    app.post('/api/call/accept', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { callId, video } = req.body || {};
+            const state = await voipBridge.acceptCall(callId ? String(callId) : undefined, { video: Boolean(video) });
+            res.json({ ok: true, ...state });
+        } catch (e) {
+            res.status(409).json({ ok: false, error: e?.message || 'Unable to accept call' });
+        }
+    });
+
+    app.post('/api/call/reject', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { callId } = req.body || {};
+            const state = await voipBridge.rejectCall(callId ? String(callId) : undefined);
+            res.json({ ok: true, ...state });
+        } catch (e) {
+            res.status(409).json({ ok: false, error: e?.message || 'Unable to decline call' });
+        }
+    });
+
+    app.post('/api/call/place', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { jid, video } = req.body || {};
+            if (!jid || typeof jid !== 'string') {
+                return res.status(400).json({ ok: false, error: 'jid is required' });
+            }
+            const state = await voipBridge.placeCall(jid, { video: Boolean(video) });
+            res.json({ ok: true, ...state });
+        } catch (e) {
+            res.status(409).json({ ok: false, error: e?.message || 'Unable to place call' });
+        }
+    });
+
+    app.post('/api/call/hangup', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { callId } = req.body || {};
+            const state = await voipBridge.hangupCall(callId ? String(callId) : undefined);
+            res.json({ ok: true, ...state });
+        } catch (e) {
+            res.status(409).json({ ok: false, error: e?.message || 'Unable to end call' });
+        }
+    });
+
+    app.post('/api/call/mute', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { callId, muted } = req.body || {};
+            const state = await voipBridge.setMuted(Boolean(muted), callId ? String(callId) : undefined);
+            res.json({ ok: true, ...state });
+        } catch (e) {
+            res.status(409).json({ ok: false, error: e?.message || 'Unable to toggle mute' });
+        }
+    });
+
     // New chat and status picker: who I message most, and saved contacts with no chats yet.
     app.get('/api/people', requireAuth, (req, res) => {
         try {
@@ -10936,10 +11139,13 @@ function attachChatUI(app, deps) {
             // 2) Transition the live card (or create a final card) when the call is answered / missed / declined.
             if (!finalOutcome) return;
             if (finalOutcome === 'answered') {
-                entry.cardOutcome = 'answered';
                 const existing = getExistingCallCard(peerJid, callId);
                 const effDur = Math.max(entry.durationSecs || 0, existing?.durationSecs || 0);
-                upsertCallCard(peerJid, callId, outgoing, video, 0, effDur, entry.ts, {
+                // Incoming call answered on primary phone (no Web audio session & no duration) ->
+                // render official WhatsApp Web "Answered on another device" (callOutcome = 4).
+                const isElsewhere = !outgoing && answeredElsewhere && effDur === 0;
+                entry.cardOutcome = isElsewhere ? 'answered_elsewhere' : 'answered';
+                upsertCallCard(peerJid, callId, outgoing, video, isElsewhere ? 4 : 0, effDur, entry.ts, {
                     targetMsgId: existing?.msgId || null,
                 });
                 return;
@@ -11625,6 +11831,7 @@ function attachChatUI(app, deps) {
         }
         if (webOfflineTimer) { clearTimeout(webOfflineTimer); webOfflineTimer = null; }
         webPresenceOnline = false;
+        try { voipBridge.destroy?.(); } catch (_) {}
         sseClients.clear();
         mediaCache.clear();
         avatarCache.clear();
@@ -11670,6 +11877,8 @@ function attachChatUI(app, deps) {
         onSocketOpen,
         rememberMe,
         notifyStatus,
+        attachCallWs: (ws) => voipBridge.attachWs(ws),
+        voipBridge,
         flush,
         destroy,
     };

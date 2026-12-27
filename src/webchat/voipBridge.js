@@ -1,0 +1,1349 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { Readable } = require('stream');
+const { pathToFileURL } = require('url');
+const { createRequire } = require('module');
+
+// Binary WebSocket frame tags (first byte of every binary /ws/call message).
+const VOIP_TAG = Object.freeze({
+    remoteAudio: 1,     // Worker -> Browser: 16 kHz mono Int16 LE PCM
+    remoteVideo: 2,     // Worker -> Browser: Annex-B H.264 access unit
+    mic: 3,             // Browser -> Worker: 16 kHz mono Int16 LE PCM
+    camera: 4,          // Browser -> Worker: Annex-B H.264 access unit
+    relayToBrowser: 5,  // Worker -> Browser: [5, idLen, ...idUtf8, ...packet]
+    relayFromBrowser: 6,// Browser -> Worker: [6, idLen, ...idUtf8, ...packet]
+});
+
+let cachedVoipModules = null;
+let cachedVoipModulesPromise = null;
+let cachedBaileysMod = null;
+let cachedBaileysPromise = null;
+
+function resolvePackageEntry(pkgName) {
+    const searchBases = [
+        __filename,
+        path.join(process.cwd(), 'package.json'),
+        path.join(__dirname, '..', '..', 'package.json'),
+        '/home/container/package.json',
+    ];
+    for (const base of searchBases) {
+        try {
+            const req = createRequire(base);
+            return req.resolve(pkgName);
+        } catch (_) {}
+    }
+    // Walk ancestors of process.cwd() and __dirname looking for node_modules/<pkgName>
+    for (const start of [process.cwd(), __dirname]) {
+        let cur = path.resolve(start);
+        for (let i = 0; i < 8; i++) {
+            const candidate = path.join(cur, 'node_modules', pkgName, 'package.json');
+            if (fs.existsSync(candidate)) {
+                try {
+                    const req = createRequire(path.join(cur, 'package.json'));
+                    return req.resolve(pkgName);
+                } catch (_) {
+                    return path.dirname(candidate);
+                }
+            }
+            const parent = path.dirname(cur);
+            if (parent === cur) break;
+            cur = parent;
+        }
+    }
+    return null;
+}
+
+async function loadBaileysModule() {
+    if (cachedBaileysMod) return cachedBaileysMod;
+    if (cachedBaileysPromise) return cachedBaileysPromise;
+    cachedBaileysPromise = (async () => {
+        const entry = resolvePackageEntry('@whiskeysockets/baileys');
+        let mod = null;
+        if (entry) {
+            const fileUrl = fs.statSync(entry).isDirectory()
+                ? pathToFileURL(path.join(entry, 'lib', 'index.js')).href
+                : pathToFileURL(entry).href;
+            mod = await import(fileUrl);
+        } else {
+            mod = await import('@whiskeysockets/baileys');
+        }
+        // Also try loading tc-token-utils directly if an older build didn't re-export it on root.
+        let tcUtils = null;
+        if (typeof mod.readTcToken !== 'function' || typeof mod.issueTcTokenIfNeeded !== 'function') {
+            try {
+                const pkgDir = entry
+                    ? (fs.statSync(entry).isDirectory() ? entry : path.dirname(path.dirname(entry)))
+                    : null;
+                const tcPath = pkgDir ? path.join(pkgDir, 'lib', 'Utils', 'tc-token-utils.js') : null;
+                if (tcPath && fs.existsSync(tcPath)) {
+                    tcUtils = await import(pathToFileURL(tcPath).href);
+                }
+            } catch (_) {}
+        }
+        cachedBaileysMod = { ...mod, ...(tcUtils || {}) };
+        return cachedBaileysMod;
+    })().catch((err) => {
+        cachedBaileysPromise = null;
+        throw err;
+    });
+    return cachedBaileysPromise;
+}
+
+async function loadVoipModules() {
+    if (cachedVoipModules) return cachedVoipModules;
+    if (cachedVoipModulesPromise) return cachedVoipModulesPromise;
+    cachedVoipModulesPromise = (async () => {
+        const entry = resolvePackageEntry('baileys-voip');
+        if (!entry) return null;
+        const voipRoot = fs.statSync(entry).isDirectory()
+            ? entry
+            : path.dirname(path.dirname(entry));
+        const distDir = path.join(voipRoot, 'dist');
+        if (!fs.existsSync(path.join(distDir, 'wasm.js'))) return null;
+
+        const imp = (rel) => import(pathToFileURL(path.join(distDir, rel)).href);
+        const [
+            wasmMod,
+            callMod,
+            playerMod,
+            resourceMod,
+            audioMod,
+            videoMod,
+            videoPlayerMod,
+            annexbMod,
+            relayNodeMod,
+            relayConnMod,
+        ] = await Promise.all([
+            imp('wasm.js'),
+            imp('call.js'),
+            imp('player.js'),
+            imp('resource.js'),
+            imp('audio.js'),
+            imp('video.js'),
+            imp('video-player.js'),
+            imp('annexb.js'),
+            imp('relay/node.js'),
+            imp('relay/connection.js'),
+        ]);
+
+        const wasm = await wasmMod.loadEngine();
+        const baileysMod = await loadBaileysModule();
+
+        // Check whether node-datachannel is loadable so we know whether server-side relay works.
+        let hasNodeDatachannel = false;
+        try {
+            const ndcEntry = resolvePackageEntry('node-datachannel');
+            if (ndcEntry) {
+                const ndcUrl = fs.statSync(ndcEntry).isDirectory()
+                    ? pathToFileURL(path.join(ndcEntry, 'dist', 'esm', 'index.mjs')).href
+                    : pathToFileURL(ndcEntry).href;
+                await import(ndcUrl).catch(() => import('node-datachannel'));
+                hasNodeDatachannel = true;
+            } else {
+                await import('node-datachannel');
+                hasNodeDatachannel = true;
+            }
+        } catch (_) {
+            hasNodeDatachannel = false;
+        }
+
+        cachedVoipModules = {
+            wasm,
+            wasmMod,
+            Call: callMod.Call,
+            CallStatus: callMod.CallStatus,
+            createAudioPlayer: playerMod.createAudioPlayer,
+            AudioResource: resourceMod.AudioResource,
+            FRAME_SAMPLES: audioMod.FRAME_SAMPLES || 960,
+            SAMPLE_RATE: audioMod.SAMPLE_RATE || 16000,
+            createVideoResource: videoMod.createVideoResource,
+            VideoStreamType: videoMod.VideoStreamType,
+            createVideoPlayer: videoPlayerMod.createVideoPlayer,
+            NalUnitType: annexbMod.NalUnitType,
+            nalType: annexbMod.nalType,
+            splitNalUnits: annexbMod.splitNalUnits,
+            createNodeDatachannelDialer: relayNodeMod.createNodeDatachannelDialer,
+            openRelay: relayConnMod.openRelay,
+            baileysMod,
+            hasNodeDatachannel,
+        };
+        return cachedVoipModules;
+    })().catch((err) => {
+        cachedVoipModulesPromise = null;
+        throw err;
+    });
+    return cachedVoipModulesPromise;
+}
+
+const installedCallHandlers = new WeakMap();
+
+/**
+ * Custom VoipHost built directly against @whiskeysockets/baileys (JuneX-baileys),
+ * avoiding baileys-voip's static import of unscoped `'baileys'`.
+ */
+function createJuneVoipHost(sock, baileysMod, dialRelay) {
+    const {
+        assertMeId,
+        decodeBinaryNode,
+        DEF_TAG_PREFIX = 'TAG:',
+        encodeBinaryNode,
+        encodeSignedDeviceIdentity,
+        isHostedLidUser,
+        isHostedPnUser,
+        isLidUser,
+        isPnUser,
+        issueTcTokenIfNeeded,
+        jidDecode,
+        jidEncode,
+        jidNormalizedUser,
+        readTcToken,
+        transferDevice,
+    } = baileysMod;
+
+    const { authState, signalRepository, ws } = sock;
+    const lidMapping = signalRepository?.lidMapping;
+
+    const userDevices = async (users) => {
+        if (!users || !users.length) return [];
+        const devices = await sock.getUSyncDevices(users.map((u) => jidNormalizedUser(u)), true, false);
+        return [
+            ...new Set(
+                (devices || [])
+                    .map(({ jid }) => jid)
+                    .filter((jid) => jid && !isHostedPnUser(jid) && !isHostedLidUser(jid) && jidDecode(jid)?.device !== 99)
+            ),
+        ];
+    };
+
+    const encryptForDevices = async (devices, plaintext, policy = 'skipUnverifiablePrekeys') => {
+        const requireAll = policy === 'requireAll';
+        if (typeof assertMeId === 'function') assertMeId(authState.creds);
+        const ringDevices = [...new Set(devices || [])];
+        if (!ringDevices.length) throw new Error('No devices to key');
+        await sock.assertSessions(ringDevices);
+        const account = authState.creds?.account;
+        const deviceKeys = [];
+        let requiresIdentity = false;
+
+        for (const jid of ringDevices) {
+            try {
+                const { type, ciphertext } = await signalRepository.encryptMessage({ jid, data: plaintext });
+                if (type === 'pkmsg') {
+                    requiresIdentity = true;
+                    if (!account) throw new Error('Missing call device identity');
+                }
+                deviceKeys.push({ jid, type, ciphertext });
+            } catch (err) {
+                if (requireAll) throw err;
+                sock.onUnexpectedError?.(err instanceof Error ? err : new Error(String(err)), 'encrypting a call key');
+            }
+        }
+        if (!deviceKeys.length) {
+            throw new Error(requiresIdentity && !account ? 'Missing call device identity' : 'No devices could be keyed');
+        }
+        return {
+            deviceKeys,
+            ringDevices,
+            ...(requiresIdentity && account && typeof encodeSignedDeviceIdentity === 'function'
+                ? { deviceIdentity: encodeSignedDeviceIdentity(account, true) }
+                : {}),
+        };
+    };
+
+    return {
+        ownLid: () => authState?.creds?.me?.lid || sock.user?.lid,
+        ownPn: () => authState?.creds?.me?.id || sock.user?.id,
+        isConnected: () => {
+            if (typeof sock.getStatus === 'function') {
+                return sock.getStatus() === 'open' && Boolean(ws?.isOpen);
+            }
+            return Boolean(ws?.isOpen);
+        },
+        generateRequestId: () => sock.generateMessageTag(),
+        async namespaceAlias(jid) {
+            if (!lidMapping) return undefined;
+            if (isHostedLidUser(jid)) {
+                const lid = jidDecode(jid);
+                const pn = lid && (await lidMapping.getPNForLID(jidEncode(lid.user, 'lid')));
+                const user = jidDecode(pn || undefined)?.user;
+                return user ? transferDevice(jid, jidEncode(user, 'hosted')) : undefined;
+            }
+            if (isLidUser(jid)) {
+                return (await lidMapping.getPNForLID(jid)) ?? undefined;
+            }
+            const pn = isHostedPnUser(jid) ? jid : jidNormalizedUser(jid);
+            const lid = await lidMapping.getLIDForPN(pn);
+            return lid ? transferDevice(jid, lid) : undefined;
+        },
+        async learnIdentity(lid, pn, _offline, hasUsername) {
+            if (hasUsername || !lidMapping) return;
+            const lidAddress = jidDecode(lid);
+            const pnAddress = jidDecode(pn);
+            if (
+                !lidAddress?.user ||
+                !pnAddress?.user ||
+                (!isLidUser(lid) && !isHostedLidUser(lid)) ||
+                (!isPnUser(jidNormalizedUser(pn)) && !isHostedPnUser(pn))
+            ) {
+                return;
+            }
+            const lidUser = jidEncode(lidAddress.user, 'lid');
+            const pnUser = jidEncode(pnAddress.user, 's.whatsapp.net');
+            await lidMapping.storeLIDPNMappings([{ lid: lidUser, pn: pnUser }]);
+            if (typeof signalRepository.migrateSession === 'function') {
+                await signalRepository.migrateSession(transferDevice(pn, isHostedPnUser(pn) ? pn : pnUser), lidUser);
+            }
+        },
+        async resolvePeer(jid) {
+            const user = jidNormalizedUser(jid);
+            if (isLidUser(user)) return user;
+            if (!isPnUser(user)) throw new Error('Expected a PN or LID call peer');
+            let lid = lidMapping ? await lidMapping.getLIDForPN(user) : null;
+            if (!lid && typeof sock.getUSyncDevices === 'function') {
+                await sock.getUSyncDevices([user], false, false);
+                lid = lidMapping ? await lidMapping.getLIDForPN(user) : null;
+            }
+            if (!lid) throw new Error('No known LID for the call peer');
+            return jidNormalizedUser(lid);
+        },
+        async prepareKeys(peer, plaintext) {
+            const ringDevices = await userDevices([peer]);
+            if (!ringDevices.length) throw new Error('No callable devices for the peer');
+            return encryptForDevices(ringDevices, plaintext);
+        },
+        userDevices,
+        async groupParticipants(group) {
+            const { participants } = await sock.groupMetadata(group);
+            return [...new Set((participants || []).map(({ id }) => jidNormalizedUser(id)))];
+        },
+        encryptForDevices,
+        decrypt: (jid, type, ciphertext) => signalRepository.decryptMessage({ jid, type, ciphertext }),
+        readToken: async (jid) => {
+            if (typeof readTcToken === 'function') {
+                return readTcToken(sock, jid);
+            }
+            try {
+                const map = await authState?.keys?.get?.('tctoken', [jid]);
+                const entry = map?.[jid];
+                return entry?.token instanceof Uint8Array ? entry.token : (entry?.token ? Buffer.from(entry.token) : undefined);
+            } catch (_) {
+                return undefined;
+            }
+        },
+        issueToken: async (jid) => {
+            if (typeof issueTcTokenIfNeeded === 'function') {
+                await issueTcTokenIfNeeded(sock, jid);
+            }
+        },
+        async sendNode(bytes) {
+            const decoded = await decodeBinaryNode(Buffer.from(bytes));
+            await sock.sendNode(decoded);
+        },
+        watchAck(id) {
+            const event = DEF_TAG_PREFIX + id;
+            if (ws.listenerCount(event)) throw new Error('Duplicate call request ID');
+            let fail = () => {};
+            const promise = new Promise((resolve, reject) => {
+                const cleanup = () => {
+                    ws.off(event, onResponse);
+                    sock.ev.off('connection.update', onConnectionUpdate);
+                };
+                const onResponse = (node) => {
+                    if (node.tag !== 'ack' && node.tag !== 'receipt' && node.tag !== 'iq') return;
+                    try {
+                        const encoded = encodeBinaryNode(node);
+                        cleanup();
+                        resolve(encoded);
+                    } catch (err) {
+                        cleanup();
+                        reject(err);
+                    }
+                };
+                const onConnectionUpdate = ({ connection, lastDisconnect } = {}) => {
+                    if (connection === 'close') {
+                        fail(lastDisconnect?.error ?? new Error('Socket disconnected'));
+                    }
+                };
+                fail = (error) => {
+                    cleanup();
+                    reject(error);
+                };
+                ws.on(event, onResponse);
+                sock.ev.on('connection.update', onConnectionUpdate);
+            });
+            void promise.catch(() => {});
+            return { promise, cancel: () => fail(new Error('Call ack cancelled')) };
+        },
+        dialRelay,
+    };
+}
+
+function tapCallStanzas(sock, encodeBinaryNode, onNode) {
+    const report = (err) =>
+        sock.onUnexpectedError?.(err instanceof Error ? err : new Error(String(err)), 'forwarding a call stanza');
+
+    if (typeof sock.setCallStanzaHandler === 'function') {
+        const handler = async (node) => {
+            try {
+                const decision = await onNode(encodeBinaryNode(node));
+                return { ack: decision === 'handled' ? 'handled' : 'baileys' };
+            } catch (err) {
+                report(err);
+                return { ack: 'baileys' };
+            }
+        };
+        sock.setCallStanzaHandler(handler);
+        installedCallHandlers.set(sock, handler);
+        return () => {
+            if (installedCallHandlers.get(sock) !== handler) return;
+            installedCallHandlers.delete(sock);
+            sock.setCallStanzaHandler?.(undefined);
+        };
+    }
+
+    const onRaw = (node) => {
+        Promise.resolve(onNode(encodeBinaryNode(node))).catch(report);
+    };
+    sock.ws?.on?.('CB:call', onRaw);
+    return () => {
+        sock.ws?.off?.('CB:call', onRaw);
+    };
+}
+
+/**
+ * Per-tenant WhatsApp Web VoIP Call Bridge.
+ * Manages:
+ *  - baileys-voip WASM engine bound to the tenant's active WhatsApp socket
+ *  - Dual relay dialer (node-datachannel on server + transparent browser RTCPeerConnection fallback)
+ *  - Live 2-way 16 kHz mono PCM audio & Annex-B H.264 video over /ws/call
+ *  - State sync back to June Web UI + webChatStore call cards
+ */
+function createVoipBridge(opts = {}) {
+    const {
+        getSock,
+        canonicalChat = (j) => String(j || ''),
+        displayNameFor = (j) => String(j || ''),
+        onIncoming = () => {},
+        onCallEnded = () => {},
+        onEndedElsewhere = () => {},
+        onMissed = () => {},
+        onStateChange = () => {},
+        voipRuntimeOverride = null,
+        log = () => {},
+    } = opts;
+
+    const clients = new Set(); // active WebSocket clients on /ws/call
+    const ringing = new Map(); // callId -> { id, incoming, peerJid, rawFrom, caller, name, isVideo, isGroup, groupJid, ts }
+    const browserRelays = new Map(); // relayId -> { connection, ws }
+    let relaySeq = 1;
+
+    let mods = null;
+    let available = false;
+    let unavailableReason = 'Initializing calling engine…';
+    let attachedSock = null;
+    let engine = null;
+    let untap = null;
+    let onConnClose = null;
+    let onSockCallEv = null;
+    let ingestQueue = Promise.resolve();
+    let destroyed = false;
+
+    // Active call state (1:1 or group)
+    let active = null; // { call, id, peerJid, name, direction, isVideo, isGroup, status, startedAt, activeSinceMs, muted, videoEnabled, audioSub, videoSub, remoteAudioStream, remoteVideoStream }
+    const accepting = new Set();
+
+    // Live audio capture pipeline (Browser mic -> Worker LiveAudio -> WASM MLow/Opus)
+    let audioPlayer = null;
+    let videoPlayer = null;
+    let videoInput = null;
+    let videoInputFull = false;
+    let videoFormat = { width: 640, height: 480 };
+    const VIDEO_INPUT_MAX = 256 * 1024;
+    const micQueue = [];
+    let micPending = new Int16Array(0);
+
+    function wsSendJson(ws, obj) {
+        if (!ws || ws.readyState !== 1) return;
+        try { ws.send(JSON.stringify(obj)); } catch (_) {}
+    }
+
+    function broadcastJson(obj) {
+        const str = JSON.stringify(obj);
+        for (const ws of clients) {
+            if (ws.readyState === 1) {
+                try { ws.send(str); } catch (_) {}
+            }
+        }
+    }
+
+    function broadcastBinary(tag, payload) {
+        if (!clients.size) return;
+        const buf = Buffer.isBuffer(payload)
+            ? payload
+            : Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength);
+        const frame = Buffer.allocUnsafe(buf.length + 1);
+        frame[0] = tag;
+        buf.copy(frame, 1);
+        for (const ws of clients) {
+            if (ws.readyState !== 1) continue;
+            if ((ws.bufferedAmount || 0) > 512 * 1024) continue; // shed stale frames under congestion
+            try { ws.send(frame, { binary: true }); } catch (_) {}
+        }
+    }
+
+    function sendRelayPacketToBrowser(ws, relayId, packet) {
+        if (!ws || ws.readyState !== 1) return;
+        if ((ws.bufferedAmount || 0) > 512 * 1024) return;
+        const idBuf = Buffer.from(String(relayId), 'utf8');
+        const pktBuf = Buffer.isBuffer(packet)
+            ? packet
+            : Buffer.from(packet.buffer, packet.byteOffset, packet.byteLength);
+        const frame = Buffer.allocUnsafe(2 + idBuf.length + pktBuf.length);
+        frame[0] = VOIP_TAG.relayToBrowser;
+        frame[1] = idBuf.length;
+        idBuf.copy(frame, 2);
+        pktBuf.copy(frame, 2 + idBuf.length);
+        try { ws.send(frame, { binary: true }); } catch (_) {}
+    }
+
+    function pickRelayBrowserClient() {
+        for (const ws of clients) {
+            if (ws.readyState === 1 && ws._juneSupportsBrowserRelay) return ws;
+        }
+        for (const ws of clients) {
+            if (ws.readyState === 1) return ws;
+        }
+        return null;
+    }
+
+    function createBrowserWsRelayDialer(openRelayFn) {
+        return (endpoint, events) => {
+            const ws = pickRelayBrowserClient();
+            if (!ws) {
+                return Promise.reject(new Error('No active browser call WebSocket for relay fallback'));
+            }
+            const relayId = `r${relaySeq++}`;
+            return openRelayFn(
+                events,
+                { timeoutMs: 12000 },
+                async (connection) => {
+                    browserRelays.set(relayId, { connection, ws });
+                    wsSendJson(ws, {
+                        type: 'relay_dial',
+                        relayId,
+                        endpoint: {
+                            ip: endpoint.ip,
+                            port: endpoint.port,
+                            iceUfrag: endpoint.iceUfrag,
+                            icePwd: endpoint.icePwd,
+                        },
+                    });
+                },
+                () => {
+                    const entry = browserRelays.get(relayId);
+                    if (entry) {
+                        browserRelays.delete(relayId);
+                        wsSendJson(entry.ws, { type: 'relay_close', relayId });
+                    }
+                }
+            );
+        };
+    }
+
+    function createSmartRelayDialer(m) {
+        const nodeDialer = m.hasNodeDatachannel && typeof m.createNodeDatachannelDialer === 'function'
+            ? m.createNodeDatachannelDialer({ timeoutMs: 7000 })
+            : null;
+        const browserDialer = typeof m.openRelay === 'function'
+            ? createBrowserWsRelayDialer(m.openRelay)
+            : null;
+
+        return async (endpoint, events) => {
+            if (nodeDialer) {
+                let firstErr = null;
+                try {
+                    return await nodeDialer(endpoint, events);
+                } catch (err) {
+                    firstErr = err;
+                    if (!browserDialer || !pickRelayBrowserClient()) throw err;
+                    log(`[voip] Server node-datachannel relay failed (${err?.message}); falling back to browser RTCPeerConnection relay`);
+                }
+                if (firstErr && browserDialer) {
+                    return browserDialer(endpoint, events);
+                }
+            }
+            if (browserDialer) {
+                return browserDialer(endpoint, events);
+            }
+            throw new Error('No VoIP relay dialer available (install node-datachannel or keep June Web call tab open)');
+        };
+    }
+
+    function ensurePlayers(m) {
+        if (audioPlayer) return;
+        const FRAME_SAMPLES = m.FRAME_SAMPLES || 960;
+        const SAMPLE_RATE = m.SAMPLE_RATE || 16000;
+
+        class LiveMicResource extends m.AudioResource {
+            constructor() {
+                super(new Readable({ read() {} }), { metadata: undefined });
+            }
+            get ended() { return false; }
+            get readable() { return true; }
+            read() {
+                const frame = new Int16Array(FRAME_SAMPLES);
+                const queued = micQueue.shift();
+                if (queued) frame.set(queued);
+                this.playbackDuration += (FRAME_SAMPLES * 1000) / SAMPLE_RATE;
+                return frame;
+            }
+        }
+
+        audioPlayer = m.createAudioPlayer({ behaviors: { noSubscriber: 'play' } });
+        audioPlayer.play(new LiveMicResource());
+
+        if (typeof m.createVideoPlayer === 'function') {
+            videoPlayer = m.createVideoPlayer();
+            resetVideoInput(m);
+        }
+    }
+
+    function resetVideoInput(m) {
+        if (!videoPlayer || typeof m?.createVideoResource !== 'function') return;
+        try { videoInput?.destroy?.(); } catch (_) {}
+        const input = new Readable({ read() {} });
+        videoInput = input;
+        videoInputFull = false;
+        videoPlayer.play(m.createVideoResource(input, { ...videoFormat, fps: 15, inputType: m.VideoStreamType.H264 }));
+    }
+
+    function pushMicBytes(buf) {
+        const frameSamples = mods?.FRAME_SAMPLES || 960;
+        const byteLen = buf.byteLength & ~1;
+        if (byteLen < 2) return;
+        const pcm = new Int16Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + byteLen));
+        const joined = new Int16Array(micPending.length + pcm.length);
+        joined.set(micPending);
+        joined.set(pcm, micPending.length);
+        let i = 0;
+        for (; i + frameSamples <= joined.length; i += frameSamples) {
+            micQueue.push(joined.slice(i, i + frameSamples));
+        }
+        micPending = joined.slice(i);
+        while (micQueue.length > 10) micQueue.shift();
+    }
+
+    function pushCameraBytes(buf) {
+        if (!videoInput || !mods) return;
+        if (videoInputFull) {
+            if (videoInput.readableLength > 0) return;
+            const isIdr = typeof mods.splitNalUnits === 'function'
+                && mods.splitNalUnits(buf).some((nal) => mods.nalType(nal) === mods.NalUnitType.Idr);
+            if (!isIdr) {
+                broadcastJson({ type: 'keyframe' });
+                return;
+            }
+            videoInputFull = false;
+        } else if (videoInput.readableLength > VIDEO_INPUT_MAX) {
+            videoInputFull = true;
+            return;
+        }
+        videoInput.push(Buffer.from(buf));
+    }
+
+    function snapshotState() {
+        const ringList = [...ringing.values()].map((r) => ({
+            id: r.id,
+            peerJid: r.peerJid,
+            name: r.name || displayNameFor(r.peerJid),
+            isVideo: !!r.isVideo,
+            isGroup: !!r.isGroup,
+            groupJid: r.groupJid || null,
+            ts: r.ts,
+        }));
+        const activeSnap = active
+            ? {
+                id: active.id,
+                peerJid: active.peerJid,
+                name: active.name || displayNameFor(active.peerJid),
+                direction: active.direction,
+                isVideo: !!active.isVideo,
+                isGroup: !!active.isGroup,
+                status: active.status,
+                startedAt: active.startedAt,
+                activeSinceMs: active.activeSinceMs || null,
+                muted: !!active.muted,
+                videoEnabled: !!active.videoEnabled,
+                peerVideo: active.peerVideo || 'disabled',
+            }
+            : null;
+        return {
+            available,
+            reason: available ? null : unavailableReason,
+            hasServerRelay: Boolean(mods?.hasNodeDatachannel),
+            ringing: ringList,
+            active: activeSnap,
+        };
+    }
+
+    function emitState() {
+        const snap = snapshotState();
+        broadcastJson({ type: 'voip_state', ...snap });
+        try { onStateChange(snap); } catch (_) {}
+    }
+
+    function clearMicBuffers() {
+        micQueue.length = 0;
+        micPending = new Int16Array(0);
+    }
+
+    function detachActiveMedia(rec) {
+        if (!rec) return;
+        try { rec.audioSub?.unsubscribe?.(); } catch (_) {}
+        try { rec.videoSub?.unsubscribe?.(); } catch (_) {}
+        try { rec.remoteAudioStream?.destroy?.(); } catch (_) {}
+        try { rec.remoteVideoStream?.destroy?.(); } catch (_) {}
+        clearMicBuffers();
+    }
+
+    function bindActiveCall(call, meta) {
+        if (active && active.id !== call.id) {
+            try { active.call.hangup?.(); } catch (_) {}
+            detachActiveMedia(active);
+        }
+        clearMicBuffers();
+        const peerJid = canonicalChat(meta.peerJid || call.peer || '');
+        const rec = {
+            call,
+            id: call.id,
+            peerJid,
+            name: meta.name || displayNameFor(peerJid),
+            direction: meta.direction,
+            isVideo: !!meta.isVideo,
+            isGroup: !!meta.isGroup,
+            status: call.status || (meta.direction === 'outgoing' ? 'offering' : 'connecting'),
+            startedAt: meta.ts || Date.now(),
+            activeSinceMs: null,
+            muted: false,
+            videoEnabled: !!meta.isVideo,
+            peerVideo: meta.isVideo ? 'enabled' : 'disabled',
+            audioSub: null,
+            videoSub: null,
+            remoteAudioStream: null,
+            remoteVideoStream: null,
+            finalized: false,
+        };
+        active = rec;
+
+        if (audioPlayer && typeof call.subscribe === 'function') {
+            rec.audioSub = call.subscribe(audioPlayer);
+        }
+        if (videoPlayer && typeof call.subscribe === 'function') {
+            rec.videoSub = call.subscribe(videoPlayer);
+        }
+
+        const attachRemoteStreams = () => {
+            if (active !== rec || rec.finalized) return;
+            const targetPeer = call.peer || rec.peerJid;
+            if (!rec.remoteAudioStream && call.receiver?.subscribe && targetPeer) {
+                try {
+                    const stream = call.receiver.subscribe(targetPeer);
+                    rec.remoteAudioStream = stream;
+                    stream.on('data', (chunk) => {
+                        if (active === rec) broadcastBinary(VOIP_TAG.remoteAudio, chunk);
+                    });
+                    stream.on('error', () => {});
+                } catch (_) {}
+            }
+            if ((rec.isVideo || rec.peerVideo === 'enabled') && !rec.remoteVideoStream && call.receiver?.video && targetPeer) {
+                try {
+                    const vstream = call.receiver.video(targetPeer);
+                    rec.remoteVideoStream = vstream;
+                    vstream.on('data', (chunk) => {
+                        if (active === rec) broadcastBinary(VOIP_TAG.remoteVideo, chunk);
+                    });
+                    vstream.on('error', () => {});
+                } catch (_) {}
+            }
+        };
+
+        call.on('stateChange', (_oldState, newState) => {
+            if (active !== rec) return;
+            const nextStatus = typeof newState === 'string' ? newState : newState?.status;
+            rec.status = nextStatus || call.status;
+            if (rec.status === 'active' || rec.status === mods?.CallStatus?.Active) {
+                if (!rec.activeSinceMs) rec.activeSinceMs = Date.now();
+                attachRemoteStreams();
+            }
+            if (rec.status === 'ended' || rec.status === mods?.CallStatus?.Ended) {
+                finalizeActiveCall(rec, newState?.reason || call.state?.reason || 'ended');
+                return;
+            }
+            emitState();
+        });
+
+        call.on('peerVideo', (state) => {
+            if (active !== rec) return;
+            rec.peerVideo = state || 'disabled';
+            if (state === 'enabled' || state === 'running') {
+                rec.isVideo = true;
+                attachRemoteStreams();
+            }
+            emitState();
+        });
+
+        call.on('videoUpgradeRequest', () => {
+            if (active !== rec) return;
+            broadcastJson({ type: 'video_upgrade_request', callId: rec.id, peerJid: rec.peerJid });
+        });
+
+        call.on('keyframeNeeded', () => {
+            if (active === rec) broadcastJson({ type: 'keyframe', callId: rec.id });
+        });
+
+        call.on('error', (err) => {
+            log(`[voip] Call ${rec.id} error: ${err?.message || err}`);
+            broadcastJson({ type: 'voip_error', callId: rec.id, error: err?.message || 'Call media error' });
+        });
+
+        if (rec.status === 'active' || rec.status === mods?.CallStatus?.Active) {
+            rec.activeSinceMs = Date.now();
+            attachRemoteStreams();
+        }
+        emitState();
+        return rec;
+    }
+
+    function finalizeActiveCall(rec, reason) {
+        if (!rec || rec.finalized) return;
+        rec.finalized = true;
+        detachActiveMedia(rec);
+        const wasActive = Boolean(rec.activeSinceMs);
+        const durationSecs = wasActive
+            ? Math.max(1, Math.round((Date.now() - rec.activeSinceMs) / 1000))
+            : 0;
+        if (active === rec) active = null;
+        emitState();
+        try {
+            onCallEnded({
+                callId: rec.id,
+                peerJid: rec.peerJid,
+                direction: rec.direction,
+                isVideo: rec.isVideo,
+                isGroup: rec.isGroup,
+                durationSecs,
+                wasActive,
+                reason: String(reason || 'ended'),
+                ts: rec.startedAt,
+            });
+        } catch (_) {}
+    }
+
+    function handleEngineNotice(notice) {
+        if (!notice?.call_id) return;
+        const callId = notice.call_id;
+        const prev = ringing.get(callId);
+        ringing.delete(callId);
+        const peerJid = prev?.peerJid || canonicalChat(notice.from || '');
+        emitState();
+        if (notice.type === 'missed') {
+            try { onMissed({ callId, peerJid, reason: notice.reason || 'missed', info: notice }); } catch (_) {}
+        } else {
+            try {
+                onEndedElsewhere({
+                    callId,
+                    peerJid,
+                    outcome: notice.outcome || 'accepted',
+                    info: notice,
+                });
+            } catch (_) {}
+        }
+    }
+
+    function handleEngineDispatch(wire, noticed) {
+        const action = wire?.action;
+        if (!action?.call_id) return;
+        if (active && active.id === action.call_id && typeof active.call.signal === 'function') {
+            active.call.signal(action);
+            return;
+        }
+        switch (action.type) {
+            case 'offer': {
+                if (wire.offline) return;
+                const callId = action.call_id;
+                const rawPeer = action.caller_pn || action.call_creator || wire.from || '';
+                const groupJid = action.group_jid || wire.group?.groupJid || null;
+                const isGroup = Boolean(action.is_group || groupJid || wire.group);
+                const peerJid = isGroup && groupJid ? canonicalChat(groupJid) : canonicalChat(rawPeer);
+                const entry = {
+                    id: callId,
+                    wire,
+                    peerJid,
+                    rawFrom: wire.from,
+                    caller: action.call_creator,
+                    name: wire.notify || displayNameFor(peerJid),
+                    isVideo: Boolean(action.is_video),
+                    isGroup,
+                    groupJid,
+                    ts: wire.timestamp ? (wire.timestamp > 1e12 ? wire.timestamp : wire.timestamp * 1000) : Date.now(),
+                };
+                ringing.set(callId, entry);
+                emitState();
+                try { onIncoming(entry); } catch (_) {}
+                return;
+            }
+            case 'terminate':
+            case 'reject': {
+                const callId = action.call_id;
+                const prev = ringing.get(callId);
+                if (ringing.delete(callId) && !noticed.has(callId)) {
+                    emitState();
+                    const reason = String(action.reason || '').toLowerCase();
+                    if (reason.includes('accept')) {
+                        try { onEndedElsewhere({ callId, peerJid: prev?.peerJid, outcome: 'accepted', info: wire }); } catch (_) {}
+                    } else if (reason.includes('reject')) {
+                        try { onEndedElsewhere({ callId, peerJid: prev?.peerJid, outcome: 'rejected', info: wire }); } catch (_) {}
+                    } else {
+                        try { onMissed({ callId, peerJid: prev?.peerJid, reason: action.reason || 'remote', info: wire }); } catch (_) {}
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    async function ingestStanza(bytes) {
+        if (!engine || destroyed) return 'baileys';
+        const ingested = await engine.ingest(bytes);
+        const ack = ingested?.ack === 'engine' ? 'handled' : 'baileys';
+        if (destroyed) return ack;
+        const noticed = new Set();
+        for (const notice of ingested?.notices || []) {
+            noticed.add(notice.call_id);
+            try { handleEngineNotice(notice); } catch (_) {}
+        }
+        if (ingested?.call) {
+            try { handleEngineDispatch(ingested.call, noticed); } catch (_) {}
+        }
+        for (const ctrl of ingested?.controls || []) {
+            try { handleEngineDispatch(ctrl, noticed); } catch (_) {}
+        }
+        return ack;
+    }
+
+    function detachSocket() {
+        if (untap) {
+            try { untap(); } catch (_) {}
+            untap = null;
+        }
+        if (attachedSock) {
+            if (onConnClose) try { attachedSock.ev?.off?.('connection.update', onConnClose); } catch (_) {}
+            if (onSockCallEv) try { attachedSock.ev?.off?.('call', onSockCallEv); } catch (_) {}
+        }
+        onConnClose = null;
+        onSockCallEv = null;
+        attachedSock = null;
+        if (active) {
+            try { active.call.connectionLost?.(); } catch (_) {}
+            finalizeActiveCall(active, 'disconnected');
+        }
+        ringing.clear();
+        try { engine?.disconnect?.(); } catch (_) {}
+        engine = null;
+    }
+
+    async function attachSocket(sock) {
+        if (!sock || destroyed) return false;
+        if (attachedSock === sock && engine) return available;
+        detachSocket();
+
+        try {
+            mods = voipRuntimeOverride
+                ? (typeof voipRuntimeOverride === 'function' ? await voipRuntimeOverride() : voipRuntimeOverride)
+                : await loadVoipModules();
+        } catch (err) {
+            available = false;
+            unavailableReason = `VoIP engine failed to load: ${err?.message || err}`;
+            log(`[voip] ${unavailableReason}`);
+            emitState();
+            return false;
+        }
+
+        if (!mods || !mods.wasm) {
+            available = false;
+            unavailableReason = 'baileys-voip is not installed on this worker node';
+            emitState();
+            return false;
+        }
+
+        try {
+            ensurePlayers(mods);
+            const dialRelay = createSmartRelayDialer(mods);
+            const host = mods.createHostOverride
+                ? mods.createHostOverride(sock, dialRelay)
+                : createJuneVoipHost(sock, mods.baileysMod, dialRelay);
+
+            if (typeof mods.wasmMod?.forwardEngineLogs === 'function') {
+                try { mods.wasmMod.forwardEngineLogs(mods.wasm, null); } catch (_) {}
+            }
+            engine = new mods.wasm.VoipEngine(host);
+            attachedSock = sock;
+
+            const encodeFn = mods.baileysMod?.encodeBinaryNode || ((n) => Buffer.from(JSON.stringify(n)));
+            untap = tapCallStanzas(sock, encodeFn, (stanzaBytes) => {
+                const settled = ingestQueue
+                    .then(() => ingestStanza(stanzaBytes), () => ingestStanza(stanzaBytes))
+                    .catch((err) => {
+                        log(`[voip] Stanza ingest error: ${err?.message || err}`);
+                        return 'baileys';
+                    });
+                ingestQueue = settled;
+                return settled;
+            });
+
+            onConnClose = ({ connection } = {}) => {
+                if (connection !== 'close') return;
+                if (active) {
+                    try { active.call.connectionLost?.(); } catch (_) {}
+                    finalizeActiveCall(active, 'connection_closed');
+                }
+                ringing.clear();
+                try { engine?.disconnect?.(); } catch (_) {}
+                emitState();
+            };
+            onSockCallEv = (events) => {
+                for (const ev of events || []) {
+                    if (ev?.status === 'ringing' && active && active.id === ev.id) {
+                        try { active.call.ringing?.(); } catch (_) {}
+                        active.status = 'ringing';
+                        emitState();
+                    }
+                }
+            };
+            sock.ev?.on?.('connection.update', onConnClose);
+            sock.ev?.on?.('call', onSockCallEv);
+
+            available = true;
+            unavailableReason = null;
+            emitState();
+            return true;
+        } catch (err) {
+            available = false;
+            unavailableReason = `VoIP initialization error: ${err?.message || err}`;
+            log(`[voip] ${unavailableReason}`);
+            emitState();
+            return false;
+        }
+    }
+
+    // ─── Public Call Controls (used by both /ws/call and REST /api/call/*) ───
+    async function acceptCall(callId, { video = false, fps } = {}) {
+        if (!available || !engine) {
+            throw new Error(unavailableReason || 'Voice calling engine is not ready on this node');
+        }
+        const id = callId || [...ringing.keys()][0];
+        const entry = id ? ringing.get(id) : null;
+        if (!entry || accepting.has(id)) {
+            throw new Error('Call is no longer ringing');
+        }
+        if (video && !entry.isVideo) {
+            throw new Error('Cannot accept a voice call with video');
+        }
+        accepting.add(id);
+        try {
+            const wasmCall = await engine.accept(id, !!video, fps);
+            ringing.delete(id);
+            const call = new mods.Call(wasmCall, 'incoming', {
+                kind: entry.isGroup ? 'group' : 'direct',
+                video: !!video,
+            });
+            call.refresh?.();
+            bindActiveCall(call, {
+                peerJid: entry.peerJid,
+                name: entry.name,
+                direction: 'incoming',
+                isVideo: !!video,
+                isGroup: entry.isGroup,
+                ts: entry.ts,
+            });
+            return snapshotState();
+        } catch (err) {
+            ringing.delete(id);
+            emitState();
+            throw err;
+        } finally {
+            accepting.delete(id);
+        }
+    }
+
+    async function rejectCall(callId) {
+        const id = callId || [...ringing.keys()][0];
+        if (!id) throw new Error('No ringing call to decline');
+        if (accepting.has(id)) throw new Error('Call is currently being accepted');
+        const entry = ringing.get(id);
+        ringing.delete(id);
+        if (engine && available) {
+            if (entry) {
+                await engine.reject(id);
+            } else if (typeof engine.rejectCall === 'function') {
+                await engine.rejectCall(id, '', '');
+            }
+        } else {
+            const sock = getSock?.();
+            if (sock && typeof sock.rejectCall === 'function' && entry?.rawFrom) {
+                await sock.rejectCall(id, entry.rawFrom);
+            } else {
+                throw new Error(unavailableReason || 'Unable to reject call');
+            }
+        }
+        emitState();
+        return snapshotState();
+    }
+
+    async function placeCall(jid, { video = false, fps } = {}) {
+        if (!available || !engine) {
+            throw new Error(unavailableReason || 'Voice calling engine is not ready on this node');
+        }
+        if (!jid || typeof jid !== 'string') throw new Error('Invalid call recipient');
+        if (active) throw new Error('Another call is already in progress');
+        const target = canonicalChat(jid);
+        const wasmCall = await engine.call(target, !!video, fps);
+        const call = new mods.Call(wasmCall, 'outgoing', { kind: 'direct', video: !!video });
+        call.refresh?.();
+        bindActiveCall(call, {
+            peerJid: target,
+            name: displayNameFor(target),
+            direction: 'outgoing',
+            isVideo: !!video,
+            isGroup: false,
+            ts: Date.now(),
+        });
+        return snapshotState();
+    }
+
+    async function hangupCall(callId) {
+        if (!active) return snapshotState();
+        if (callId && active.id !== callId) return snapshotState();
+        const rec = active;
+        try {
+            await rec.call.hangup();
+        } finally {
+            finalizeActiveCall(rec, 'hangup');
+        }
+        return snapshotState();
+    }
+
+    async function setMuted(muted, callId) {
+        if (!active) throw new Error('No active call');
+        if (callId && active.id !== callId) throw new Error('Call ID mismatch');
+        await active.call.setMuted(Boolean(muted));
+        active.muted = Boolean(muted);
+        emitState();
+        return snapshotState();
+    }
+
+    async function startVideo(callId) {
+        if (!active) throw new Error('No active call');
+        if (callId && active.id !== callId) throw new Error('Call ID mismatch');
+        await active.call.startVideo();
+        active.videoEnabled = true;
+        active.isVideo = true;
+        emitState();
+        return snapshotState();
+    }
+
+    async function stopVideo(callId) {
+        if (!active) throw new Error('No active call');
+        if (callId && active.id !== callId) throw new Error('Call ID mismatch');
+        await active.call.stopVideo();
+        active.videoEnabled = false;
+        emitState();
+        return snapshotState();
+    }
+
+    async function acceptVideo(callId) {
+        if (!active) throw new Error('No active call');
+        if (callId && active.id !== callId) throw new Error('Call ID mismatch');
+        await active.call.acceptVideo();
+        active.videoEnabled = true;
+        active.isVideo = true;
+        emitState();
+        return snapshotState();
+    }
+
+    // ─── Attach an authenticated Browser WebSocket (/ws/call) ────────────────
+    function attachWs(ws) {
+        clients.add(ws);
+        ws._juneSupportsBrowserRelay = false;
+
+        // Send immediate state snapshot so the UI catches any currently ringing/active call.
+        wsSendJson(ws, { type: 'voip_state', ...snapshotState() });
+
+        ws.on('message', async (data, isBinary) => {
+            if (isBinary || Buffer.isBuffer(data) && data.length > 0 && data[0] >= 1 && data[0] <= 6 && !isLikelyJson(data)) {
+                const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+                if (buf.length < 2) return;
+                const tag = buf[0];
+                if (tag === VOIP_TAG.mic) {
+                    pushMicBytes(buf.subarray(1));
+                } else if (tag === VOIP_TAG.camera) {
+                    pushCameraBytes(buf.subarray(1));
+                } else if (tag === VOIP_TAG.relayFromBrowser) {
+                    const idLen = buf[1];
+                    if (buf.length >= 2 + idLen) {
+                        const relayId = buf.subarray(2, 2 + idLen).toString('utf8');
+                        const pkt = buf.subarray(2 + idLen);
+                        const entry = browserRelays.get(relayId);
+                        if (entry) entry.connection.packet(new Uint8Array(pkt.buffer, pkt.byteOffset, pkt.byteLength));
+                    }
+                }
+                return;
+            }
+
+            let msg;
+            try {
+                msg = JSON.parse(typeof data === 'string' ? data : data.toString('utf8'));
+            } catch (_) {
+                return;
+            }
+
+            const reply = (payload, err) => {
+                if (msg.reqId == null) return;
+                wsSendJson(ws, err
+                    ? { type: 'reply', reqId: msg.reqId, ok: false, error: err?.message || String(err) }
+                    : { type: 'reply', reqId: msg.reqId, ok: true, result: payload }
+                );
+            };
+
+            try {
+                switch (msg.type) {
+                    case 'hello':
+                        ws._juneSupportsBrowserRelay = Boolean(msg.browserRelay);
+                        wsSendJson(ws, { type: 'voip_state', ...snapshotState() });
+                        reply(snapshotState());
+                        break;
+                    case 'ping':
+                        wsSendJson(ws, { type: 'pong', ts: Date.now() });
+                        break;
+                    case 'accept':
+                        reply(await acceptCall(msg.callId, { video: !!msg.video }));
+                        break;
+                    case 'reject':
+                        reply(await rejectCall(msg.callId));
+                        break;
+                    case 'place':
+                        reply(await placeCall(msg.jid, { video: !!msg.video }));
+                        break;
+                    case 'hangup':
+                        reply(await hangupCall(msg.callId));
+                        break;
+                    case 'mute':
+                        reply(await setMuted(Boolean(msg.muted), msg.callId));
+                        break;
+                    case 'start_video':
+                        reply(await startVideo(msg.callId));
+                        break;
+                    case 'stop_video':
+                        reply(await stopVideo(msg.callId));
+                        break;
+                    case 'accept_video':
+                        reply(await acceptVideo(msg.callId));
+                        break;
+                    case 'video_format':
+                        if (msg.width > 0 && msg.height > 0 && mods) {
+                            videoFormat = { width: Math.min(1280, msg.width | 0), height: Math.min(720, msg.height | 0) };
+                            resetVideoInput(mods);
+                        }
+                        reply({ ok: true });
+                        break;
+                    case 'keyframe':
+                        try { active?.call?.requestKeyframe?.(); } catch (_) {}
+                        break;
+                    case 'relay_opened': {
+                        const entry = browserRelays.get(String(msg.relayId || ''));
+                        if (entry && entry.ws === ws) {
+                            entry.connection.open(
+                                (packet) => sendRelayPacketToBrowser(ws, msg.relayId, packet),
+                                () => ws.bufferedAmount || 0
+                            );
+                        }
+                        break;
+                    }
+                    case 'relay_closed': {
+                        const rid = String(msg.relayId || '');
+                        const entry = browserRelays.get(rid);
+                        if (entry && entry.ws === ws) {
+                            browserRelays.delete(rid);
+                            if (msg.reason) entry.connection.fail(String(msg.reason));
+                            else entry.connection.close();
+                        }
+                        break;
+                    }
+                    default:
+                        reply(null, new Error(`Unknown call command: ${msg.type}`));
+                }
+            } catch (err) {
+                reply(null, err);
+                wsSendJson(ws, { type: 'voip_error', error: err?.message || String(err) });
+            }
+        });
+
+        const cleanup = () => {
+            clients.delete(ws);
+            for (const [rid, entry] of browserRelays.entries()) {
+                if (entry.ws === ws) {
+                    browserRelays.delete(rid);
+                    try { entry.connection.fail('Browser call WebSocket disconnected'); } catch (_) {}
+                }
+            }
+        };
+        ws.on('close', cleanup);
+        ws.on('error', cleanup);
+    }
+
+    function isLikelyJson(buf) {
+        return buf.length > 0 && (buf[0] === 0x7b || buf[0] === 0x5b); // '{' or '['
+    }
+
+    async function destroy() {
+        destroyed = true;
+        detachSocket();
+        try { audioPlayer?.stop?.(true); } catch (_) {}
+        try { videoPlayer?.stop?.(true); } catch (_) {}
+        try { videoInput?.destroy?.(); } catch (_) {}
+        audioPlayer = null;
+        videoPlayer = null;
+        videoInput = null;
+        for (const ws of clients) {
+            try { ws.close(); } catch (_) {}
+        }
+        clients.clear();
+        browserRelays.clear();
+    }
+
+    return {
+        attachSocket,
+        detachSocket,
+        attachWs,
+        snapshotState,
+        acceptCall,
+        rejectCall,
+        placeCall,
+        hangupCall,
+        setMuted,
+        startVideo,
+        stopVideo,
+        acceptVideo,
+        destroy,
+        get available() { return available; },
+    };
+}
+
+module.exports = {
+    VOIP_TAG,
+    createVoipBridge,
+    loadVoipModules,
+    createJuneVoipHost,
+};

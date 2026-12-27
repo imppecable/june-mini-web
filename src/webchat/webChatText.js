@@ -721,6 +721,9 @@ function messageText(msg, opts) {
             if (info.outcome === 'ringing') {
                 return `📞 ${info.isVideo ? 'Video' : 'Voice'} call · Ringing`;
             }
+            if (info.outcome === 'answered_elsewhere') {
+                return `📞 ${info.isVideo ? 'Video' : 'Voice'} call · Answered on another device`;
+            }
             if (info.outcome === 'answered') {
                 const dur = formatCallDurationLabel(info.durationSecs);
                 return dur
@@ -1059,7 +1062,9 @@ function callLogInfoOf(msg, innerOpt, fallbackText) {
     if (c) {
         const rawOut = c.callOutcome;
         let outcome = 'missed';
-        if (rawOut === 0 || rawOut === 'CONNECTED' || rawOut === 4 || rawOut === 'ACCEPTED_ELSEWHERE') {
+        if (rawOut === 4 || rawOut === 'ACCEPTED_ELSEWHERE') {
+            outcome = 'answered_elsewhere';
+        } else if (rawOut === 0 || rawOut === 'CONNECTED') {
             outcome = 'answered';
         } else if (rawOut === 2 || rawOut === 'FAILED') {
             outcome = 'no answer';
@@ -1111,6 +1116,9 @@ function callLogInfoOf(msg, innerOpt, fallbackText) {
         }
         if (lower.includes('ringing')) {
             return { isVideo, isGroup: groupHint, outcome: 'ringing', direction: msg?.fromMe ? 'outgoing' : 'incoming', durationSecs: 0, missed: false };
+        }
+        if (lower.includes('answered on another device')) {
+            return { isVideo, isGroup: groupHint, outcome: 'answered_elsewhere', direction: msg?.fromMe ? 'outgoing' : 'incoming', durationSecs: 0, missed: false };
         }
         if (lower.includes('voice call') || lower.includes('video call')) {
             const durationSecs = parseCallDurationText(fallbackText);

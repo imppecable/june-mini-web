@@ -2314,6 +2314,8 @@ function renderCallLogCard(m) {
     sub = 'Ringing';
   } else if (cl.durationSecs > 0) {
     sub = formatCallDuration(cl.durationSecs);
+  } else if (cl.outcome === 'answered_elsewhere') {
+    sub = 'Answered on another device';
   } else if (isIncomingMissed) {
     sub = 'Tap to call back';
   } else if (cl.outcome === 'declined') {
@@ -2329,6 +2331,16 @@ function renderCallLogCard(m) {
   subRow.appendChild(el('span', 'call-card-time', fmtTime(m.ts)));
   col.appendChild(subRow);
   card.append(ico, col);
+  if (!ringing && !cl.isGroup && state.currentJid && !state.currentIsGroup && !state.currentIsChannel) {
+    card.classList.add('is-callable');
+    card.title = isVideo ? 'Click to start video call' : 'Click to start voice call';
+    card.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (typeof callbacks.onPlaceCall === 'function') {
+        callbacks.onPlaceCall(state.currentJid, { video: isVideo });
+      }
+    });
+  }
   return card;
 }
 

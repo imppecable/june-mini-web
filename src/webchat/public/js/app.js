@@ -12,6 +12,7 @@ import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncCha
 import { initSettings, openSettings, handleSettingsBack, isSettingsOpen } from './settings.js';
 import { initMetaAi, closeMetaAi, isMetaAiOpen, handleMetaAiProgress, handleMetaAiDone, handleMetaAiError, handleMetaAiSync } from './metaAi.js';
 import { initNotifications, handleIncomingMessageNotification, handleIncomingStatusNotification, handleIncomingCallNotification, playOutgoingSound } from './notifications.js';
+import { initVoip, applyVoipState, syncChatHeaderCallButtons, placeCall } from './voip.js';
 
 hydrateIcons(document);
 syncThemeIcons();
@@ -208,6 +209,7 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
     updateComposerState();
   }
   highlightActiveChat();
+  syncChatHeaderCallButtons();
 
   // Push mobile browser history state so hardware/gesture Back returns to chat list
   if (isTouchDevice() && history.state?.chat !== jid) {
@@ -310,6 +312,7 @@ function closeChat(fromPopState = false) {
   $('in-search').hidden = true;
   const jrBar = $('join-requests-bar');
   if (jrBar) jrBar.hidden = true;
+  syncChatHeaderCallButtons();
   highlightActiveChat();
 
   if (!fromPopState && isTouchDevice() && history.state?.chat) {
@@ -470,6 +473,7 @@ initChatList({
   onOpenChat: openChat,
   onOpenStatus: openStatusViewer,
   onChatsUpdated: syncHeadStatusRing,
+  onPlaceCall: (jid, opts) => placeCall(jid, opts),
 });
 
 initSettings({
@@ -500,6 +504,7 @@ initMessages({
   onOpenChat: openChat,
   onOpenStatus: openStatusViewer,
   onToggleBlock: toggleBlockCurrent,
+  onPlaceCall: (jid, opts) => placeCall(jid, opts),
 });
 
 initComposer({
@@ -542,6 +547,12 @@ initChatInfo({
 
 initMetaAi({
   onOpenImage: (url, caption) => openLightbox('image', url, caption),
+});
+
+initVoip({
+  onOpenChat: openChat,
+  onRefreshCalls: () => loadCalls(),
+  onRefreshMessages: () => { if (state.currentJid) loadMessages(true); },
 });
 
 /* ── Real-Time SSE Event Stream + Light Safety-Net Fallback ─────────────── */
@@ -604,6 +615,7 @@ const sse = createEventStream({
     if (payload?.notify) handleIncomingCallNotification(payload.notify);
     loadCalls();
   },
+  voip: (payload) => applyVoipState(payload),
   updates: (payload) => {
     if (payload?.notify) handleIncomingStatusNotification(payload.notify);
     scheduleUpdatesRefresh();

@@ -214,7 +214,7 @@ function extractHistorySyncExtras(sess, m, { isCurrent, log, historyDownloader }
     } catch (_) {}
 }
 
-function createSessionManager({ config, authStore, socketFactory, historyDownloader, metaAiClient, onSessionChange, log = console.log }) {
+function createSessionManager({ config, authStore, socketFactory, historyDownloader, metaAiClient, voipRuntimeOverride, onSessionChange, log = console.log }) {
     const makeSocket = socketFactory || defaultSocketFactory();
     const notifyChange = () => { try { onSessionChange?.(); } catch (_) {} };
 
@@ -323,6 +323,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             mediaCacheMaxEntries: 24,
             avatarCacheMax: 40,
             metaAiClient,
+            voipRuntimeOverride,
             onLogout: (req, res) => {
                 authStore.revokeUserCookie(req, res);
                 res.json({ ok: true });

@@ -320,6 +320,8 @@
           </div>
         </div>
         <div class="head-actions">
+          <button id="head-call-video" class="icon-btn" type="button" title="Video call" aria-label="Video call" hidden disabled data-icon="callVideo"></button>
+          <button id="head-call-voice" class="icon-btn" type="button" title="Voice call" aria-label="Voice call" hidden disabled data-icon="calls"></button>
           <button id="head-search" class="icon-btn" type="button" title="Search messages" aria-label="Search messages" disabled data-icon="search"></button>
           <button id="head-menu" class="icon-btn" type="button" title="Menu" aria-label="Chat menu" aria-haspopup="menu" aria-expanded="false" disabled data-icon="moreVert"></button>
         </div>
@@ -1024,6 +1026,74 @@
     <button id="lo-reload" class="btn-primary" type="button">Reload page</button>
   </div>
 </div>
+
+<!-- Incoming WhatsApp Web Call Popup (bottom-left floating card) -->
+<aside id="voip-incoming-popup" class="voip-incoming-popup" role="dialog" aria-label="Incoming call" hidden>
+  <div class="voip-in-head">
+    <div id="voip-in-avatar" class="voip-in-avatar"></div>
+    <div class="voip-in-meta">
+      <div id="voip-in-name" class="voip-in-name"></div>
+      <div id="voip-in-kind" class="voip-in-kind"></div>
+    </div>
+  </div>
+  <label class="voip-mic-row" aria-label="Select microphone">
+    <span class="voip-mic-ico" data-icon="mic"></span>
+    <select id="voip-in-mic" class="voip-mic-select">
+      <option value="">Default microphone</option>
+    </select>
+  </label>
+  <div class="voip-in-actions">
+    <button id="voip-in-decline" class="voip-btn voip-btn-decline" type="button">
+      <span data-icon="close"></span>
+      <span>Decline</span>
+    </button>
+    <button id="voip-in-accept" class="voip-btn voip-btn-accept" type="button">
+      <span data-icon="calls"></span>
+      <span>Accept</span>
+    </button>
+    <button id="voip-in-accept-video" class="voip-btn voip-btn-accept" type="button" hidden title="Accept with video">
+      <span data-icon="callVideo"></span>
+      <span>Video</span>
+    </button>
+  </div>
+</aside>
+
+<!-- Active Live Call Dock + Video Overlay -->
+<aside id="voip-active-dock" class="voip-active-dock" role="region" aria-label="Active call" hidden>
+  <div id="voip-video-stage" class="voip-video-stage" hidden>
+    <canvas id="voip-remote-canvas" class="voip-remote-canvas" hidden></canvas>
+    <div id="voip-video-placeholder" class="voip-video-placeholder">Waiting for video…</div>
+    <video id="voip-local-video" class="voip-local-video" muted playsinline autoplay hidden></video>
+  </div>
+  <div id="voip-video-upgrade" class="voip-video-upgrade" hidden>
+    <span>Requesting to switch to video call</span>
+    <div class="voip-upgrade-btns">
+      <button id="voip-upgrade-dismiss" class="voip-mini-btn" type="button">Decline</button>
+      <button id="voip-upgrade-accept" class="voip-mini-btn accept" type="button">Switch</button>
+    </div>
+  </div>
+  <div class="voip-act-top">
+    <button id="voip-act-peer" class="voip-act-peer" type="button" title="Open conversation">
+      <div id="voip-act-avatar" class="voip-act-avatar"></div>
+      <div class="voip-act-meta">
+        <div id="voip-act-name" class="voip-act-name"></div>
+        <div id="voip-act-status" class="voip-act-status">Connecting…</div>
+      </div>
+    </button>
+    <div class="voip-act-e2ee" title="End-to-end encrypted">E2EE</div>
+  </div>
+  <label class="voip-mic-row compact" aria-label="Switch microphone">
+    <span class="voip-mic-ico" data-icon="mic"></span>
+    <select id="voip-act-mic" class="voip-mic-select">
+      <option value="">Default microphone</option>
+    </select>
+  </label>
+  <div class="voip-act-controls">
+    <button id="voip-act-mute" class="voip-ctrl-btn" type="button" title="Mute microphone" aria-label="Mute microphone" aria-pressed="false" data-icon="mic"></button>
+    <button id="voip-act-cam" class="voip-ctrl-btn" type="button" title="Turn camera on" aria-label="Toggle camera" aria-pressed="false" data-icon="callVideo"></button>
+    <button id="voip-act-hangup" class="voip-ctrl-btn hangup" type="button" title="End call" aria-label="End call" data-icon="calls"></button>
+  </div>
+</aside>
 
 <!-- Toast notification -->
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

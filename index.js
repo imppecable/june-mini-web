@@ -115,6 +115,7 @@ function createApp(overrides = {}) {
         socketFactory: overrides.socketFactory,
         historyDownloader: overrides.historyDownloader,
         metaAiClient: overrides.metaAiClient,
+        voipRuntimeOverride: overrides.voipRuntimeOverride,
         onSessionChange: () => workerAgent?.sendHeartbeat?.().catch?.(() => {}),
         log,
     });
@@ -329,9 +330,79 @@ function createApp(overrides = {}) {
     return { app, config, authStore, sessionManager, cluster, workerAgent, updater, setStopHook, close };
 }
 
+function loadWsModule() {
+    const { createRequire } = require('module');
+    const bases = [
+        __filename,
+        path.join(process.cwd(), 'package.json'),
+        '/home/container/package.json',
+    ];
+    for (const base of bases) {
+        try {
+            const req = createRequire(base);
+            return req('ws');
+        } catch (_) {}
+    }
+    try {
+        const baileysEntry = require.resolve('@whiskeysockets/baileys');
+        return createRequire(baileysEntry)('ws');
+    } catch (_) {}
+    return null;
+}
+
 async function startServer(overrides = {}) {
     const ctx = createApp(overrides);
     const server = http.createServer(ctx.app);
+
+    // Live WebSocket upgrade endpoint (/ws/call) for WhatsApp Web 2-way voice/video calling.
+    let callWss = null;
+    try {
+        const wsMod = loadWsModule();
+        if (wsMod && wsMod.WebSocketServer) {
+            callWss = new wsMod.WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
+        }
+    } catch (_) {}
+
+    const upgradeSockets = new Set();
+
+    server.on('upgrade', async (req, socket, head) => {
+        upgradeSockets.add(socket);
+        socket.once('close', () => upgradeSockets.delete(socket));
+        const rejectUpgrade = (code, msg) => {
+            try {
+                if (!socket.destroyed) {
+                    socket.end(`HTTP/1.1 ${code} ${msg}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
+                }
+            } catch (_) {}
+        };
+        try {
+            const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+            if (pathname !== '/ws/call') return rejectUpgrade(404, 'Not Found');
+            if (!callWss) return rejectUpgrade(503, 'Service Unavailable');
+
+            let tenantPhone = null;
+            const hdrPhone = normalizePhone(req.headers['x-tenant-phone']);
+            if (hdrPhone && isValidPhone(hdrPhone)) {
+                const secretOk = !ctx.config.clusterSecret || safeEqual(req.headers['x-cluster-secret'], ctx.config.clusterSecret);
+                if (secretOk) tenantPhone = hdrPhone;
+            }
+            if (!tenantPhone) {
+                const userSess = ctx.authStore.readUserSession(req);
+                if (userSess) tenantPhone = userSess.phone;
+            }
+            if (!tenantPhone) return rejectUpgrade(401, 'Unauthorized');
+
+            const tenant = await ctx.sessionManager.getOrMountWebChat(tenantPhone);
+            if (!tenant || !tenant.webChatHandle?.attachCallWs) {
+                return rejectUpgrade(404, 'Not Found');
+            }
+            callWss.handleUpgrade(req, socket, head, (ws) => {
+                tenant.webChatHandle.attachCallWs(ws);
+            });
+        } catch (_) {
+            rejectUpgrade(500, 'Internal Server Error');
+        }
+    });
 
     await new Promise((resolve, reject) => {
         server.once('error', reject);
@@ -372,7 +443,13 @@ async function startServer(overrides = {}) {
     }
 
     async function stop() {
-        await new Promise((resolve) => server.close(() => resolve()));
+        const closing = new Promise((resolve) => server.close(() => resolve()));
+        for (const s of upgradeSockets) {
+            try { s.destroy(); } catch (_) {}
+        }
+        upgradeSockets.clear();
+        server.closeAllConnections?.();
+        await closing;
         await ctx.close();
     }
     ctx.setStopHook(stop);

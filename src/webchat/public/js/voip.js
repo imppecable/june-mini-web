@@ -1,0 +1,1130 @@
+// Live WhatsApp Web Voice & Video Calling client (connects to /ws/call)
+// Supports:
+//  - Official WhatsApp Web-style bottom-left incoming call popup (Decline / Accept / Mic picker)
+//  - Active call floating bar & WebCodecs H.264 video overlay with live timer, mute, camera & hangup
+//  - 16 kHz mono Int16 PCM capture (AudioWorklet + ScriptProcessor fallback) & jitter-buffered playback
+//  - Transparent browser RTCPeerConnection relay fallback when server-side UDP relay is unavailable
+
+import { state } from './state.js';
+import { $, toast, createAvatar } from './dom.js';
+import { iconHtml } from './icons.js';
+import { postJson } from './api.js';
+
+const TAG = {
+  remoteAudio: 1,
+  remoteVideo: 2,
+  mic: 3,
+  camera: 4,
+  relayToBrowser: 5,
+  relayFromBrowser: 6,
+};
+
+const TARGET_RATE = 16000;
+const MIC_CHUNK_SAMPLES = 960; // 60 ms at 16 kHz (matches MLow/Opus frame size)
+
+let callbacks = {
+  onOpenChat: () => {},
+  onRefreshCalls: () => {},
+  onRefreshMessages: () => {},
+};
+
+let ws = null;
+let wsReady = false;
+let wsRetryMs = 1000;
+let wsRetryTimer = null;
+let wsPingTimer = null;
+let reqSeq = 1;
+const pendingReqs = new Map();
+
+let voipState = {
+  available: false,
+  reason: null,
+  hasServerRelay: false,
+  ringing: [],
+  active: null,
+};
+
+// Audio capture & playback state
+let playCtx = null;
+let playNextAt = 0;
+let micCtx = null;
+let micStream = null;
+let micSource = null;
+let micNode = null;
+let micWorkletUrl = null;
+let micMuted = false;
+let selectedMicId = '';
+let audioDevices = [];
+
+// Video capture & playback state (WebCodecs H.264 Constrained Baseline)
+let camStream = null;
+let videoEncoder = null;
+let videoDecoder = null;
+let camReader = null;
+let camLoopActive = false;
+let videoDecoderNeedsKey = true;
+
+// Ringtone synthesizer (WebAudio)
+let ringCtx = null;
+let ringTimer = null;
+let ringingCallId = null;
+
+// Live duration timer
+let activeTimer = null;
+
+// Browser WebRTC relay connections (relayId -> { pc, dc })
+const browserRelays = new Map();
+
+/* ── WhatsApp Relay Answer SDP (mirrors baileys-voip dist/relay/sdp.js) ─── */
+function buildRelayAnswerSdp(offerSdp, endpoint) {
+  const lines = String(offerSdp || '').split(/\r?\n/);
+  const setupLine = lines.find((l) => l.startsWith('a=setup:')) || '';
+  const setup = setupLine.includes('actpass') ? 'active' : 'passive';
+  const fp = lines.find((l) => l.startsWith('a=fingerprint:')) || '';
+  const midLine = lines.find((l) => l.startsWith('a=mid:')) || 'a=mid:0';
+  const sctpLine = lines.find((l) => l.startsWith('a=sctp-port:')) || 'a=sctp-port:5000';
+  const maxMsgLine = lines.find((l) => l.startsWith('a=max-message-size:'));
+  const family = String(endpoint.ip || '').includes(':') ? 'IP6' : 'IP4';
+  const basePort = Number(endpoint.port) || 3478;
+  const ports = [basePort, 3480].filter((p, i, a) => p > 0 && a.indexOf(p) === i);
+  const candidates = ports.map(
+    (p, idx) => `a=candidate:${idx + 1} 1 udp ${2130706431 - idx} ${endpoint.ip} ${p} typ host`
+  );
+  const out = [
+    'v=0',
+    `o=- 0 0 IN ${family} ${endpoint.ip}`,
+    's=-',
+    't=0 0',
+    `a=group:BUNDLE ${midLine.slice(6)}`,
+    'a=msid-semantic: WMS',
+    'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+    `c=IN ${family} ${endpoint.ip}`,
+    `a=ice-ufrag:${endpoint.iceUfrag}`,
+    `a=ice-pwd:${endpoint.icePwd}`,
+    'a=ice-options:trickle',
+    fp,
+    `a=setup:${setup}`,
+    midLine,
+    sctpLine,
+    ...(maxMsgLine ? [maxMsgLine] : []),
+    ...candidates,
+    'a=end-of-candidates',
+    '',
+  ];
+  return out.join('\r\n');
+}
+
+function openBrowserRelay(relayId, endpoint) {
+  closeBrowserRelay(relayId, false);
+  if (typeof RTCPeerConnection !== 'function') {
+    wsSendJson({ type: 'relay_closed', relayId, reason: 'RTCPeerConnection unavailable in browser' });
+    return;
+  }
+  const pc = new RTCPeerConnection({ iceServers: [] });
+  const dc = pc.createDataChannel('whatsapp-relay', {
+    negotiated: true,
+    id: 0,
+    ordered: false,
+    maxRetransmits: 0,
+  });
+  dc.binaryType = 'arraybuffer';
+  const entry = { pc, dc, closed: false };
+  browserRelays.set(relayId, entry);
+
+  const notifyClosed = (reason) => {
+    if (entry.closed) return;
+    entry.closed = true;
+    browserRelays.delete(relayId);
+    try { dc.close(); } catch (_) {}
+    try { pc.close(); } catch (_) {}
+    wsSendJson({ type: 'relay_closed', relayId, reason: reason || undefined });
+  };
+
+  dc.onopen = () => {
+    if (entry.closed) return;
+    wsSendJson({ type: 'relay_opened', relayId });
+  };
+  dc.onmessage = (ev) => {
+    if (entry.closed || !wsReady || !ws) return;
+    const pkt = new Uint8Array(ev.data);
+    const idBytes = new TextEncoder().encode(relayId);
+    const frame = new Uint8Array(2 + idBytes.length + pkt.length);
+    frame[0] = TAG.relayFromBrowser;
+    frame[1] = idBytes.length;
+    frame.set(idBytes, 2);
+    frame.set(pkt, 2 + idBytes.length);
+    try { ws.send(frame); } catch (_) {}
+  };
+  dc.onclose = () => notifyClosed();
+  dc.onerror = () => notifyClosed('DataChannel error');
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+      notifyClosed(`ICE ${pc.connectionState}`);
+    }
+  };
+
+  pc.createOffer()
+    .then((offer) => pc.setLocalDescription(offer).then(() => offer))
+    .then((offer) => {
+      const answerSdp = buildRelayAnswerSdp(pc.localDescription?.sdp || offer.sdp, endpoint);
+      return pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+    })
+    .catch((err) => notifyClosed(err?.message || 'Relay handshake failed'));
+}
+
+function closeBrowserRelay(relayId, sendClosed = false) {
+  const entry = browserRelays.get(relayId);
+  if (!entry) return;
+  entry.closed = true;
+  browserRelays.delete(relayId);
+  try { entry.dc.close(); } catch (_) {}
+  try { entry.pc.close(); } catch (_) {}
+  if (sendClosed) wsSendJson({ type: 'relay_closed', relayId });
+}
+
+function sendBrowserRelayPacket(relayId, pkt) {
+  const entry = browserRelays.get(relayId);
+  if (!entry || entry.closed || entry.dc.readyState !== 'open') return;
+  try { entry.dc.send(pkt); } catch (_) {}
+}
+
+/* ── WebSocket Transport (/ws/call) ─────────────────────────────────────── */
+function wsSendJson(obj) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  try {
+    ws.send(JSON.stringify(obj));
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function wsCommand(type, payload = {}) {
+  return new Promise((resolve, reject) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      return reject(new Error('Call connection not ready'));
+    }
+    const reqId = reqSeq++;
+    const timer = setTimeout(() => {
+      pendingReqs.delete(reqId);
+      reject(new Error('Call action timed out'));
+    }, 15000);
+    pendingReqs.set(reqId, { resolve, reject, timer });
+    wsSendJson({ type, reqId, ...payload });
+  });
+}
+
+function connectWs() {
+  if (typeof window.WebSocket !== 'function') return;
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  clearTimeout(wsRetryTimer);
+
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const url = `${proto}//${window.location.host}/ws/call`;
+  try {
+    ws = new WebSocket(url);
+  } catch (_) {
+    scheduleReconnect();
+    return;
+  }
+  ws.binaryType = 'arraybuffer';
+
+  ws.onopen = () => {
+    wsReady = true;
+    wsRetryMs = 1000;
+    wsSendJson({
+      type: 'hello',
+      browserRelay: typeof RTCPeerConnection === 'function',
+    });
+    clearInterval(wsPingTimer);
+    wsPingTimer = setInterval(() => {
+      if (ws && ws.readyState === WebSocket.OPEN) wsSendJson({ type: 'ping' });
+    }, 20000);
+  };
+
+  ws.onmessage = (ev) => {
+    if (ev.data instanceof ArrayBuffer) {
+      handleBinaryFrame(new Uint8Array(ev.data));
+      return;
+    }
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch (_) { return; }
+    handleJsonMessage(msg);
+  };
+
+  ws.onclose = () => {
+    wsReady = false;
+    clearInterval(wsPingTimer);
+    for (const [rid] of browserRelays) closeBrowserRelay(rid, false);
+    for (const [id, p] of pendingReqs) {
+      clearTimeout(p.timer);
+      p.reject(new Error('Call connection closed'));
+      pendingReqs.delete(id);
+    }
+    scheduleReconnect();
+  };
+
+  ws.onerror = () => {};
+}
+
+function scheduleReconnect() {
+  clearTimeout(wsRetryTimer);
+  wsRetryTimer = setTimeout(() => {
+    wsRetryMs = Math.min(wsRetryMs * 1.7, 15000);
+    connectWs();
+  }, wsRetryMs);
+}
+
+function handleBinaryFrame(bytes) {
+  if (!bytes || bytes.length < 2) return;
+  const tag = bytes[0];
+  if (tag === TAG.remoteAudio) {
+    playRemotePcm(bytes.subarray(1));
+  } else if (tag === TAG.remoteVideo) {
+    decodeRemoteVideo(bytes.subarray(1));
+  } else if (tag === TAG.relayToBrowser) {
+    const idLen = bytes[1];
+    if (bytes.length >= 2 + idLen) {
+      const relayId = new TextDecoder().decode(bytes.subarray(2, 2 + idLen));
+      sendBrowserRelayPacket(relayId, bytes.subarray(2 + idLen));
+    }
+  }
+}
+
+function handleJsonMessage(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.type === 'reply' && msg.reqId != null) {
+    const p = pendingReqs.get(msg.reqId);
+    if (p) {
+      clearTimeout(p.timer);
+      pendingReqs.delete(msg.reqId);
+      if (msg.ok) p.resolve(msg.result);
+      else p.reject(new Error(msg.error || 'Call command failed'));
+    }
+    return;
+  }
+  if (msg.type === 'voip_state') {
+    applyVoipState(msg);
+    return;
+  }
+  if (msg.type === 'relay_dial' && msg.relayId && msg.endpoint) {
+    openBrowserRelay(String(msg.relayId), msg.endpoint);
+    return;
+  }
+  if (msg.type === 'relay_close' && msg.relayId) {
+    closeBrowserRelay(String(msg.relayId), false);
+    return;
+  }
+  if (msg.type === 'voip_error' && msg.error) {
+    toast(msg.error);
+    return;
+  }
+  if (msg.type === 'video_upgrade_request') {
+    showVideoUpgradePrompt();
+    return;
+  }
+  if (msg.type === 'keyframe') {
+    forceCameraKeyframe();
+  }
+}
+
+/* ── Audio Playback (16 kHz mono Int16 LE PCM -> WebAudio) ──────────────── */
+function ensurePlaybackCtx() {
+  if (!playCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    playCtx = new AC();
+  }
+  if (playCtx.state === 'suspended') {
+    playCtx.resume().catch(() => {});
+  }
+  return playCtx;
+}
+
+function playRemotePcm(bytes) {
+  const ctx = ensurePlaybackCtx();
+  if (!ctx) return;
+  const sampleCount = bytes.byteLength >> 1;
+  if (sampleCount <= 0) return;
+
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
+  const audioBuf = ctx.createBuffer(1, sampleCount, TARGET_RATE);
+  const ch = audioBuf.getChannelData(0);
+  for (let i = 0; i < sampleCount; i++) {
+    ch[i] = dv.getInt16(i * 2, true) / 32768;
+  }
+
+  const now = ctx.currentTime;
+  if (playNextAt < now + 0.01 || playNextAt > now + 0.35) {
+    playNextAt = now + 0.04; // tight 40 ms jitter buffer
+  }
+  const src = ctx.createBufferSource();
+  src.buffer = audioBuf;
+  src.connect(ctx.destination);
+  src.start(playNextAt);
+  playNextAt += audioBuf.duration;
+}
+
+function stopPlayback() {
+  playNextAt = 0;
+  if (playCtx) {
+    try { playCtx.close(); } catch (_) {}
+    playCtx = null;
+  }
+}
+
+/* ── Microphone Capture (resampled cleanly to 16 kHz mono Int16 LE PCM) ─── */
+const WORKLET_CODE = `
+class JuneMicProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.ratio = sampleRate / 16000;
+    this.pos = 0;
+    this.out = new Int16Array(960);
+    this.outIdx = 0;
+    this.muted = false;
+    this.port.onmessage = (e) => {
+      if (e.data && typeof e.data.muted === 'boolean') this.muted = e.data.muted;
+    };
+  }
+  process(inputs) {
+    const input = inputs[0] && inputs[0][0];
+    if (!input || !input.length) return true;
+    while (this.pos < input.length) {
+      const idx = Math.floor(this.pos);
+      const frac = this.pos - idx;
+      const s0 = input[idx] || 0;
+      const s1 = input[Math.min(idx + 1, input.length - 1)] || s0;
+      const sample = this.muted ? 0 : (s0 + (s1 - s0) * frac);
+      const clamped = Math.max(-1, Math.min(1, sample));
+      this.out[this.outIdx++] = clamped < 0 ? clamped * 32768 : clamped * 32767;
+      if (this.outIdx >= 960) {
+        const chunk = this.out.slice(0);
+        this.port.postMessage(chunk.buffer, [chunk.buffer]);
+        this.outIdx = 0;
+      }
+      this.pos += this.ratio;
+    }
+    this.pos -= input.length;
+    return true;
+  }
+}
+registerProcessor('june-mic-processor', JuneMicProcessor);
+`;
+
+function sendMicPcmBuffer(arrayBuffer) {
+  if (!wsReady || !ws || ws.readyState !== WebSocket.OPEN) return;
+  if (ws.bufferedAmount > 256 * 1024) return;
+  const pcm = new Uint8Array(arrayBuffer);
+  const frame = new Uint8Array(1 + pcm.length);
+  frame[0] = TAG.mic;
+  frame.set(pcm, 1);
+  try { ws.send(frame); } catch (_) {}
+}
+
+async function startMicCapture() {
+  if (micStream) return true;
+  if (!navigator.mediaDevices?.getUserMedia) {
+    toast('Microphone capture requires HTTPS (secure browser context)');
+    return false;
+  }
+  const constraints = {
+    audio: {
+      ...(selectedMicId ? { deviceId: { exact: selectedMicId } } : {}),
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      channelCount: 1,
+    },
+    video: false,
+  };
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia(constraints);
+  } catch (err) {
+    // Retry with default device if chosen deviceId failed
+    if (selectedMicId) {
+      selectedMicId = '';
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    } else {
+      throw err;
+    }
+  }
+  refreshAudioDevices().catch(() => {});
+
+  const AC = window.AudioContext || window.webkitAudioContext;
+  micCtx = new AC();
+  if (micCtx.state === 'suspended') await micCtx.resume().catch(() => {});
+  micSource = micCtx.createMediaStreamSource(micStream);
+
+  if (micCtx.audioWorklet) {
+    try {
+      const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
+      micWorkletUrl = URL.createObjectURL(blob);
+      await micCtx.audioWorklet.addModule(micWorkletUrl);
+      micNode = new AudioWorkletNode(micCtx, 'june-mic-processor');
+      micNode.port.postMessage({ muted: micMuted });
+      micNode.port.onmessage = (ev) => sendMicPcmBuffer(ev.data);
+      micSource.connect(micNode);
+      const silentGain = micCtx.createGain();
+      silentGain.gain.value = 0;
+      micNode.connect(silentGain);
+      silentGain.connect(micCtx.destination);
+      return true;
+    } catch (_) {
+      // Fall back cleanly to ScriptProcessorNode below
+    }
+  }
+
+  const ratio = micCtx.sampleRate / TARGET_RATE;
+  let pos = 0;
+  const out = new Int16Array(MIC_CHUNK_SAMPLES);
+  let outIdx = 0;
+  const sp = micCtx.createScriptProcessor(2048, 1, 1);
+  sp.onaudioprocess = (ev) => {
+    const input = ev.inputBuffer.getChannelData(0);
+    while (pos < input.length) {
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const s0 = input[idx] || 0;
+      const s1 = input[Math.min(idx + 1, input.length - 1)] || s0;
+      const sample = micMuted ? 0 : (s0 + (s1 - s0) * frac);
+      const c = Math.max(-1, Math.min(1, sample));
+      out[outIdx++] = c < 0 ? c * 32768 : c * 32767;
+      if (outIdx >= MIC_CHUNK_SAMPLES) {
+        sendMicPcmBuffer(out.slice(0).buffer);
+        outIdx = 0;
+      }
+      pos += ratio;
+    }
+    pos -= input.length;
+  };
+  micNode = sp;
+  micSource.connect(sp);
+  const silentGain = micCtx.createGain();
+  silentGain.gain.value = 0;
+  sp.connect(silentGain);
+  silentGain.connect(micCtx.destination);
+  return true;
+}
+
+function stopMicCapture() {
+  if (micNode) {
+    try { micNode.disconnect(); } catch (_) {}
+    micNode = null;
+  }
+  if (micSource) {
+    try { micSource.disconnect(); } catch (_) {}
+    micSource = null;
+  }
+  if (micStream) {
+    for (const t of micStream.getTracks()) { try { t.stop(); } catch (_) {} }
+    micStream = null;
+  }
+  if (micCtx) {
+    try { micCtx.close(); } catch (_) {}
+    micCtx = null;
+  }
+  if (micWorkletUrl) {
+    try { URL.revokeObjectURL(micWorkletUrl); } catch (_) {}
+    micWorkletUrl = null;
+  }
+}
+
+async function switchMicDevice(deviceId) {
+  selectedMicId = deviceId || '';
+  if (voipState.active && micStream) {
+    stopMicCapture();
+    try { await startMicCapture(); } catch (err) { toast(err?.message || 'Could not switch microphone'); }
+  }
+}
+
+async function refreshAudioDevices() {
+  if (!navigator.mediaDevices?.enumerateDevices) return;
+  try {
+    const list = await navigator.mediaDevices.enumerateDevices();
+    audioDevices = list.filter((d) => d.kind === 'audioinput');
+    renderMicSelectors();
+  } catch (_) {}
+}
+
+function renderMicSelectors() {
+  for (const id of ['voip-in-mic', 'voip-act-mic']) {
+    const sel = $(id);
+    if (!sel) continue;
+    sel.textContent = '';
+    const defOpt = document.createElement('option');
+    defOpt.value = '';
+    defOpt.textContent = 'Default microphone';
+    sel.appendChild(defOpt);
+    audioDevices.forEach((d, i) => {
+      if (!d.deviceId || d.deviceId === 'default') return;
+      const opt = document.createElement('option');
+      opt.value = d.deviceId;
+      opt.textContent = d.label || `Microphone ${i + 1}`;
+      sel.appendChild(opt);
+    });
+    sel.value = selectedMicId;
+  }
+}
+
+/* ── WebCodecs H.264 Video Send & Receive ───────────────────────────────── */
+let forceNextKey = false;
+function forceCameraKeyframe() { forceNextKey = true; }
+
+function sendCameraAu(bytes) {
+  if (!wsReady || !ws || ws.readyState !== WebSocket.OPEN) return;
+  if (ws.bufferedAmount > 512 * 1024) return;
+  const frame = new Uint8Array(1 + bytes.byteLength);
+  frame[0] = TAG.camera;
+  frame.set(bytes, 1);
+  try { ws.send(frame); } catch (_) {}
+}
+
+async function startCameraCapture() {
+  if (camStream) return true;
+  if (!navigator.mediaDevices?.getUserMedia) {
+    toast('Camera requires HTTPS');
+    return false;
+  }
+  camStream = await navigator.mediaDevices.getUserMedia({
+    video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 20 } },
+    audio: false,
+  });
+  const localVid = $('voip-local-video');
+  if (localVid) {
+    localVid.srcObject = camStream;
+    localVid.hidden = false;
+    localVid.play().catch(() => {});
+  }
+
+  if (typeof window.VideoEncoder !== 'function' || typeof window.MediaStreamTrackProcessor !== 'function') {
+    toast('Camera preview active (browser lacks WebCodecs H.264 encoder for outbound video)');
+    return true;
+  }
+
+  const track = camStream.getVideoTracks()[0];
+  const settings = track.getSettings();
+  const width = (settings.width || 640) & ~1;
+  const height = (settings.height || 480) & ~1;
+  wsSendJson({ type: 'video_format', width, height });
+
+  videoEncoder = new VideoEncoder({
+    output: (chunk) => {
+      const buf = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(buf);
+      sendCameraAu(buf);
+    },
+    error: () => {},
+  });
+  videoEncoder.configure({
+    codec: 'avc1.42001f',
+    width,
+    height,
+    bitrate: 600_000,
+    framerate: 15,
+    avc: { format: 'annexb' },
+    latencyMode: 'realtime',
+  });
+
+  const processor = new MediaStreamTrackProcessor({ track });
+  camReader = processor.readable.getReader();
+  camLoopActive = true;
+  let frameIdx = 0;
+  (async () => {
+    while (camLoopActive) {
+      const { value: frame, done } = await camReader.read().catch(() => ({ done: true }));
+      if (done || !frame) break;
+      try {
+        if (videoEncoder && videoEncoder.state === 'configured' && videoEncoder.encodeQueueSize < 4) {
+          const keyFrame = forceNextKey || frameIdx % 30 === 0;
+          forceNextKey = false;
+          videoEncoder.encode(frame, { keyFrame });
+          frameIdx++;
+        }
+      } catch (_) {}
+      frame.close();
+    }
+  })();
+  return true;
+}
+
+function stopCameraCapture() {
+  camLoopActive = false;
+  if (camReader) {
+    try { camReader.cancel(); } catch (_) {}
+    camReader = null;
+  }
+  if (videoEncoder) {
+    try { videoEncoder.close(); } catch (_) {}
+    videoEncoder = null;
+  }
+  if (camStream) {
+    for (const t of camStream.getTracks()) { try { t.stop(); } catch (_) {} }
+    camStream = null;
+  }
+  const localVid = $('voip-local-video');
+  if (localVid) {
+    localVid.srcObject = null;
+    localVid.hidden = true;
+  }
+}
+
+function isAnnexBKeyframe(bytes) {
+  for (let i = 0; i + 4 < bytes.length; i++) {
+    if (bytes[i] === 0 && bytes[i + 1] === 0) {
+      let nalOff = -1;
+      if (bytes[i + 2] === 1) nalOff = i + 3;
+      else if (bytes[i + 2] === 0 && bytes[i + 3] === 1) nalOff = i + 4;
+      if (nalOff >= 0 && nalOff < bytes.length) {
+        const t = bytes[nalOff] & 0x1f;
+        if (t === 5 || t === 7) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function decodeRemoteVideo(bytes) {
+  if (typeof window.VideoDecoder !== 'function' || typeof window.EncodedVideoChunk !== 'function') return;
+  const canvas = $('voip-remote-canvas');
+  if (!canvas) return;
+  const isKey = isAnnexBKeyframe(bytes);
+  if (!videoDecoder) {
+    videoDecoderNeedsKey = true;
+    videoDecoder = new VideoDecoder({
+      output: (frame) => {
+        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+          canvas.width = frame.displayWidth;
+          canvas.height = frame.displayHeight;
+        }
+        const ctx = canvas.getContext('2d');
+        if (ctx) ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+        canvas.hidden = false;
+        const placeholder = $('voip-video-placeholder');
+        if (placeholder) placeholder.hidden = true;
+        frame.close();
+      },
+      error: () => {
+        videoDecoderNeedsKey = true;
+        wsSendJson({ type: 'keyframe' });
+      },
+    });
+    videoDecoder.configure({ codec: 'avc1.42001f', optimizeForLatency: true });
+  }
+  if (videoDecoderNeedsKey) {
+    if (!isKey) {
+      wsSendJson({ type: 'keyframe' });
+      return;
+    }
+    videoDecoderNeedsKey = false;
+  }
+  try {
+    videoDecoder.decode(new EncodedVideoChunk({
+      type: isKey ? 'key' : 'delta',
+      timestamp: Math.round(performance.now() * 1000),
+      data: bytes,
+    }));
+  } catch (_) {
+    videoDecoderNeedsKey = true;
+    wsSendJson({ type: 'keyframe' });
+  }
+}
+
+function stopVideoDecoder() {
+  if (videoDecoder) {
+    try { videoDecoder.close(); } catch (_) {}
+    videoDecoder = null;
+  }
+  videoDecoderNeedsKey = true;
+  const canvas = $('voip-remote-canvas');
+  if (canvas) canvas.hidden = true;
+  const placeholder = $('voip-video-placeholder');
+  if (placeholder) placeholder.hidden = false;
+}
+
+/* ── Gentle WhatsApp-style Ringtone Synthesizer ─────────────────────────── */
+function startRingtone(callId) {
+  if (ringingCallId === callId) return;
+  stopRingtone();
+  ringingCallId = callId;
+  const burst = () => {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!ringCtx) ringCtx = new AC();
+      if (ringCtx.state === 'suspended') ringCtx.resume().catch(() => {});
+      const now = ringCtx.currentTime;
+      for (const freq of [440, 480]) {
+        const osc = ringCtx.createOscillator();
+        const gain = ringCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(0.055, now + 0.04);
+        gain.gain.setValueAtTime(0.055, now + 0.65);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.72);
+        osc.connect(gain);
+        gain.connect(ringCtx.destination);
+        osc.start(now);
+        osc.stop(now + 0.74);
+      }
+    } catch (_) {}
+  };
+  burst();
+  ringTimer = setInterval(burst, 2600);
+}
+
+function stopRingtone() {
+  ringingCallId = null;
+  if (ringTimer) {
+    clearInterval(ringTimer);
+    ringTimer = null;
+  }
+  if (ringCtx) {
+    try { ringCtx.close(); } catch (_) {}
+    ringCtx = null;
+  }
+}
+
+/* ── State Reconciliation & UI Rendering ────────────────────────────────── */
+function formatCallClock(ms) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = String(s).padStart(2, '0');
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function statusLabelForActive(act) {
+  if (!act) return '';
+  if (act.status === 'active' && act.activeSinceMs) {
+    return formatCallClock(Date.now() - act.activeSinceMs);
+  }
+  switch (act.status) {
+    case 'offering': return 'Calling…';
+    case 'ringing': return 'Ringing…';
+    case 'connecting':
+    case 'accepting': return 'Connecting…';
+    case 'reconnecting': return 'Reconnecting…';
+    default: return 'Connecting…';
+  }
+}
+
+function renderIncomingPopup() {
+  const popup = $('voip-incoming-popup');
+  if (!popup) return;
+  const ring = voipState.ringing && voipState.ringing[0];
+  if (!ring || voipState.active) {
+    popup.hidden = true;
+    stopRingtone();
+    return;
+  }
+
+  popup.hidden = false;
+  popup.dataset.callId = ring.id;
+
+  const avSlot = $('voip-in-avatar');
+  if (avSlot && avSlot.dataset.jid !== ring.peerJid) {
+    avSlot.textContent = '';
+    avSlot.dataset.jid = ring.peerJid;
+    avSlot.appendChild(createAvatar(ring.peerJid, ring.name));
+  }
+  const nameEl = $('voip-in-name');
+  if (nameEl) nameEl.textContent = ring.name || ring.peerJid.split('@')[0];
+
+  const kindEl = $('voip-in-kind');
+  if (kindEl) {
+    const label = ring.isGroup
+      ? (ring.isVideo ? 'Group video call' : 'Group voice call')
+      : (ring.isVideo ? 'Video call' : 'Voice call');
+    kindEl.innerHTML = `<span class="voip-in-kind-ico">${iconHtml(ring.isVideo ? 'callVideo' : 'calls')}</span><span>${label}</span>`;
+  }
+
+  const acceptVideoBtn = $('voip-in-accept-video');
+  if (acceptVideoBtn) acceptVideoBtn.hidden = !ring.isVideo;
+
+  refreshAudioDevices().catch(() => {});
+  startRingtone(ring.id);
+}
+
+function renderActiveDock() {
+  const dock = $('voip-active-dock');
+  if (!dock) return;
+  const act = voipState.active;
+  if (!act) {
+    dock.hidden = true;
+    dock.classList.remove('has-video');
+    clearInterval(activeTimer);
+    activeTimer = null;
+    stopMicCapture();
+    stopCameraCapture();
+    stopVideoDecoder();
+    stopPlayback();
+    return;
+  }
+
+  dock.hidden = false;
+  const showVideoStage = Boolean(act.isVideo || act.videoEnabled || act.peerVideo === 'enabled' || act.peerVideo === 'running');
+  dock.classList.toggle('has-video', showVideoStage);
+  const videoStage = $('voip-video-stage');
+  if (videoStage) videoStage.hidden = !showVideoStage;
+
+  const avSlot = $('voip-act-avatar');
+  if (avSlot && avSlot.dataset.jid !== act.peerJid) {
+    avSlot.textContent = '';
+    avSlot.dataset.jid = act.peerJid;
+    avSlot.appendChild(createAvatar(act.peerJid, act.name));
+  }
+  const nameEl = $('voip-act-name');
+  if (nameEl) nameEl.textContent = act.name || act.peerJid.split('@')[0];
+
+  const statusEl = $('voip-act-status');
+  if (statusEl) statusEl.textContent = statusLabelForActive(act);
+
+  const muteBtn = $('voip-act-mute');
+  if (muteBtn) {
+    muteBtn.classList.toggle('is-active', Boolean(act.muted));
+    muteBtn.setAttribute('aria-pressed', act.muted ? 'true' : 'false');
+    muteBtn.title = act.muted ? 'Unmute microphone' : 'Mute microphone';
+  }
+  const camBtn = $('voip-act-cam');
+  if (camBtn) {
+    camBtn.classList.toggle('is-active', Boolean(act.videoEnabled));
+    camBtn.setAttribute('aria-pressed', act.videoEnabled ? 'true' : 'false');
+    camBtn.title = act.videoEnabled ? 'Turn camera off' : 'Turn camera on';
+  }
+
+  clearInterval(activeTimer);
+  activeTimer = setInterval(() => {
+    const el = $('voip-act-status');
+    if (el && voipState.active) el.textContent = statusLabelForActive(voipState.active);
+  }, 500);
+}
+
+function showVideoUpgradePrompt() {
+  const banner = $('voip-video-upgrade');
+  if (banner) banner.hidden = false;
+}
+
+export function applyVoipState(next) {
+  if (!next || typeof next !== 'object') return;
+  const prevActiveId = voipState.active?.id || null;
+  voipState = {
+    available: Boolean(next.available),
+    reason: next.reason || null,
+    hasServerRelay: Boolean(next.hasServerRelay),
+    ringing: Array.isArray(next.ringing) ? next.ringing : [],
+    active: next.active || null,
+  };
+  const nowActiveId = voipState.active?.id || null;
+
+  renderIncomingPopup();
+  renderActiveDock();
+  syncChatHeaderCallButtons();
+
+  // Refresh Calls tab & open chat bubbles when a call finishes so real duration appears immediately.
+  if (prevActiveId && !nowActiveId) {
+    const banner = $('voip-video-upgrade');
+    if (banner) banner.hidden = true;
+    callbacks.onRefreshCalls();
+    callbacks.onRefreshMessages();
+  }
+}
+
+export function syncChatHeaderCallButtons() {
+  const voiceBtn = $('head-call-voice');
+  const videoBtn = $('head-call-video');
+  const canCall = Boolean(
+    state.currentJid &&
+    !state.currentIsChannel &&
+    !state.currentIsGroup &&
+    !state.currentBlocked &&
+    !voipState.active
+  );
+  if (voiceBtn) {
+    voiceBtn.hidden = !state.currentJid || !!state.currentIsChannel || !!state.currentIsGroup;
+    voiceBtn.disabled = !canCall;
+  }
+  if (videoBtn) {
+    videoBtn.hidden = !state.currentJid || !!state.currentIsChannel || !!state.currentIsGroup;
+    videoBtn.disabled = !canCall;
+  }
+}
+
+/* ── User Actions (Accept, Decline, Place, Hangup, Mute, Video) ─────────── */
+export async function acceptIncomingCall({ video = false } = {}) {
+  const ring = voipState.ringing && voipState.ringing[0];
+  if (!ring) return;
+  stopRingtone();
+  ensurePlaybackCtx();
+  try {
+    await startMicCapture();
+  } catch (err) {
+    toast(`Microphone access needed to answer: ${err?.message || err}`);
+    return;
+  }
+  if (video) {
+    try { await startCameraCapture(); } catch (err) { toast(`Camera unavailable: ${err?.message || err}`); }
+  }
+  try {
+    const res = wsReady
+      ? await wsCommand('accept', { callId: ring.id, video })
+      : await postJson('/api/call/accept', { callId: ring.id, video });
+    applyVoipState(res);
+  } catch (err) {
+    stopMicCapture();
+    stopCameraCapture();
+    toast(err?.message || 'Could not accept call');
+  }
+}
+
+export async function declineIncomingCall() {
+  const ring = voipState.ringing && voipState.ringing[0];
+  if (!ring) return;
+  stopRingtone();
+  try {
+    const res = wsReady
+      ? await wsCommand('reject', { callId: ring.id })
+      : await postJson('/api/call/reject', { callId: ring.id });
+    applyVoipState(res);
+  } catch (err) {
+    toast(err?.message || 'Could not decline call');
+  }
+}
+
+export async function placeCall(jid, { video = false } = {}) {
+  if (!jid) return;
+  if (voipState.active) {
+    toast('Already in an active call');
+    return;
+  }
+  if (!voipState.available) {
+    toast(voipState.reason || 'Voice calling engine is still initializing…');
+    return;
+  }
+  ensurePlaybackCtx();
+  try {
+    await startMicCapture();
+  } catch (err) {
+    toast(`Microphone access needed to call: ${err?.message || err}`);
+    return;
+  }
+  if (video) {
+    try { await startCameraCapture(); } catch (err) { toast(`Camera unavailable: ${err?.message || err}`); }
+  }
+  try {
+    const res = wsReady
+      ? await wsCommand('place', { jid, video })
+      : await postJson('/api/call/place', { jid, video });
+    applyVoipState(res);
+  } catch (err) {
+    stopMicCapture();
+    stopCameraCapture();
+    toast(err?.message || 'Could not start call');
+  }
+}
+
+export async function hangupActiveCall() {
+  const act = voipState.active;
+  if (!act) return;
+  try {
+    const res = wsReady
+      ? await wsCommand('hangup', { callId: act.id })
+      : await postJson('/api/call/hangup', { callId: act.id });
+    applyVoipState(res);
+  } catch (err) {
+    toast(err?.message || 'Could not end call');
+  }
+}
+
+async function toggleMute() {
+  const act = voipState.active;
+  if (!act) return;
+  const nextMuted = !act.muted;
+  micMuted = nextMuted;
+  if (micNode?.port) micNode.port.postMessage({ muted: micMuted });
+  try {
+    const res = wsReady
+      ? await wsCommand('mute', { callId: act.id, muted: nextMuted })
+      : await postJson('/api/call/mute', { callId: act.id, muted: nextMuted });
+    applyVoipState(res);
+  } catch (err) {
+    toast(err?.message || 'Could not toggle mute');
+  }
+}
+
+async function toggleCamera() {
+  const act = voipState.active;
+  if (!act) return;
+  try {
+    if (act.videoEnabled) {
+      stopCameraCapture();
+      const res = await wsCommand('stop_video', { callId: act.id });
+      applyVoipState(res);
+    } else {
+      await startCameraCapture();
+      const res = await wsCommand('start_video', { callId: act.id });
+      applyVoipState(res);
+    }
+  } catch (err) {
+    toast(err?.message || 'Could not toggle camera');
+  }
+}
+
+async function acceptVideoUpgrade() {
+  const act = voipState.active;
+  const banner = $('voip-video-upgrade');
+  if (banner) banner.hidden = true;
+  if (!act) return;
+  try {
+    await startCameraCapture();
+    const res = await wsCommand('accept_video', { callId: act.id });
+    applyVoipState(res);
+  } catch (err) {
+    toast(err?.message || 'Could not enable video');
+  }
+}
+
+/* ── Initialization ─────────────────────────────────────────────────────── */
+export function initVoip(opts = {}) {
+  callbacks = { ...callbacks, ...opts };
+
+  // Chat header Voice / Video call buttons
+  $('head-call-voice')?.addEventListener('click', () => {
+    if (state.currentJid) placeCall(state.currentJid, { video: false });
+  });
+  $('head-call-video')?.addEventListener('click', () => {
+    if (state.currentJid) placeCall(state.currentJid, { video: true });
+  });
+
+  // Incoming call popup buttons (official WhatsApp Web style)
+  $('voip-in-decline')?.addEventListener('click', () => declineIncomingCall());
+  $('voip-in-accept')?.addEventListener('click', () => acceptIncomingCall({ video: false }));
+  $('voip-in-accept-video')?.addEventListener('click', () => acceptIncomingCall({ video: true }));
+  $('voip-in-mic')?.addEventListener('change', (ev) => switchMicDevice(ev.target.value));
+
+  // Active call dock controls
+  $('voip-act-mute')?.addEventListener('click', () => toggleMute());
+  $('voip-act-cam')?.addEventListener('click', () => toggleCamera());
+  $('voip-act-hangup')?.addEventListener('click', () => hangupActiveCall());
+  $('voip-act-mic')?.addEventListener('change', (ev) => switchMicDevice(ev.target.value));
+  $('voip-act-peer')?.addEventListener('click', () => {
+    const act = voipState.active;
+    if (act?.peerJid) callbacks.onOpenChat(act.peerJid, act.name, !!act.isGroup);
+  });
+
+  // Video upgrade request banner
+  $('voip-upgrade-accept')?.addEventListener('click', () => acceptVideoUpgrade());
+  $('voip-upgrade-dismiss')?.addEventListener('click', () => {
+    const banner = $('voip-video-upgrade');
+    if (banner) banner.hidden = true;
+  });
+
+  navigator.mediaDevices?.addEventListener?.('devicechange', () => {
+    refreshAudioDevices().catch(() => {});
+  });
+
+  connectWs();
+}
