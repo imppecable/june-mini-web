@@ -273,7 +273,7 @@ export function playTonePreview(category, toneId) {
 export function playIncomingSound({ force = false, tone = '' } = {}) {
   const prefs = getNotifPrefs();
   const chosen = tone || prefs.messageTone || 'default';
-  if (!force && (!prefs.sounds || chosen === 'none')) return false;
+  if (!force && chosen === 'none') return false;
   const now = Date.now();
   if (!force && now - lastChimeAt < 650) return false;
   lastChimeAt = now;
@@ -284,7 +284,7 @@ export function playIncomingSound({ force = false, tone = '' } = {}) {
 export function playInChatIncomingSound({ force = false, tone = '' } = {}) {
   const prefs = getNotifPrefs();
   const chosen = tone || prefs.messageTone || 'default';
-  if (!force && (!prefs.sounds || chosen === 'none')) return false;
+  if (!force && chosen === 'none') return false;
   const now = Date.now();
   if (!force && now - lastChimeAt < 450) return false;
   lastChimeAt = now;
@@ -300,7 +300,7 @@ export function playOutgoingSound({ force = false } = {}) {
 export function playCallAlertSound({ force = false } = {}) {
   const prefs = getNotifPrefs();
   const chosen = prefs.callTone || 'default';
-  if (!force && (!prefs.calls || !prefs.sounds || chosen === 'none')) return false;
+  if (!force && (!prefs.calls || chosen === 'none')) return false;
   const now = Date.now();
   if (!force && now - lastCallChimeAt < 2500) return false;
   lastCallChimeAt = now;
@@ -309,21 +309,61 @@ export function playCallAlertSound({ force = false } = {}) {
 }
 
 /* ── Service Worker & Native Android / Desktop System Notifications ────── */
+function waitForActiveWorker(reg, timeoutMs = 8000) {
+  if (!reg) return Promise.resolve(null);
+  if (reg.active) return Promise.resolve(reg);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (r) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
+    const timer = setTimeout(() => finish(reg.active ? reg : null), timeoutMs);
+    const worker = reg.installing || reg.waiting;
+    if (reg.waiting) {
+      try { reg.waiting.postMessage({ type: 'SKIP_WAITING' }); } catch (_) {}
+    }
+    if (worker) {
+      const onState = () => {
+        if (worker.state === 'activated' || reg.active) {
+          worker.removeEventListener('statechange', onState);
+          finish(reg);
+        } else if (worker.state === 'redundant') {
+          worker.removeEventListener('statechange', onState);
+          finish(null);
+        }
+      };
+      worker.addEventListener('statechange', onState);
+    }
+    if (navigator.serviceWorker?.ready) {
+      navigator.serviceWorker.ready.then((r) => {
+        if (r && r.active) finish(r);
+      }).catch(() => {});
+    }
+  });
+}
+
 async function ensureServiceWorker() {
-  if (swRegistration) return swRegistration;
-  if (!('serviceWorker' in navigator)) return null;
+  if (!('serviceWorker' in navigator)) return { reg: null, error: 'Service workers unsupported' };
+  if (swRegistration && swRegistration.active) return { reg: swRegistration, error: null };
   try {
-    swRegistration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
-    try {
-      const ready = await Promise.race([
-        navigator.serviceWorker.ready,
-        new Promise((r) => setTimeout(() => r(swRegistration), 1500)),
-      ]);
-      if (ready) swRegistration = ready;
-    } catch (_) {}
-    return swRegistration;
-  } catch (_) {
-    return null;
+    let reg = await navigator.serviceWorker.getRegistration('/');
+    if (!reg || (!reg.active && !reg.installing && !reg.waiting)) {
+      reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    }
+    if (!reg.active) {
+      const activeReg = await waitForActiveWorker(reg, 8000);
+      if (activeReg && activeReg.active) reg = activeReg;
+    }
+    if (reg && reg.active) {
+      swRegistration = reg;
+      return { reg, error: null };
+    }
+    return { reg: null, error: 'Service worker not active yet' };
+  } catch (err) {
+    return { reg: null, error: err?.message || 'Service worker registration failed' };
   }
 }
 
@@ -353,50 +393,83 @@ export function initNotifications(cbs = {}) {
 }
 
 async function showSystemNotification({ title, body, tag, icon, jid, name, isGroup, tab, shouldSound, forceSystemSound = false }) {
-  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return false;
+  if (typeof Notification === 'undefined') {
+    return { ok: false, error: 'Notifications API unsupported' };
+  }
+  if (Notification.permission !== 'granted') {
+    return { ok: false, error: `Permission is ${Notification.permission}` };
+  }
   // CRITICAL: When the browser tab is hidden/backgrounded (especially on Android!), Web Audio is
   // suspended by the OS. Never set `silent: true` when sound is enabled or the OS notification will
   // arrive completely silently! Let Android/Desktop play its real OS notification sound + vibration.
   const silent = !shouldSound || (!document.hidden && !forceSystemSound);
+  const data = { jid: jid || '', name: name || title || '', isGroup: !!isGroup, tab: tab || '' };
   const opts = {
     body: body || 'New message',
-    tag: tag || undefined,
-    renotify: Boolean(tag),
     icon: icon || '/icon-192.png',
     badge: '/icon-192.png',
     silent,
-    vibrate: silent ? [] : [180, 80, 180],
-    data: { jid: jid || '', name: name || title || '', isGroup: !!isGroup, tab: tab || '' },
+    data,
   };
+  if (tag) {
+    opts.tag = String(tag);
+    if (!silent) opts.renotify = true;
+  }
+  // Chromium throws `TypeError: Silent notifications must not specify vibration patterns`
+  // if `vibrate` (even an empty array `[]`) is present when `silent: true`!
+  if (!silent) {
+    opts.vibrate = [180, 80, 180];
+  }
+
+  let lastError = null;
 
   // Prefer ServiceWorkerRegistration.showNotification() — required on Chrome/Chromium for Android
   // and delivers full sound + vibration + notificationclick even when tab is backgrounded.
-  try {
-    const reg = await ensureServiceWorker();
-    if (reg && typeof reg.showNotification === 'function') {
+  const { reg, error: swRegErr } = await ensureServiceWorker();
+  if (reg && typeof reg.showNotification === 'function') {
+    try {
       await reg.showNotification(title || 'June Chat', opts);
-      return true;
+      return { ok: true };
+    } catch (swErr) {
+      lastError = swErr?.message || String(swErr);
+      // Retry with minimal spec-safe options if a mobile Chromium fork rejects vibrate/renotify/badge
+      try {
+        await reg.showNotification(title || 'June Chat', {
+          body: opts.body,
+          icon: opts.icon,
+          silent: opts.silent,
+          data,
+        });
+        return { ok: true };
+      } catch (swErr2) {
+        lastError = swErr2?.message || lastError;
+      }
     }
-  } catch (_) {}
+  } else if (swRegErr) {
+    lastError = swRegErr;
+  }
 
   // Desktop fallback when Service Worker is unavailable
   try {
-    const n = new Notification(title || 'June Chat', {
+    const nOpts = {
       body: opts.body,
-      tag: opts.tag,
-      renotify: opts.renotify,
       icon: opts.icon,
       silent: opts.silent,
-    });
+    };
+    if (tag) {
+      nOpts.tag = String(tag);
+      nOpts.renotify = true;
+    }
+    const n = new Notification(title || 'June Chat', nOpts);
     n.onclick = () => {
       try { window.focus(); } catch (_) {}
       n.close();
       if (tab) callbacks.onSwitchTab(tab);
       if (jid) callbacks.onOpenChat(jid, name || title || '', !!isGroup);
     };
-    return true;
-  } catch (_) {
-    return false;
+    return { ok: true };
+  } catch (nErr) {
+    return { ok: false, error: lastError || nErr?.message || 'Could not display notification' };
   }
 }
 
@@ -411,20 +484,21 @@ export async function sendTestNotification() {
   }
   const prefs = getNotifPrefs();
   const tone = prefs.messageTone || 'default';
-  if (prefs.sounds && tone !== 'none') {
+  const wantSound = tone !== 'none';
+  if (wantSound) {
     playIncomingSound({ force: true, tone });
   }
   if (perm !== 'granted') {
     return { ok: false, reason: perm };
   }
-  const shown = await showSystemNotification({
+  const res = await showSystemNotification({
     title: 'June Chat',
     body: "Test notification — alerts and sounds are working!",
     tag: `june-test-${Date.now()}`,
-    shouldSound: prefs.sounds && tone !== 'none',
+    shouldSound: wantSound,
     forceSystemSound: true,
   });
-  return { ok: shown, reason: shown ? 'sent' : 'failed' };
+  return { ok: res.ok, reason: res.ok ? 'sent' : 'failed', error: res.error || '' };
 }
 
 /** Live incoming message or reaction alert from SSE. */
@@ -443,7 +517,7 @@ export function handleIncomingMessageNotification(notify) {
   }
 
   const tone = isGroup ? (prefs.groupTone || 'default') : (prefs.messageTone || 'default');
-  const shouldSound = Boolean(prefs.sounds && tone !== 'none');
+  const shouldSound = tone !== 'none';
   const isViewingThisChat = !document.hidden && state.currentJid === notify.jid;
 
   // Play crisp in-page audio when tab is in the foreground
@@ -481,7 +555,7 @@ export function handleIncomingStatusNotification(notify) {
   if (!prefs.status) return;
 
   const tone = prefs.statusTone || 'default';
-  const shouldSound = Boolean(prefs.sounds && tone !== 'none');
+  const shouldSound = tone !== 'none';
   if (!document.hidden && shouldSound && state.tab !== 'updates') {
     playIncomingSound({ tone });
   }
@@ -507,7 +581,7 @@ export function handleIncomingCallNotification(notify) {
   if (!prefs.calls) return;
 
   const tone = prefs.callTone || 'default';
-  const shouldSound = Boolean(prefs.sounds && tone !== 'none');
+  const shouldSound = tone !== 'none';
   if (!document.hidden && shouldSound) {
     playCallAlertSound();
   }

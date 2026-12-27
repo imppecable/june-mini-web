@@ -818,11 +818,13 @@ function renderNotificationsSection() {
       } else if (res.reason === 'denied') {
         toast('Notifications are blocked in your browser settings');
         renderNotificationsSection();
+      } else if (res.reason === 'default') {
+        toast('Allow browser notifications to see the banner');
+        renderNotificationsSection();
       } else if (res.reason === 'unsupported') {
         toast('This browser does not support system notifications');
       } else {
-        toast('Allow browser notifications to see the banner');
-        renderNotificationsSection();
+        toast(res.error ? `Notification failed: ${res.error}` : 'Could not display notification — refresh and try again');
       }
     } finally {
       sendBtn.disabled = false;
