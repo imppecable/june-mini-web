@@ -4777,14 +4777,21 @@ function attachChatUI(app, deps) {
         const since = Date.now() - STATUS_WINDOW_MS;
         const statusMap = buildActiveStatusMap(since);
         const statuses = Array.from(statusMap.values())
-            .sort((a, b) => (b.lastTs || 0) - (a.lastTs || 0))
             .map((p) => ({
                 sender: p.sender,
                 name: statusNameFor(p.sender, p.pushName),
                 count: p.count,
                 lastTs: p.lastTs,
                 unread: p.unread,
-            }));
+                fromMe: isOwnCallJid(p.sender),
+            }))
+            .sort((a, b) => {
+                if (a.fromMe !== b.fromMe) return a.fromMe ? -1 : 1;
+                const aUnread = (a.unread || 0) > 0 ? 1 : 0;
+                const bUnread = (b.unread || 0) > 0 ? 1 : 0;
+                if (aUnread !== bUnread) return bUnread - aUnread;
+                return (b.lastTs || 0) - (a.lastTs || 0);
+            });
         const rawChans = chatStore.channelList(100);
         const channels = rawChans.map((c) => {
             const last = chatStore.pageBefore([c.jid], Number.MAX_SAFE_INTEGER, 1)[0];

@@ -707,7 +707,13 @@ export function renderUpdates(force = false) {
   box.textContent = '';
 
   box.appendChild(el('div', 'list-section-head', 'Status'));
-  const statuses = data.statuses || [];
+  const statuses = [...(data.statuses || [])].sort((a, b) => {
+    if (Boolean(a.fromMe) !== Boolean(b.fromMe)) return a.fromMe ? -1 : 1;
+    const aUnread = (a.unread || 0) > 0 ? 1 : 0;
+    const bUnread = (b.unread || 0) > 0 ? 1 : 0;
+    if (aUnread !== bUnread) return bUnread - aUnread;
+    return (b.lastTs || 0) - (a.lastTs || 0);
+  });
   if (!statuses.length) {
     box.appendChild(el('div', 'list-empty', 'No recent status updates in the last 24 hours.'));
   } else {

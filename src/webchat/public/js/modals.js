@@ -367,11 +367,13 @@ function svSetTrayOpen(open) {
 function svSyncReplyInputUi() {
   const input = $('sv-reply-input');
   const quick = $('sv-quick-inline');
+  const reactToggle = $('sv-react-toggle');
   const send = $('sv-reply-send');
   const item = svItems[svIdx];
   const hasText = Boolean(input && input.value.trim());
   if (send) send.hidden = !hasText;
-  if (quick) quick.hidden = hasText || item?.canReact === false;
+  if (quick) quick.hidden = hasText;
+  if (reactToggle) reactToggle.hidden = item?.canReact === false;
 }
 
 function svRenderFooter(item) {
@@ -418,13 +420,15 @@ function svRenderFooter(item) {
   svSyncReplyInputUi();
 }
 
-async function svSendReply() {
+async function svSendReply(overrideText = '') {
   const item = svItems[svIdx];
   const input = $('sv-reply-input');
   const sendBtn = $('sv-reply-send');
-  if (!item || !svSender || !input) return;
-  const text = input.value.trim();
+  if (!item || !svSender) return;
+  const isQuick = typeof overrideText === 'string' && overrideText.trim().length > 0;
+  const text = isQuick ? overrideText.trim() : (input?.value || '').trim();
   if (!text) return;
+  if (isQuick) svSpawnBurst(text);
   if (sendBtn) sendBtn.disabled = true;
   svAddPause('reply');
   try {
@@ -433,11 +437,13 @@ async function svSendReply() {
       id: item.id,
       text,
     });
-    input.value = '';
-    input.blur();
+    if (!isQuick && input) {
+      input.value = '';
+      input.blur();
+    }
     svSyncReplyInputUi();
     svSetTrayOpen(false);
-    toast('Reply sent');
+    toast(isQuick ? `Replied ${text}` : 'Reply sent');
   } catch (err) {
     toast(err?.message || 'Failed to send reply');
   } finally {
@@ -667,14 +673,11 @@ function bindStatusViewer() {
     prog.addEventListener('pointercancel', endScrub);
   }
 
-  // Bottom bar: Reply input, inline quick reactions, full reaction tray, Reshare, Heart Like
+  // Bottom bar: Reply input, inline quick-reply emojis, emoji react toggle & tray, Reshare, Heart Like
   const replyInput = $('sv-reply-input');
   replyInput?.addEventListener('focus', () => {
     svAddPause('reply');
-    const item = svItems[svIdx];
-    if (item && item.canReact !== false && !replyInput.value.trim()) {
-      svSetTrayOpen(true);
-    }
+    svSetTrayOpen(false);
   });
   replyInput?.addEventListener('blur', () => {
     svRemovePause('reply');
@@ -696,8 +699,19 @@ function bindStatusViewer() {
   });
   const sendBtn = $('sv-reply-send');
   sendBtn?.addEventListener('pointerdown', (ev) => ev.preventDefault());
-  sendBtn?.addEventListener('click', svSendReply);
+  sendBtn?.addEventListener('click', () => svSendReply());
 
+  // Inline quick-reply emojis inside the Reply pill -> send as normal quoted status reply
+  document.querySelectorAll('.sv-inline-rx').forEach((btn) => {
+    btn.addEventListener('pointerdown', (ev) => ev.preventDefault());
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const emoji = btn.dataset.emoji;
+      if (emoji) svSendReply(emoji);
+    });
+  });
+
+  // Separate Emoji React toggle -> opens reaction tray & sends WhatsApp status reactions
   const reactToggle = $('sv-react-toggle');
   reactToggle?.addEventListener('pointerdown', (ev) => ev.preventDefault());
   reactToggle?.addEventListener('click', (ev) => {
@@ -705,7 +719,7 @@ function bindStatusViewer() {
     const tray = $('sv-react-tray');
     svSetTrayOpen(Boolean(tray?.hidden));
   });
-  document.querySelectorAll('.sv-inline-rx, #sv-react-tray .sv-rx-btn').forEach((btn) => {
+  document.querySelectorAll('#sv-react-tray .sv-rx-btn').forEach((btn) => {
     btn.addEventListener('pointerdown', (ev) => ev.preventDefault());
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();

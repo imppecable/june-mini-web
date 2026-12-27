@@ -3474,6 +3474,31 @@ test('17. Status Viewer: Reply, Like/Emoji Reactions, Phone Reaction Sync & Real
         const afterSync = await reqJson(base, `/api/updates/status?sender=${encodeURIComponent(posterJid)}`, { cookie });
         const syncedItem = (afterSync.json.items || []).find((it) => it.id === 'ST_NO_RESHARE');
         assert.equal(syncedItem?.liked, true, 'Primary-phone status like syncs to June Web');
+
+        // 8) Status ordering: viewed poster moves backward behind unviewed poster!
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { id: 'ST_FRIEND_OLDER', remoteJid: 'status@broadcast', participant: friendJid, fromMe: false },
+                pushName: 'Friend',
+                messageTimestamp: nowS - 200, // older than Samson's status
+                message: { conversation: 'Unviewed older status' },
+            }],
+        });
+        const beforeViewList = (await reqJson(base, '/api/updates', { cookie })).json.statuses || [];
+        assert.equal(beforeViewList[0]?.sender, posterJid, 'While both unviewed, newer poster (Samson) is first');
+        assert.equal(beforeViewList[1]?.sender, friendJid, 'Older unviewed poster (Friend) is second');
+
+        // Mark Samson as viewed -> Samson must move backward so unviewed Friend moves forward!
+        const viewedRes = await reqJson(base, '/api/updates/viewed', {
+            method: 'POST',
+            cookie,
+            body: { sender: posterJid },
+        });
+        assert.equal(viewedRes.status, 200);
+        const afterViewList = (await reqJson(base, '/api/updates', { cookie })).json.statuses || [];
+        assert.equal(afterViewList[0]?.sender, friendJid, 'Unviewed poster (Friend) moves forward to index 0');
+        assert.equal(afterViewList[1]?.sender, posterJid, 'Viewed poster (Samson) moves backward behind unviewed');
     } finally {
         await srv.stop().catch(() => {});
         fs.rmSync(dataDir, { recursive: true, force: true });
