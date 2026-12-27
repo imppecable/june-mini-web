@@ -629,7 +629,10 @@ async function sendDirectChatMedia() {
       text: caption,
       media: { mime, data, fileName },
     };
-    if (state.replyTo) body.quotedMsgId = state.replyTo.id;
+    if (state.replyTo) {
+      if (state.replyTo.isAbout) body.quotedAbout = state.replyTo.text;
+      else if (state.replyTo.id) body.quotedMsgId = state.replyTo.id;
+    }
     await postJson('/api/send', body);
     capBlob = null;
     capFileName = '';

@@ -5,7 +5,7 @@ import { $, createAvatar, toast } from './dom.js';
 import { hydrateIcons, iconHtml } from './icons.js';
 import { state, getTheme, setTheme, isTouchDevice } from './state.js';
 import { initChatList, loadChats, renderChats, highlightActiveChat, loadUpdates, renderUpdates, loadCalls, renderCalls, applyLiveChatStatus } from './chatList.js';
-import { initMessages, loadMessages, renderMessages, renderPresence, resetThreadDom, hydrateCachedThread, renderThreadSkeleton, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup, applyLiveStatusUpdate } from './messages.js';
+import { initMessages, loadMessages, renderMessages, renderPresence, renderHeaderAbout, applyLivePresence, triggerBusinessIntro, resetBusinessIntro, resetThreadDom, hydrateCachedThread, renderThreadSkeleton, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup, applyLiveStatusUpdate } from './messages.js';
 import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
 import { initModals, openForwardModal, openInfoModal, openStatusViewer, closeNewChat, closeStatusViewer } from './modals.js';
 import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
@@ -123,6 +123,8 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
     const chatSummary = state.chats.find((c) => c.jid === jid);
     state.currentBlocked = !!chatSummary?.blocked;
     state.currentIsBusiness = !!chatSummary?.isBusiness;
+    state.currentAbout = '';
+    resetBusinessIntro();
     state.currentSuspended = !!chatSummary?.suspended;
     state.readOnly = state.currentIsChannel && !state.channelCanPost;
     state.historyGen++;
@@ -144,8 +146,10 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
     $('in-search').hidden = true;
     const pinBar = $('pinned-msg-bar');
     if (pinBar) pinBar.hidden = true;
+    $('chat-view')?.classList.remove('has-pinned');
     const jrBar = $('join-requests-bar');
     if (jrBar) jrBar.hidden = true;
+    renderHeaderAbout();
   }
 
   $('empty-state').hidden = true;
@@ -169,12 +173,15 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
   // Instant 0ms render from LRU cache (or subtle shimmer skeleton on cold first open — never blank!)
   if (switching) {
     if (!hydrateCachedThread(jid)) {
+      if (state.currentIsBusiness) triggerBusinessIntro(jid, true);
       renderPresence();
+      renderHeaderAbout();
       updateComposerState();
       renderThreadSkeleton();
     }
   } else {
     renderPresence();
+    renderHeaderAbout();
     updateComposerState();
   }
   highlightActiveChat();
@@ -311,6 +318,19 @@ document.querySelectorAll('[data-tab]').forEach((btn) => {
 });
 
 $('back-btn')?.addEventListener('click', () => closeChat(false));
+$('chat-about-pill')?.addEventListener('click', (ev) => {
+  ev.stopPropagation();
+  const about = (state.currentAbout || '').trim();
+  if (!about || !state.currentJid || state.currentBlocked || state.readOnly) return;
+  setReply({
+    id: null,
+    isAbout: true,
+    fromMe: false,
+    text: about,
+    sender: state.currentJid,
+    pushName: state.currentName || state.currentJid.split('@')[0],
+  });
+});
 $('blocked-delete-btn')?.addEventListener('click', () => deleteCurrentChat());
 $('blocked-unblock-btn')?.addEventListener('click', () => toggleBlockCurrent(false));
 
@@ -487,7 +507,9 @@ const sse = createEventStream({
   },
   presence: (payload) => {
     if (state.currentJid && (!payload?.jid || payload.jid === state.currentJid)) {
-      scheduleMessagesRefresh();
+      if (!applyLivePresence(payload)) {
+        scheduleMessagesRefresh();
+      }
     }
   },
   calls: () => loadCalls(),

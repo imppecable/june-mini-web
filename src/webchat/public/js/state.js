@@ -56,6 +56,8 @@ export const state = {
   channelSubscribers: 0,
   currentBlocked: false,
   currentIsBusiness: false,
+  currentAbout: '',
+  businessIntroActive: false,
   currentSuspended: false,
   readOnly: false,
   groupCanSend: null,

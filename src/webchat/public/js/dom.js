@@ -43,6 +43,18 @@ export function fmtLastSeen(ts) {
   return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} at ${fmtTime(ts)}`;
 }
 
+// Exact WhatsApp Web header format: "today at 2:17 AM", "yesterday at 11:45 PM", "on Dec 25 at 4:10 PM"
+export function fmtWaLastSeen(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const now = new Date();
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (ts >= startToday) return `today at ${t}`;
+  if (ts >= startToday - 86400000) return `yesterday at ${t}`;
+  return `on ${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} at ${t}`;
+}
+
 export function dayLabel(ts) {
   if (!ts) return '';
   const d = new Date(ts);

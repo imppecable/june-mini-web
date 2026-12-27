@@ -2086,6 +2086,104 @@ test('10. Status ghost-row filtering & LID dedup (exact count) + persistent SQLi
     }
 });
 
+test('Direct-chat header presence (last seen + active web online), Contact About pill & click-to-quote About', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-presence-about-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        nodeId: 'Node-Presence',
+        dataDir,
+        maxSessions: 5,
+        socketFactory: mock.factory,
+        silent: true,
+        bootSaved: false,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        const phone = '2348099988776';
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'presence-test-pass' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+
+        const sock = mock.sockets.get(phone);
+        const presenceSent = [];
+        const subscribedJids = [];
+        const israelJid = '2349014311887@s.whatsapp.net';
+        const israelLid = '120938475612345@lid';
+
+        sock.sendPresenceUpdate = async (type, toJid) => { presenceSent.push({ type, toJid }); };
+        sock.presenceSubscribe = async (jid) => { subscribedJids.push(jid); };
+        sock.fetchStatus = async (jid) => [{ id: jid, status: { status: 'Omo', setAt: new Date() } }];
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'impeccable✌️😎' };
+        sock.authState.creds.registered = true;
+        sock.ev.emit('connection.update', { connection: 'open' });
+
+        // Link LID <-> PN for Israel and seed a chat message
+        const inst = srv.sessionManager.getSession(phone);
+        inst.webChatHandle.handleLidMapping({ lid: israelLid, pn: israelJid });
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { remoteJid: israelJid, id: 'ISR_1', fromMe: false },
+                pushName: 'Israel',
+                messageTimestamp: Math.floor(Date.now() / 1000) - 120,
+                message: { conversation: 'Yo bro' },
+            }],
+        });
+
+        // Opening Israel's thread announces active web presence, subscribes both PN + LID, and returns Contact About ('Omo')
+        const m1 = await reqJson(base, `/api/messages?jid=${encodeURIComponent(israelJid)}`, { cookie });
+        assert.equal(m1.status, 200);
+        assert.equal(m1.json.about, 'Omo', 'GET /api/messages returns contact About for floating avatar pill');
+        await new Promise((r) => setTimeout(r, 30));
+        assert.ok(presenceSent.some((p) => p.type === 'available'), 'Announces available presence so WhatsApp delivers last seen');
+        assert.ok(subscribedJids.includes(israelJid), 'Subscribes canonical PN JID');
+        assert.ok(subscribedJids.includes(israelLid), 'Subscribes related LID JID');
+
+        // Presence update arriving with :device suffix normalizes cleanly (online -> unavailable with lastSeen)
+        sock.ev.emit('presence.update', {
+            id: israelJid,
+            presences: { '2349014311887:14@s.whatsapp.net': { lastKnownPresence: 'available' } },
+        });
+        const mOnline = await reqJson(base, `/api/messages?jid=${encodeURIComponent(israelJid)}`, { cookie });
+        assert.equal(mOnline.json.presence, 'available', 'Normalized :device presence resolves to online');
+
+        const lastSeenSec = Math.floor(Date.now() / 1000) - 600;
+        sock.ev.emit('presence.update', {
+            id: israelJid,
+            presences: { '2349014311887:14@s.whatsapp.net': { lastKnownPresence: 'unavailable', lastSeen: lastSeenSec } },
+        });
+        const mLastSeen = await reqJson(base, `/api/messages?jid=${encodeURIComponent(israelJid)}`, { cookie });
+        assert.equal(mLastSeen.json.presence, null, 'unavailable clears live online presence');
+        assert.equal(mLastSeen.json.lastSeen, lastSeenSec * 1000, 'lastSeen timestamp exposed cleanly in ms');
+
+        // Quoting contact's About via POST /api/send forwards Baileys { quoted } stanza cleanly
+        const sendRes = await reqJson(base, '/api/send', {
+            method: 'POST',
+            cookie,
+            body: { jid: israelJid, text: 'Ok', quotedAbout: 'Omo' },
+        });
+        assert.equal(sendRes.status, 200);
+        const lastSent = sock.sent[sock.sent.length - 1];
+        assert.equal(lastSent.jid, israelJid);
+        assert.equal(lastSent.content.text, 'Ok');
+        assert.ok(lastSent.opts?.quoted, 'Baileys sendMessage receives quoted About stanza');
+        assert.equal(lastSent.opts.quoted.key.remoteJid, israelJid);
+        assert.equal(lastSent.opts.quoted.key.fromMe, false);
+        assert.ok(String(lastSent.opts.quoted.key.id).startsWith('ABOUT-'));
+        assert.equal(lastSent.opts.quoted.message.conversation, 'Omo');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+
 
 
 

@@ -116,6 +116,12 @@ export function setEditing(m) {
   updateReplyBar();
 }
 
+function attachReplyFields(body) {
+  if (!state.replyTo) return;
+  if (state.replyTo.isAbout) body.quotedAbout = state.replyTo.text;
+  else if (state.replyTo.id) body.quotedMsgId = state.replyTo.id;
+}
+
 function updateReplyBar() {
   const bar = $('reply-bar');
   if (!bar) return;
@@ -221,11 +227,19 @@ function bindComposerInput() {
         await postJson('/api/edit', { jid: state.currentJid, msgId: id, text });
       } else {
         const body = { jid: state.currentJid, text };
-        if (state.replyTo) body.quotedMsgId = state.replyTo.id;
+        attachReplyFields(body);
         const mentions = collectMentions(text);
         if (mentions.length) body.mentions = mentions;
 
-        pend = { pending: true, jid: state.currentJid, fromMe: true, text, ts: Date.now(), status: 1 };
+        const pendQuoted = state.replyTo ? {
+          id: state.replyTo.isAbout ? null : (state.replyTo.id || null),
+          pushName: state.replyTo.fromMe
+            ? 'You'
+            : ((!state.currentIsGroup && state.currentName) || state.replyTo.pushName || ''),
+          sender: state.replyTo.sender || '',
+          text: state.replyTo.text || '',
+        } : null;
+        pend = { pending: true, jid: state.currentJid, fromMe: true, text, ts: Date.now(), status: 1, ...(pendQuoted ? { quoted: pendQuoted } : {}) };
         state.pending.push(pend);
         callbacks.onRenderMessages(true);
 
@@ -585,7 +599,7 @@ function bindFilePreviewModal() {
           asDocument: mode === 'document',
         },
       };
-      if (state.replyTo) body.quotedMsgId = state.replyTo.id;
+      attachReplyFields(body);
       await postJson('/api/send', body);
       closeFilePreviewModal();
       onAttachmentSent();
@@ -739,7 +753,7 @@ function bindContactModal() {
     sendBtn.disabled = true;
     try {
       const body = { jid: state.currentJid, contacts: payloadContacts };
-      if (state.replyTo) body.quotedMsgId = state.replyTo.id;
+      attachReplyFields(body);
       await postJson('/api/contact', body);
       closeContactModal();
       onAttachmentSent();
@@ -809,7 +823,7 @@ function bindEventModal() {
         call: $('ev-call')?.value || '',
         extraGuestsAllowed: !!$('ev-guests')?.checked,
       };
-      if (state.replyTo) body.quotedMsgId = state.replyTo.id;
+      attachReplyFields(body);
       await postJson('/api/event', body);
       close();
       onAttachmentSent();
@@ -974,7 +988,7 @@ function bindStickerModal() {
           kind: 'sticker',
         },
       };
-      if (state.replyTo) body.quotedMsgId = state.replyTo.id;
+      attachReplyFields(body);
       await postJson('/api/send', body);
       closeStickerModal();
       onAttachmentSent();
@@ -1048,7 +1062,7 @@ function stopRecording(send) {
     try {
       const dataUrl = await readAsDataUrl(blob);
       const body = { jid: state.currentJid, audio: String(dataUrl).split(',')[1] };
-      if (state.replyTo) body.quotedMsgId = state.replyTo.id;
+      attachReplyFields(body);
       await postJson('/api/voice', body);
       setReply(null);
       callbacks.onAfterSend();

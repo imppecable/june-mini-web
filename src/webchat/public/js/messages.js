@@ -1,7 +1,7 @@
 // Keyed Message Thread, Stable Scroll Anchoring, Voice Player, Lightbox, Polls & Gestures
 
 import { api, postJson } from './api.js';
-import { $, el, fmtTime, fmtLastSeen, fmtDuration, fmtBytes, dayLabel, senderColor, createAvatar, toast, isInteractiveTarget } from './dom.js';
+import { $, el, fmtTime, fmtLastSeen, fmtWaLastSeen, fmtDuration, fmtBytes, dayLabel, senderColor, createAvatar, toast, isInteractiveTarget } from './dom.js';
 import { iconHtml } from './icons.js';
 import { appendInlineFormatted, setFormattedSingleLine } from './format.js';
 import { state, MY_EDIT_MS, MY_DELETE_MS, MEDIA_LABELS, saveLocalSet } from './state.js';
@@ -26,6 +26,35 @@ const THREAD_CACHE_MAX = 30;
 let activeAudio = null; // ensures only one voice note plays at once
 let activeVideoNote = null; // ensures only one circular video note plays at once
 let unreadBelowCount = 0;
+let businessIntroTimer = null;
+let businessIntroJid = null;
+
+export function triggerBusinessIntro(jid, isBusiness) {
+  if (!isBusiness || !jid) {
+    if (businessIntroTimer) { clearTimeout(businessIntroTimer); businessIntroTimer = null; }
+    businessIntroJid = null;
+    state.businessIntroActive = false;
+    return;
+  }
+  if (businessIntroJid === jid) return;
+  if (businessIntroTimer) { clearTimeout(businessIntroTimer); businessIntroTimer = null; }
+  businessIntroJid = jid;
+  state.businessIntroActive = true;
+  renderPresence();
+  businessIntroTimer = setTimeout(() => {
+    businessIntroTimer = null;
+    if (state.currentJid === jid) {
+      state.businessIntroActive = false;
+      renderPresence();
+    }
+  }, 2800);
+}
+
+export function resetBusinessIntro() {
+  if (businessIntroTimer) { clearTimeout(businessIntroTimer); businessIntroTimer = null; }
+  businessIntroJid = null;
+  state.businessIntroActive = false;
+}
 
 function saveThreadCache(jid, snapshot) {
   if (!jid || !snapshot) return;
@@ -43,6 +72,7 @@ export function hydrateCachedThread(jid) {
   state.hasMore = !!cached.hasMore;
   state.currentBlocked = !!cached.blocked;
   state.currentIsBusiness = !!cached.isBusiness;
+  state.currentAbout = typeof cached.about === 'string' ? cached.about : '';
   state.currentSuspended = !!cached.suspended;
   state.groupAnnounce = !!cached.groupAnnounce;
   state.groupAmAdmin = !!cached.groupAmAdmin;
@@ -58,7 +88,9 @@ export function hydrateCachedThread(jid) {
     state.channelCanPost = !!cached.channelInfo.canPost;
     state.readOnly = !state.channelCanPost;
   }
+  if (state.currentIsBusiness) triggerBusinessIntro(jid, true);
   renderPresence();
+  renderHeaderAbout();
   renderPinnedBanner();
   renderJoinRequestsBanner();
   callbacks.onComposerUpdate();
@@ -642,6 +674,7 @@ export async function loadMessages(force = false) {
     state.memory = msgs;
     state.currentBlocked = blocked;
     state.currentIsBusiness = isBusiness;
+    if (typeof r.about === 'string') state.currentAbout = r.about;
     state.currentSuspended = suspended;
     state.groupAnnounce = groupAnnounce;
     state.groupAmAdmin = groupAmAdmin;
@@ -672,6 +705,7 @@ export async function loadMessages(force = false) {
       hasMore: !!r.hasMore,
       blocked,
       isBusiness,
+      about: state.currentAbout || '',
       suspended,
       groupAnnounce,
       groupAmAdmin,
@@ -684,7 +718,9 @@ export async function loadMessages(force = false) {
       lastSeen: r.lastSeen || null,
     });
 
+    if (isBusiness) triggerBusinessIntro(jid, true);
     renderPresence();
+    renderHeaderAbout();
     renderPinnedBanner();
     renderJoinRequestsBanner();
     callbacks.onComposerUpdate();
@@ -716,35 +752,93 @@ function formatCompactCount(n) {
   return String(count);
 }
 
+export function applyLivePresence(payload) {
+  if (!payload || !state.currentJid) return false;
+  if (payload.jid && payload.jid !== state.currentJid) return false;
+  let updated = false;
+  if ('presence' in payload) {
+    state.presence = payload.presence || null;
+    updated = true;
+  }
+  if ('lastSeen' in payload && payload.lastSeen) {
+    state.lastSeen = payload.lastSeen;
+    updated = true;
+  }
+  if (typeof payload.about === 'string') {
+    state.currentAbout = payload.about;
+    renderHeaderAbout();
+    updated = true;
+  }
+  if (updated) {
+    const cached = threadCache.get(state.currentJid);
+    if (cached) {
+      cached.presence = state.presence;
+      cached.lastSeen = state.lastSeen;
+      if (typeof payload.about === 'string') cached.about = state.currentAbout;
+    }
+    renderPresence();
+  }
+  return updated;
+}
+
+export function renderHeaderAbout() {
+  const pill = $('chat-about-pill');
+  const txt = $('chat-about-text');
+  if (!pill) return;
+  const about = (!state.currentIsGroup && !state.currentIsChannel && !state.currentBlocked && typeof state.currentAbout === 'string')
+    ? state.currentAbout.trim()
+    : '';
+  pill.hidden = !about;
+  if (about) {
+    if (txt) {
+      if (txt.textContent !== about) txt.textContent = about;
+    } else if (pill.textContent !== about) {
+      pill.textContent = about;
+    }
+    pill.title = `Tap to reply to About: ${about}`;
+  }
+}
+
 export function renderPresence() {
   const pc = $('chat-presence');
   if (!pc) return;
   let text = '';
   let cls = 'head-sub';
-  if (state.currentBlocked) {
-    text = state.currentJid && state.currentJid.endsWith('@s.whatsapp.net')
-      ? '+' + state.currentJid.split('@')[0]
-      : '';
+  if (state.currentIsGroup) {
+    if (state.presence === 'composing') {
+      text = 'typing…';
+      cls = 'head-sub typing';
+    } else if (state.presence === 'recording') {
+      text = 'recording audio…';
+      cls = 'head-sub typing';
+    } else if (state.currentSuspended) {
+      text = 'This group is suspended';
+    } else if (state.groupAnnounce) {
+      text = 'only admins can send messages';
+    } else {
+      text = state.groupParticipantsPreview || 'Group conversation';
+    }
+  } else if (state.currentIsChannel) {
+    text = formatFollowers(state.channelSubscribers);
+  } else if (state.currentBlocked) {
+    text = '';
   } else if (state.presence === 'composing') {
     text = 'typing…';
     cls = 'head-sub typing';
   } else if (state.presence === 'recording') {
     text = 'recording audio…';
     cls = 'head-sub typing';
+  } else if (state.currentIsBusiness && state.businessIntroActive) {
+    text = 'Business Account';
   } else if (state.presence === 'available') {
     text = 'online';
     cls = 'head-sub online';
   } else if (state.lastSeen) {
-    text = 'last seen ' + fmtLastSeen(state.lastSeen);
-  } else if (state.currentJid && state.currentJid.endsWith('@s.whatsapp.net')) {
-    text = '+' + state.currentJid.split('@')[0];
-  } else if (state.currentIsGroup) {
-    if (state.currentSuspended) text = 'This group is suspended';
-    else if (state.groupAnnounce) text = 'only admins can send messages';
-    else text = state.groupParticipantsPreview || 'Group conversation';
-  } else if (state.currentIsChannel) {
-    text = formatFollowers(state.channelSubscribers);
+    text = 'last seen ' + fmtWaLastSeen(state.lastSeen);
+  } else if (state.currentIsBusiness) {
+    text = 'Business Account';
   }
+  pc.hidden = !text;
   if (pc.textContent !== text) pc.textContent = text;
   if (pc.className !== cls) pc.className = cls;
 }
@@ -757,6 +851,7 @@ export function renderPinnedBanner() {
   const pm = state.pinnedMessage;
   const show = !!(pm && pm.msgId);
   bar.hidden = !show;
+  $('chat-view')?.classList.toggle('has-pinned', show);
   if (!show) return;
   const senderLabel = (state.currentIsGroup && pm.sender) ? `${pm.sender}: ` : '';
   if (senderEl) {
@@ -1187,8 +1282,15 @@ function buildMessageRow(m, cont) {
     bubble.appendChild(renderQuestionReplyBox(m.question));
   } else if (m.quoted) {
     const q = el('div', 'quote-card');
-    q.addEventListener('click', (ev) => { ev.stopPropagation(); jumpToMessage(m.quoted.id); });
-    const baseQName = m.quoted.pushName || (m.quoted.sender || '').split('@')[0] || 'Message';
+    if (m.quoted.id && !String(m.quoted.id).startsWith('ABOUT-')) {
+      q.addEventListener('click', (ev) => { ev.stopPropagation(); jumpToMessage(m.quoted.id); });
+    } else {
+      q.style.cursor = 'default';
+    }
+    const baseQName = m.quoted.pushName
+      || (!state.currentIsGroup && state.currentName && m.quoted.sender && m.quoted.sender === state.currentJid ? state.currentName : '')
+      || (m.quoted.sender || '').split('@')[0]
+      || 'Message';
     const qNameLabel = m.quoted.statusReply ? `${baseQName} • Status` : baseQName;
     q.appendChild(el('div', 'quote-name', qNameLabel));
     const qText = el('div', 'quote-text');

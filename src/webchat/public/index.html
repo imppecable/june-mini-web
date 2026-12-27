@@ -120,7 +120,10 @@
       <header id="chat-head">
         <button id="back-btn" class="icon-btn back-btn" type="button" title="Back to chats" aria-label="Back to chats" data-icon="back"></button>
         <div id="head-profile" class="head-profile" role="button" tabindex="0" title="View chat info" aria-label="View chat info">
-          <div class="head-avatar-wrap" id="head-avatar"></div>
+          <div class="head-avatar-slot">
+            <div class="head-avatar-wrap" id="head-avatar"></div>
+            <button id="chat-about-pill" class="chat-about-pill" type="button" hidden title="Reply to About"><span id="chat-about-text" class="chat-about-text"></span></button>
+          </div>
           <div class="head-info" id="head-info">
             <div class="head-title" id="chat-title"></div>
             <div class="head-sub" id="chat-presence"></div>

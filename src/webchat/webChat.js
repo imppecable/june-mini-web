@@ -614,6 +614,38 @@ function attachChatUI(app, deps) {
     const presenceMap = new Map(); // jid -> { presence, ts }
     const lastSeenMap = new Map(); // jid -> ms timestamp (WhatsApp "last seen")
     const subscribed = new Map();  // jid -> ts of last presenceSubscribe
+    let webPresenceOnline = false;
+    let webOfflineTimer = null;
+
+    function isSockOnline() {
+        const st = getBotState();
+        return st === 'connected' || st === 'open';
+    }
+
+    function syncWebOnlinePresence(active) {
+        const sock = getSock();
+        if (active) {
+            if (webOfflineTimer) { clearTimeout(webOfflineTimer); webOfflineTimer = null; }
+            if (!webPresenceOnline && sock && typeof sock.sendPresenceUpdate === 'function' && isSockOnline()) {
+                webPresenceOnline = true;
+                Promise.resolve().then(() => sock.sendPresenceUpdate('available')).catch(() => {
+                    webPresenceOnline = false;
+                });
+            }
+            return;
+        }
+        if (webOfflineTimer) clearTimeout(webOfflineTimer);
+        webOfflineTimer = setTimeout(() => {
+            webOfflineTimer = null;
+            if (sseClients.size > 0) return;
+            webPresenceOnline = false;
+            const s = getSock();
+            if (s && typeof s.sendPresenceUpdate === 'function' && isSockOnline()) {
+                Promise.resolve().then(() => s.sendPresenceUpdate('unavailable')).catch(() => {});
+            }
+        }, 15000);
+        webOfflineTimer.unref?.();
+    }
     const maxMediaEntries = Number(deps?.mediaCacheMaxEntries) || (trustTenantAuth ? 24 : MEDIA_CACHE_MAX_ENTRIES);
     const maxMediaBytes = Number(deps?.mediaCacheMaxBytes) || (trustTenantAuth ? 6 * 1024 * 1024 : MEDIA_CACHE_MAX_BYTES);
     const maxAvatarEntries = Number(deps?.avatarCacheMax) || (trustTenantAuth ? 40 : AVATAR_CACHE_MAX);
@@ -696,35 +728,81 @@ function attachChatUI(app, deps) {
         }
     }
 
-    /* ── presence (typing indicators) ───────────────────────────────────── */
+    /* ── presence (typing, online & last seen) ───────────────────────────── */
+
+    function normPresenceJid(raw) {
+        if (!raw) return '';
+        const s = String(raw);
+        const [lhs, rhs] = s.split('@');
+        if (!rhs) return s;
+        return `${lhs.split(':')[0]}@${rhs}`;
+    }
 
     function handlePresenceUpdate(id, presences) {
         try {
             if (!id || !presences) return;
+            const idNorm = normPresenceJid(id);
+            const chatCanon = canonicalChat(idNorm);
+            const isGroup = chatCanon.endsWith('@g.us');
             let anyComposing = false;
+            let anyRecording = false;
             for (const [jid, data] of Object.entries(presences)) {
                 const last = data?.lastKnownPresence;
                 if (!last) continue;
-                presenceMap.set(jid, { presence: last, ts: Date.now() });
-                if (data.lastSeen) lastSeenMap.set(jid, Number(data.lastSeen) * 1000);
+                const jNorm = normPresenceJid(jid);
+                const jCanon = canonicalChat(jNorm);
+                const keys = isGroup ? [jid, jNorm] : [...new Set([jid, jNorm, jCanon, id, idNorm, chatCanon].filter(Boolean))];
+                const wasAvailable = keys.some((k) => presenceMap.get(k)?.presence === 'available');
+
+                if (last === 'unavailable') {
+                    for (const k of keys) presenceMap.delete(k);
+                    const rawLs = Number(data?.lastSeen);
+                    const lsMs = Number.isFinite(rawLs) && rawLs > 0
+                        ? (rawLs > 1e12 ? rawLs : rawLs * 1000)
+                        : (wasAvailable ? Date.now() : 0);
+                    if (lsMs > 0) {
+                        for (const k of keys) lastSeenMap.set(k, lsMs);
+                    }
+                } else {
+                    const entry = { presence: last, ts: Date.now() };
+                    for (const k of keys) presenceMap.set(k, entry);
+                    const rawLs = Number(data?.lastSeen);
+                    if (Number.isFinite(rawLs) && rawLs > 0) {
+                        const lsMs = rawLs > 1e12 ? rawLs : rawLs * 1000;
+                        for (const k of keys) lastSeenMap.set(k, lsMs);
+                    }
+                }
                 if (last === 'composing') anyComposing = true;
+                if (last === 'recording') anyRecording = true;
             }
-            // For groups, expose a chat-level indicator: composing if anyone is.
-            if (String(id).endsWith('@g.us')) {
-                presenceMap.set(id, { presence: anyComposing ? 'composing' : 'paused', ts: Date.now() });
+            // For groups, expose a chat-level indicator: composing/recording if anyone is.
+            if (isGroup) {
+                if (anyComposing || anyRecording) {
+                    presenceMap.set(chatCanon, { presence: anyRecording ? 'recording' : 'composing', ts: Date.now() });
+                } else {
+                    presenceMap.delete(chatCanon);
+                }
             }
-            emitEvent('presence', { jid: canonicalChat(id) });
+            const addrs = addressesOf(chatCanon, idNorm);
+            emitEvent('presence', {
+                jid: chatCanon,
+                presence: getPresenceAny(addrs),
+                lastSeen: lastSeenAny(addrs),
+            });
         } catch (_) {}
     }
+
+    const ONLINE_TTL_MS = 10 * 60 * 1000;
 
     function getPresence(jid) {
         const p = presenceMap.get(jid);
         if (!p) return null;
-        if (Date.now() - p.ts > PRESENCE_TTL_MS) {
+        const ttl = p.presence === 'available' ? ONLINE_TTL_MS : PRESENCE_TTL_MS;
+        if (Date.now() - p.ts > ttl) {
             presenceMap.delete(jid);
             return null;
         }
-        return p.presence;
+        return p.presence === 'paused' || p.presence === 'unavailable' ? null : p.presence;
     }
 
     /* ── message status (ticks), reactions, read receipts ───────────────── */
@@ -2281,6 +2359,9 @@ function attachChatUI(app, deps) {
     function onSocketOpen(sock, opts = {}) {
         try {
             rememberMe(sock?.authState?.creds?.me || sock?.user);
+            webPresenceOnline = false;
+            subscribed.clear();
+            if (sseClients.size > 0) syncWebOnlinePresence(true);
             notifyStatus('connected');
             prewarmChannelMetas();
             if (!sock || sock.__webChatBootstrapped) return;
@@ -2543,7 +2624,11 @@ function attachChatUI(app, deps) {
             if (oldest) { try { oldest.end(); } catch (_) {} sseClients.delete(oldest); }
         }
         sseClients.add(res);
-        req.on('close', () => { sseClients.delete(res); });
+        syncWebOnlinePresence(true);
+        req.on('close', () => {
+            sseClients.delete(res);
+            if (sseClients.size === 0) syncWebOnlinePresence(false);
+        });
     });
 
     app.get('/api/status', requireAuth, (req, res) => {
@@ -3837,14 +3922,21 @@ function attachChatUI(app, deps) {
     }
 
     // Ask WhatsApp to keep us subscribed to a chat's presence (last seen,
-    // typing, recording). Re-subscribe at most every 10 minutes.
+    // online, typing, recording). Announce active web presence first so
+    // WhatsApp's presence server delivers last-seen updates, and refresh at
+    // most every 30 seconds per chat.
     function subscribePresence(jid) {
-        const now = Date.now();
-        if ((subscribed.get(jid) || 0) > now - 10 * 60 * 1000) return;
-        subscribed.set(jid, now);
+        if (!jid || String(jid).endsWith('@newsletter')) return;
         const sock = getSock();
-        if (sock && typeof sock.presenceSubscribe === 'function') {
-            Promise.resolve().then(() => sock.presenceSubscribe(jid)).catch(() => {});
+        if (!sock || typeof sock.presenceSubscribe !== 'function' || !isSockOnline()) return;
+        const canon = canonicalChat(jid) || String(jid);
+        const now = Date.now();
+        if ((subscribed.get(canon) || 0) > now - 30 * 1000) return;
+        subscribed.set(canon, now);
+        syncWebOnlinePresence(true);
+        const targets = [...new Set([canon, String(jid), ...getJidMap().related(canon)].filter((x) => x && !x.endsWith('@newsletter')))];
+        for (const t of targets) {
+            Promise.resolve().then(() => sock.presenceSubscribe(t)).catch(() => {});
         }
     }
 
@@ -5023,6 +5115,31 @@ function attachChatUI(app, deps) {
                 chatStore.setPinnedMsg?.(canonJid, pinnedMessage);
             }
         }
+        let contactAbout = '';
+        if (isDirectChat && !blocked) {
+            const cachedAbout = aboutCache.get(canonJid);
+            if (cachedAbout && Date.now() - cachedAbout.ts < ABOUT_CACHE_TTL) {
+                contactAbout = cachedAbout.about || '';
+            } else {
+                const sock = getSock();
+                if (sock && typeof sock.fetchStatus === 'function') {
+                    const p = fetchContactAbout(canonJid, sock);
+                    let settled = false;
+                    const fast = await Promise.race([
+                        p.then((v) => { settled = true; return v || ''; }),
+                        new Promise((resolve) => setTimeout(() => resolve(null), 350)),
+                    ]);
+                    if (fast !== null) {
+                        contactAbout = fast;
+                    } else {
+                        contactAbout = cachedAbout?.about || '';
+                        p.then((v) => {
+                            if (!settled && v) emitEvent('presence', { jid: canonJid, about: v });
+                        }).catch(() => {});
+                    }
+                }
+            }
+        }
         res.json({
             ok: true,
             jid,
@@ -5038,6 +5155,7 @@ function attachChatUI(app, deps) {
             channelInfo,
             blocked,
             isBusiness,
+            about: contactAbout,
             suspended,
             presence: getPresenceAny(jids),
             lastSeen: lastSeenAny(jids),
@@ -5362,6 +5480,34 @@ function attachChatUI(app, deps) {
         };
     }
 
+    function resolveQuotedTarget(jid, quotedMsgId, quotedAbout, { strictMissing = false } = {}) {
+        if (quotedMsgId != null) {
+            if (typeof quotedMsgId !== 'string' || !MSG_ID_RE.test(quotedMsgId)) {
+                return { errorStatus: 400, error: 'invalid quotedMsgId' };
+            }
+            const found = findStored(jid, quotedMsgId);
+            if (!found && strictMissing) {
+                return { errorStatus: 404, error: 'quoted message not in recent store' };
+            }
+            return { quoted: found ? found.msg : null };
+        }
+        if (typeof quotedAbout === 'string' && quotedAbout.trim()) {
+            const cleanAbout = quotedAbout.trim().slice(0, 500);
+            const targetJid = canonicalChat(jid) || jid;
+            return {
+                quoted: {
+                    key: {
+                        remoteJid: targetJid,
+                        fromMe: false,
+                        id: `ABOUT-${crypto.randomBytes(8).toString('hex').toUpperCase()}`,
+                    },
+                    message: { conversation: cleanAbout },
+                },
+            };
+        }
+        return { quoted: null };
+    }
+
     function afterOutgoing(jid, sent) {
         const canon = canonicalChat(jid);
         try { store?.storeMessage?.(canon || jid, sent, getJidMap().related(canon || jid)); } catch (_) {}
@@ -5384,7 +5530,7 @@ function attachChatUI(app, deps) {
     // Voice note: browser recording → OGG/Opus + duration + 64-bar waveform.
     app.post('/api/voice', requireAuth, sendParser, async (req, res) => {
         try {
-            const { jid, audio, quotedMsgId } = req.body || {};
+            const { jid, audio, quotedMsgId, quotedAbout } = req.body || {};
             if (typeof jid !== 'string' || !JID_RE.test(jid)) {
                 return res.status(400).json({ ok: false, error: 'invalid jid' });
             }
@@ -5396,12 +5542,9 @@ function attachChatUI(app, deps) {
             if (!buf.length || buf.length > MAX_VOICE_BYTES) {
                 return res.status(400).json({ ok: false, error: `voice note too large (max ${MAX_VOICE_BYTES / 1024 / 1024}MB)` });
             }
-            let quoted = null;
-            if (quotedMsgId != null) {
-                const found = typeof quotedMsgId === 'string' && MSG_ID_RE.test(quotedMsgId) ? findStored(jid, quotedMsgId) : null;
-                if (!found) return res.status(400).json({ ok: false, error: 'quoted message not in recent store' });
-                quoted = found.msg;
-            }
+            const qRes = resolveQuotedTarget(jid, quotedMsgId, quotedAbout, { strictMissing: true });
+            if (qRes.error) return res.status(qRes.errorStatus === 404 ? 400 : qRes.errorStatus).json({ ok: false, error: qRes.error });
+            const quoted = qRes.quoted;
             const sock = getSock();
             if (!sock) return res.status(503).json({ ok: false, error: 'bot is not connected' });
             let conv;
@@ -6473,7 +6616,7 @@ function attachChatUI(app, deps) {
     // Send one or more vCard contacts into a chat (matches WhatsApp Web Attachment -> Contact).
     app.post('/api/contact', requireAuth, jsonParser, async (req, res) => {
         try {
-            const { jid, contacts, quotedMsgId } = req.body || {};
+            const { jid, contacts, quotedMsgId, quotedAbout } = req.body || {};
             if (typeof jid !== 'string' || !JID_RE.test(jid)) {
                 return res.status(400).json({ ok: false, error: 'invalid jid' });
             }
@@ -6490,14 +6633,9 @@ function attachChatUI(app, deps) {
             if (!Array.isArray(contacts) || contacts.length < 1 || contacts.length > 20) {
                 return res.status(400).json({ ok: false, error: 'select between 1 and 20 contacts' });
             }
-            let quoted = null;
-            if (quotedMsgId != null) {
-                if (typeof quotedMsgId !== 'string' || !MSG_ID_RE.test(quotedMsgId)) {
-                    return res.status(400).json({ ok: false, error: 'invalid quotedMsgId' });
-                }
-                const found = findStored(jid, quotedMsgId);
-                quoted = found ? found.msg : null;
-            }
+            const qRes = resolveQuotedTarget(jid, quotedMsgId, quotedAbout);
+            if (qRes.error) return res.status(qRes.errorStatus).json({ ok: false, error: qRes.error });
+            const quoted = qRes.quoted;
             const clean = [];
             for (const c of contacts) {
                 const phone = String(c?.phone || '').replace(/\D/g, '').slice(0, 16);
@@ -6531,7 +6669,7 @@ function attachChatUI(app, deps) {
     // Create & send a WhatsApp Event (matches WhatsApp Web Attachment -> Event).
     app.post('/api/event', requireAuth, jsonParser, async (req, res) => {
         try {
-            const { jid, name, description, startTime, endTime, location, call, extraGuestsAllowed, quotedMsgId } = req.body || {};
+            const { jid, name, description, startTime, endTime, location, call, extraGuestsAllowed, quotedMsgId, quotedAbout } = req.body || {};
             if (typeof jid !== 'string' || !JID_RE.test(jid)) {
                 return res.status(400).json({ ok: false, error: 'invalid jid' });
             }
@@ -6561,14 +6699,9 @@ function attachChatUI(app, deps) {
                     return res.status(400).json({ ok: false, error: 'end time must be after start time' });
                 }
             }
-            let quoted = null;
-            if (quotedMsgId != null) {
-                if (typeof quotedMsgId !== 'string' || !MSG_ID_RE.test(quotedMsgId)) {
-                    return res.status(400).json({ ok: false, error: 'invalid quotedMsgId' });
-                }
-                const found = findStored(jid, quotedMsgId);
-                quoted = found ? found.msg : null;
-            }
+            const qRes = resolveQuotedTarget(jid, quotedMsgId, quotedAbout);
+            if (qRes.error) return res.status(qRes.errorStatus).json({ ok: false, error: qRes.error });
+            const quoted = qRes.quoted;
             const sock = getSock();
             if (!sock || typeof sock.sendMessage !== 'function') {
                 return res.status(503).json({ ok: false, error: 'bot is not connected' });
@@ -6910,7 +7043,7 @@ function attachChatUI(app, deps) {
 
     app.post('/api/send', requireAuth, sendParser, async (req, res) => {
         try {
-            const { jid, text, media, quotedMsgId } = req.body || {};
+            const { jid, text, media, quotedMsgId, quotedAbout } = req.body || {};
             if (typeof jid !== 'string' || !JID_RE.test(jid)) {
                 return res.status(400).json({ ok: false, error: 'invalid jid' });
             }
@@ -6927,19 +7060,10 @@ function attachChatUI(app, deps) {
                 return res.status(403).json({ ok: false, error: 'This group is suspended' });
             }
             if (await blockedByAdminOnly(jid)) return res.status(403).json({ ok: false, error: ADMIN_ONLY_MSG });
-            // Quoted reply: Baileys needs the full stored message (key +
-            // message + timestamp) to render the quote on the other side.
-            let quoted = null;
-            if (quotedMsgId != null) {
-                if (typeof quotedMsgId !== 'string' || !MSG_ID_RE.test(quotedMsgId)) {
-                    return res.status(400).json({ ok: false, error: 'invalid quotedMsgId' });
-                }
-                const found = findStored(jid, quotedMsgId);
-                quoted = found ? found.msg : null;
-                if (!quoted) {
-                    return res.status(404).json({ ok: false, error: 'quoted message not in recent store' });
-                }
-            }
+            // Quoted reply: supports replying to an existing stored message OR quoting a contact's About!
+            const qRes = resolveQuotedTarget(jid, quotedMsgId, quotedAbout, { strictMissing: true });
+            if (qRes.error) return res.status(qRes.errorStatus).json({ ok: false, error: qRes.error });
+            const quoted = qRes.quoted;
             const caption = typeof text === 'string' ? text : '';
             if (caption.length > MAX_TEXT_LEN) {
                 return res.status(400).json({ ok: false, error: `message too long (max ${MAX_TEXT_LEN})` });
@@ -8151,6 +8275,8 @@ function attachChatUI(app, deps) {
         for (const res of [...sseClients]) {
             try { res.end(); } catch (_) {}
         }
+        if (webOfflineTimer) { clearTimeout(webOfflineTimer); webOfflineTimer = null; }
+        webPresenceOnline = false;
         sseClients.clear();
         mediaCache.clear();
         avatarCache.clear();
