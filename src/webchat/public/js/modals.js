@@ -261,7 +261,7 @@ function svShowSeekHud(text) {
   }
 }
 
-function svSeekToPct(pct, showTimeHud = true) {
+function svSeekToPct(pct) {
   const clamped = Math.min(0.998, Math.max(0, Number(pct) || 0));
   if (svMedia && Number.isFinite(svMedia.duration) && svMedia.duration > 0) {
     const targetSec = clamped * svMedia.duration;
@@ -269,15 +269,9 @@ function svSeekToPct(pct, showTimeHud = true) {
     svElapsedMs = targetSec * 1000;
     svDurationMs = svMedia.duration * 1000;
     svPaintProgress(clamped);
-    if (showTimeHud) {
-      svShowSeekHud(`${svFormatSec(targetSec)} / ${svFormatSec(svMedia.duration)}`);
-    }
   } else {
     svElapsedMs = clamped * svDurationMs;
     svPaintProgress(clamped);
-    if (showTimeHud) {
-      svShowSeekHud(`${svFormatSec(svElapsedMs / 1000)} / ${svFormatSec(svDurationMs / 1000)}`);
-    }
   }
 }
 
@@ -443,7 +437,6 @@ async function svSendReply(overrideText = '') {
     }
     svSyncReplyInputUi();
     svSetTrayOpen(false);
-    toast(isQuick ? `Replied ${text}` : 'Reply sent');
   } catch (err) {
     toast(err?.message || 'Failed to send reply');
   } finally {
@@ -476,7 +469,6 @@ async function svSendReaction(emoji) {
         likeBtn.innerHTML = item.liked ? ICONS.heartFilled : ICONS.heart;
       }
     }
-    toast(`Reacted ${emoji}`);
   } catch (err) {
     item.myReaction = prevReaction;
     toast(err?.message || 'Failed to send reaction');
@@ -525,7 +517,6 @@ async function svReshareStatus() {
     });
     item._reshared = true;
     btn.classList.add('reshared');
-    toast('Reshared to your status');
     callbacks.onStatusPosted?.();
   } catch (err) {
     toast(err?.message || 'Could not reshare status');
@@ -602,7 +593,6 @@ function bindStatusViewer() {
         didHold = true;
         $('status-viewer')?.classList.add('holding');
         svAddPause('hold');
-        svShowSeekHud(svMedia ? 'Paused · Slide to seek' : 'Paused');
       }, 180);
     });
 
@@ -759,10 +749,8 @@ function bindStatusViewer() {
       ev.preventDefault();
       if (svPausedReasons.has('manual')) {
         svRemovePause('manual');
-        svShowSeekHud('');
       } else {
         svAddPause('manual');
-        svShowSeekHud('Paused');
       }
     }
   });
