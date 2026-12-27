@@ -2473,14 +2473,17 @@ function attachChatUI(app, deps) {
                 if (!peerJid) continue;
 
                 const durationSec = Math.max(0, Math.round(toLongNumber(rec.duration) || 0));
-                const rawRes = rec.callResult;
+                const partRes = Array.isArray(rec.participants)
+                    ? rec.participants.find((p) => p && p.callResult != null)?.callResult
+                    : null;
+                const rawRes = rec.callResult != null ? rec.callResult : partRes;
                 let outcome = null;
                 if (rawRes === 0 || rawRes === 'CONNECTED' || rawRes === 3 || rawRes === 'ACCEPTEDELSEWHERE' || durationSec > 0) {
                     outcome = 'answered';
                 } else if (rawRes === 10 || rawRes === 'ONGOING') {
                     outcome = 'ringing';
                 } else if (rawRes === 4 || rawRes === 'MISSED') {
-                    outcome = 'missed';
+                    outcome = outgoing ? 'no answer' : 'missed';
                 } else if (rawRes === 1 || rawRes === 'REJECTED') {
                     outcome = outgoing ? 'rejected' : 'missed';
                 } else if (
@@ -2504,13 +2507,17 @@ function attachChatUI(app, deps) {
                         }
                     }
                 }
+                const existing = !isGroup ? getExistingCallCard(peerJid, callId, { outgoing, ts }) : null;
+                if (!rec.callId && existing?.msgId) {
+                    callId = String(existing.msgId).replace(/^CALL-/, '') || callId;
+                }
                 if (!callId) callId = `HIST-${ts}-${digits(peerJid) || 'call'}`;
 
                 const video = Boolean(rec.isVideo);
                 const dir = outgoing ? 'outgoing' : 'incoming';
 
                 // Authoritative call log records (live callLogAction or non-ringing history) update webchat_calls.
-                chatStore.recordCall(callId, peerJid, dir, outcome, video, ts, live || outcome !== 'ringing');
+                chatStore.recordCall(callId, peerJid, dir, outcome, video, ts, live || outcome !== 'ringing', durationSec);
                 synced++;
 
                 // Sync activeCalls tracker so a stale ring timer or stray <terminate> cannot downgrade it.
@@ -2534,7 +2541,6 @@ function attachChatUI(app, deps) {
                         ? 5
                         : (!outgoing ? 1 : (outcome === 'rejected' ? 3 : 2)));
 
-                const existing = getExistingCallCard(peerJid, callId);
                 const shouldUpsert = !existing || (
                     (existing.outcome === 'ringing' && outcome !== 'ringing') ||
                     (outcome === 'answered' && existing.outcome !== 'answered') ||
@@ -2568,9 +2574,48 @@ function attachChatUI(app, deps) {
         }
     }
 
+    function normalizeCallLogSyncAction(syncAction) {
+        if (!syncAction) return null;
+        if (syncAction.operation === 1 || syncAction.operation === 'REMOVE') return null;
+        const value = syncAction?.syncAction?.value;
+        const rec = value?.callLogAction?.callLogRecord;
+        if (!rec) return null;
+        const idx = Array.isArray(syncAction.index) ? syncAction.index : [];
+        const idxStrings = idx.slice(1).map((x) => (x != null ? String(x).trim() : '')).filter(Boolean);
+        const indexPeerJids = idxStrings.filter((s) => s.includes('@'));
+        const fallbackCallId = !rec.callId
+            ? (idxStrings.find((s) => !s.includes('@') && s.length >= 6) || '')
+            : '';
+        return {
+            ...rec,
+            callId: rec.callId || fallbackCallId || '',
+            _fallbackTs: value.timestamp || 0,
+            _indexPeerJids: indexPeerJids,
+        };
+    }
+
+    function collectUnmappedCallLids(records) {
+        const lids = new Set();
+        for (const rec of (records || [])) {
+            if (!rec) continue;
+            const cands = [
+                rec.callCreatorJid,
+                ...(Array.isArray(rec.participants) ? rec.participants.map((p) => p?.userJid) : []),
+                ...(Array.isArray(rec._indexPeerJids) ? rec._indexPeerJids : []),
+            ];
+            for (const raw of cands) {
+                if (typeof raw !== 'string' || !raw) continue;
+                const clean = stripDeviceJid(raw);
+                if (!clean.endsWith('@lid') || isOwnCallJid(clean)) continue;
+                if (getJidMap().related(clean).length <= 1) lids.add(clean);
+            }
+        }
+        return Array.from(lids);
+    }
+
     // Intercept live WhatsApp App-State Sync mutations that Baileys' processSyncAction skips
     // (most critically SyncActionValue.callLogAction, which is how the primary phone delivers
-    // completed incoming & outgoing call durations like "22 min" / "41 sec" to linked devices!).
+    // completed outgoing/missed call logs & durations to linked devices!).
     function handleSyncAction(syncAction) {
         try {
             const value = syncAction?.syncAction?.value;
@@ -2584,32 +2629,32 @@ function attachChatUI(app, deps) {
                     return handleUserStatusMute({ jid: targetJid, muted, timestamp: ts }) ? 1 : 0;
                 }
             }
-            const callAction = value.callLogAction;
-            const rec = callAction?.callLogRecord;
-            if (!rec) return 0;
-
-            const idxStrings = idx.slice(1).map((x) => (x != null ? String(x).trim() : '')).filter(Boolean);
-            const indexPeerJids = idxStrings.filter((s) => s.includes('@'));
-            const fallbackCallId = !rec.callId
-                ? (idxStrings.find((s) => !s.includes('@') && s.length >= 6) || '')
-                : '';
-
-            const enriched = {
-                ...rec,
-                callId: rec.callId || fallbackCallId || '',
-                _fallbackTs: value.timestamp || 0,
-                _indexPeerJids: indexPeerJids,
-            };
+            const enriched = normalizeCallLogSyncAction(syncAction);
+            if (!enriched) return 0;
+            const unmappedLids = collectUnmappedCallLids([enriched]);
+            const sock = getSock();
+            if (unmappedLids.length && sock?.signalRepository?.lidMapping) {
+                Promise.race([
+                    Promise.allSettled(unmappedLids.map((lid) => getJidMap().enrich(lid, sock))),
+                    new Promise((r) => setTimeout(r, 1500)),
+                ]).finally(() => {
+                    try { handleHistoryCalls([enriched], { live: true }); } catch (_) {}
+                });
+                return 1;
+            }
             return handleHistoryCalls([enriched], { live: true });
         } catch (_) {
             return 0;
         }
     }
 
-    /* ── Hidden / Muted Statuses (WhatsApp App State `userStatusMute` in `regular_high`) ── */
+    /* ── Hidden / Muted Statuses (App State `regular_high`) & Call Logs (App State `regular`) ── */
     let statusMutesSyncedAt = 0;
     let statusMutesSyncPromise = null;
-    let serverSyncDebounceTimer = null;
+    let callLogsSyncedAt = 0;
+    let callLogsSyncPromise = null;
+    let serverSyncMuteTimer = null;
+    let serverSyncCallTimer = null;
 
     function statusMuteAliasesFor(senderJids) {
         const list = Array.isArray(senderJids) ? senderJids : [senderJids];
@@ -2831,17 +2876,180 @@ function attachChatUI(app, deps) {
         return statusMutesSyncPromise;
     }
 
+    // Defensive App-State Sync fetcher for WhatsApp's `regular` collection (`SyncActionValue.callLogAction`).
+    // Baileys' built-in resyncAppState parks/aborts the entire `regular` collection if even one older
+    // record references a rotated key or fails LTHash MAC check, and skips snapshots after reconnect.
+    // Decoding each record defensively recovers every outgoing phone call, missed call, and call duration
+    // stored in WhatsApp's `regular` collection — both on startup and live after every call ends!
+    async function syncCallLogsFromWhatsApp(sockOverride = null, { force = false, live = false } = {}) {
+        const sock = sockOverride || getSock();
+        if (!sock || typeof sock.query !== 'function' || !sock.authState?.keys?.get) return { ok: false, synced: 0 };
+        if (!force && callLogsSyncedAt && (Date.now() - callLogsSyncedAt) < 90000) {
+            return { ok: true, cached: true, synced: 0 };
+        }
+        if (callLogsSyncPromise) return callLogsSyncPromise;
+
+        callLogsSyncPromise = (async () => {
+            const keyCache = new Map();
+            const getAppStateSyncKey = async (base64Key) => {
+                if (keyCache.has(base64Key)) return keyCache.get(base64Key) || undefined;
+                try {
+                    const res = await sock.authState.keys.get('app-state-sync-key', [base64Key]);
+                    const rawKey = res?.[base64Key];
+                    if (!rawKey) {
+                        keyCache.set(base64Key, null);
+                        return undefined;
+                    }
+                    const keyObj = waProto.Message.AppStateSyncKeyData.fromObject(rawKey);
+                    keyCache.set(base64Key, keyObj);
+                    return keyObj;
+                } catch (_) {
+                    keyCache.set(base64Key, null);
+                    return undefined;
+                }
+            };
+
+            let totalDecoded = 0;
+            let skippedRecords = 0;
+            const collected = [];
+
+            const recordMutation = (mutation) => {
+                totalDecoded += 1;
+                const rec = normalizeCallLogSyncAction(mutation);
+                if (rec) collected.push(rec);
+            };
+
+            const decodeRecordListDefensively = async (records) => {
+                for (const rec of (records || [])) {
+                    try {
+                        await decodeSyncdMutations([rec], newLTHashState(), getAppStateSyncKey, recordMutation, false);
+                    } catch (_) {
+                        skippedRecords += 1;
+                    }
+                }
+            };
+
+            try {
+                let version = 0;
+                let returnSnapshot = true;
+                let pages = 0;
+                let hadCollection = false;
+
+                while (pages < 8) {
+                    pages += 1;
+                    const resNode = await withTimeout(sock.query({
+                        tag: 'iq',
+                        attrs: {
+                            to: 's.whatsapp.net',
+                            xmlns: 'w:sync:app:state',
+                            type: 'set',
+                        },
+                        content: [{
+                            tag: 'sync',
+                            attrs: {},
+                            content: [{
+                                tag: 'collection',
+                                attrs: {
+                                    name: 'regular',
+                                    version: String(version),
+                                    return_snapshot: returnSnapshot ? 'true' : 'false',
+                                },
+                            }],
+                        }],
+                    }), 10000);
+
+                    const decoded = await extractSyncdPatches(resNode, {});
+                    const col = decoded?.regular;
+                    if (!col) break;
+                    hadCollection = true;
+
+                    if (col.snapshot) {
+                        const snapVer = toLongNumber(col.snapshot.version?.version) || 0;
+                        if (snapVer > version) version = snapVer;
+                        try {
+                            const { mutationMap } = await decodeSyncdSnapshot(
+                                'regular',
+                                col.snapshot,
+                                getAppStateSyncKey,
+                                undefined,
+                                false
+                            );
+                            for (const k of Object.keys(mutationMap || {})) recordMutation(mutationMap[k]);
+                        } catch (_) {
+                            await decodeRecordListDefensively(col.snapshot.records || []);
+                        }
+                    }
+
+                    for (const patch of (col.patches || [])) {
+                        const pVer = toLongNumber(patch.version?.version) || 0;
+                        if (pVer > version) version = pVer;
+                        const muts = Array.isArray(patch.mutations) ? [...patch.mutations] : [];
+                        if (patch.externalMutations) {
+                            try {
+                                const ext = await downloadExternalPatch(patch.externalMutations, {});
+                                if (Array.isArray(ext?.mutations)) muts.push(...ext.mutations);
+                            } catch (_) {
+                                skippedRecords += 1;
+                            }
+                        }
+                        try {
+                            await decodeSyncdMutations(muts, newLTHashState(), getAppStateSyncKey, recordMutation, false);
+                        } catch (_) {
+                            await decodeRecordListDefensively(muts);
+                        }
+                    }
+
+                    if (!col.hasMorePatches) break;
+                    returnSnapshot = false;
+                }
+
+                // Resolve any @lid call participants/creators before importing so calls always land
+                // in the contact's canonical @s.whatsapp.net thread (never split on an unmapped @lid).
+                if (collected.length) {
+                    const unmappedLids = collectUnmappedCallLids(collected).slice(0, 40);
+                    if (unmappedLids.length && sock?.signalRepository?.lidMapping) {
+                        await Promise.race([
+                            Promise.allSettled(unmappedLids.map((lid) => getJidMap().enrich(lid, sock))),
+                            new Promise((r) => setTimeout(r, 2500)),
+                        ]);
+                    }
+                }
+
+                const synced = collected.length ? handleHistoryCalls(collected, { live }) : 0;
+                if (hadCollection && (totalDecoded > 0 || skippedRecords === 0)) {
+                    callLogsSyncedAt = Date.now();
+                }
+                return { ok: hadCollection, totalDecoded, skippedRecords, synced };
+            } catch (_) {
+                return { ok: false, synced: 0 };
+            } finally {
+                callLogsSyncPromise = null;
+            }
+        })();
+
+        return callLogsSyncPromise;
+    }
+
     function handleRawServerSyncNotification(node) {
         try {
             const cols = getBinaryNodeChildren(node, 'collection');
-            const hasRegularHigh = cols.some((c) => c?.attrs?.name === 'regular_high');
-            if (!hasRegularHigh) return;
-            clearTimeout(serverSyncDebounceTimer);
-            serverSyncDebounceTimer = setTimeout(() => {
-                serverSyncDebounceTimer = null;
-                syncStatusMutesFromWhatsApp(getSock(), { force: true }).catch(() => {});
-            }, 700);
-            serverSyncDebounceTimer.unref?.();
+            const names = new Set(cols.map((c) => c?.attrs?.name).filter(Boolean));
+            if (names.has('regular_high')) {
+                clearTimeout(serverSyncMuteTimer);
+                serverSyncMuteTimer = setTimeout(() => {
+                    serverSyncMuteTimer = null;
+                    syncStatusMutesFromWhatsApp(getSock(), { force: true }).catch(() => {});
+                }, 700);
+                serverSyncMuteTimer.unref?.();
+            }
+            if (names.has('regular')) {
+                clearTimeout(serverSyncCallTimer);
+                serverSyncCallTimer = setTimeout(() => {
+                    serverSyncCallTimer = null;
+                    syncCallLogsFromWhatsApp(getSock(), { force: true, live: true }).catch(() => {});
+                }, 700);
+                serverSyncCallTimer.unref?.();
+            }
         } catch (_) {}
     }
 
@@ -2925,6 +3133,12 @@ function attachChatUI(app, deps) {
                 // returning <suspended/> / 423 on w:g2) so they show "This group is suspended".
                 await syncSuspendedGroups(activeSock, participatingIds);
 
+                // 5. Defensively sync call logs (`regular`) and hidden status mutes (`regular_high`).
+                await Promise.allSettled([
+                    syncCallLogsFromWhatsApp(activeSock, { force: forceAppStateSnapshot }),
+                    syncStatusMutesFromWhatsApp(activeSock, { force: forceAppStateSnapshot }),
+                ]);
+
                 rememberMe(activeSock.authState?.creds?.me || activeSock.user);
                 syncState.lastSyncAt = Date.now();
                 chatStore.flush?.();
@@ -2981,6 +3195,18 @@ function attachChatUI(app, deps) {
                 syncStatusMutesFromWhatsApp(sock, { force: true }).catch(() => {});
             }, 15000);
             muteRetryTimer.unref?.();
+            // Pull call logs (`callLogAction` in `regular`) shortly after connect + one retry
+            // so outgoing phone calls, missed calls, and synced durations appear immediately.
+            const callSyncTimer = setTimeout(() => {
+                if (getSock() !== sock) return;
+                syncCallLogsFromWhatsApp(sock, { force: true }).catch(() => {});
+            }, 3000);
+            callSyncTimer.unref?.();
+            const callSyncRetryTimer = setTimeout(() => {
+                if (getSock() !== sock || callLogsSyncedAt > 0) return;
+                syncCallLogsFromWhatsApp(sock, { force: true }).catch(() => {});
+            }, 18000);
+            callSyncRetryTimer.unref?.();
         } catch (_) {}
     }
 
@@ -8387,6 +8613,10 @@ function attachChatUI(app, deps) {
     // Calls tab: newest first, with canonical peer JIDs, names, group flag, and status rings.
     app.get('/api/calls', requireAuth, (req, res) => {
         ensureCallsRepaired();
+        // Soft background refresh from WhatsApp's `regular` App-State collection if stale.
+        if (getSock() && (!callLogsSyncedAt || (Date.now() - callLogsSyncedAt) > 60000)) {
+            syncCallLogsFromWhatsApp(getSock()).catch(() => {});
+        }
         const mine = myDigits();
         const activeStatusMap = buildActiveStatusMap(Date.now() - STATUS_WINDOW_MS);
         const rows = [];
@@ -10109,32 +10339,59 @@ function attachChatUI(app, deps) {
         return null;
     }
 
-    function getExistingCallCard(chatJid, callId) {
+    function getExistingCallCard(chatJid, callId, matchOpts = null) {
         const rawId = String(callId || '').replace(/^CALL-/, '');
-        if (!chatJid || !rawId) return null;
-        const ids = ['CALL-' + rawId, rawId];
-        for (const rj of getJidMap().related(chatJid)) {
-            const bucket = store?.messages?.get(rj);
-            if (bucket) {
+        if (!chatJid) return null;
+        const related = getJidMap().related(chatJid);
+        if (rawId) {
+            const ids = ['CALL-' + rawId, rawId];
+            for (const rj of related) {
+                const bucket = store?.messages?.get(rj);
+                if (bucket) {
+                    for (const id of ids) {
+                        const m = bucket.get(id);
+                        if (m) {
+                            const info = callLogInfoOf(m);
+                            return { msgId: id, outcome: info?.outcome || null, durationSecs: info?.durationSecs || 0 };
+                        }
+                    }
+                }
                 for (const id of ids) {
-                    const m = bucket.get(id);
-                    if (m) {
-                        const info = callLogInfoOf(m);
+                    const raw = chatStore.getRaw?.(rj, id);
+                    if (raw) {
+                        const info = callLogInfoOf(raw);
+                        return { msgId: id, outcome: info?.outcome || null, durationSecs: info?.durationSecs || 0 };
+                    }
+                    const idx = chatStore.getIndexed?.(rj, id);
+                    if (idx) {
+                        const info = callLogInfoOf(idx, null, idx.text);
                         return { msgId: id, outcome: info?.outcome || null, durationSecs: info?.durationSecs || 0 };
                     }
                 }
             }
-            for (const id of ids) {
-                const raw = chatStore.getRaw?.(rj, id);
-                if (raw) {
-                    const info = callLogInfoOf(raw);
-                    return { msgId: id, outcome: info?.outcome || null, durationSecs: info?.durationSecs || 0 };
+        }
+        // Timestamp + direction fallback (within ±90s) so an authoritative callLogAction
+        // upgrades a live CALL-* card in-place even after a restart or missing callId.
+        const ts = Number(matchOpts?.ts) || 0;
+        if (ts > 0 && typeof matchOpts?.outgoing === 'boolean') {
+            const wantOut = matchOpts.outgoing;
+            for (const rj of related) {
+                const bucket = store?.messages?.get(rj);
+                if (!bucket) continue;
+                for (const [id, m] of bucket.entries()) {
+                    const info = callLogInfoOf(m);
+                    if (!info) continue;
+                    if ((info.direction === 'outgoing') !== wantOut) continue;
+                    if (Math.abs((msgTs(m) || 0) - ts) <= 90 * 1000) {
+                        return { msgId: id, outcome: info.outcome || null, durationSecs: info.durationSecs || 0 };
+                    }
                 }
-                const idx = chatStore.getIndexed?.(rj, id);
-                if (idx) {
-                    const info = callLogInfoOf(idx, null, idx.text);
-                    return { msgId: id, outcome: info?.outcome || null, durationSecs: info?.durationSecs || 0 };
-                }
+            }
+            const recent = chatStore.findRecentCallMsg?.(related, wantOut, ts, 90 * 1000);
+            if (recent?.id) {
+                const raw = chatStore.getRaw?.(recent.chatJid, recent.id);
+                const info = raw ? callLogInfoOf(raw) : callLogInfoOf(recent, null, recent.text);
+                return { msgId: recent.id, outcome: info?.outcome || null, durationSecs: info?.durationSecs || 0 };
             }
         }
         return null;
@@ -10295,9 +10552,9 @@ function attachChatUI(app, deps) {
                     clearTimeout(entry.ringTimer);
                     entry.ringTimer = null;
                 }
-                chatStore.recordCall(callId, peerJid, dir, finalOutcome, video, ts, true);
+                chatStore.recordCall(callId, peerJid, dir, finalOutcome, video, ts, true, entry.durationSecs || 0);
             } else if (call.status === 'offer' || call.status === 'ringing') {
-                chatStore.recordCall(callId, peerJid, dir, 'ringing', video, ts, false);
+                chatStore.recordCall(callId, peerJid, dir, 'ringing', video, ts, false, 0);
             }
             const callNotify = (!finalOutcome && !outgoing && (call.status === 'offer' || call.status === 'ringing'))
                 ? {
@@ -10490,7 +10747,7 @@ function attachChatUI(app, deps) {
                     }
                     // Backfill synced/incoming call-log messages & stubs into webchat_calls so the Calls tab stays complete.
                     if (canon !== 'status@broadcast' && !canon.endsWith('@newsletter') && !canon.endsWith('@broadcast')) {
-                        chatStore.recordCall(rawCallId, canon, callInfo.direction, callInfo.outcome, callInfo.isVideo, msgTs(msg) || Date.now(), false);
+                        chatStore.recordCall(rawCallId, canon, callInfo.direction, callInfo.outcome, callInfo.isVideo, msgTs(msg) || Date.now(), false, callInfo.durationSecs || 0);
                         if (!silent) emitEvent('calls', { jid: canon });
                     }
                 }
@@ -11069,6 +11326,7 @@ function attachChatUI(app, deps) {
         handleRawServerSyncNotification,
         handleUserStatusMute,
         syncStatusMutesFromWhatsApp,
+        syncCallLogsFromWhatsApp,
         handleMetaAiSync,
         invalidateJoinRequests,
         bootstrapChats,

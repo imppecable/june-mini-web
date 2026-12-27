@@ -4681,6 +4681,308 @@ test('22. Cross-chat isolation: companion fromMe remoteJidAlt (= own LID/PN) nev
     }
 });
 
+test('23. Call Log App-State Sync (regular): encrypted callLogAction snapshot + missing-key resilience + @lid resolution + live server_sync in-place duration upgrade + Calls tab durationSecs', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-callsync-'));
+    const mock = createMockSocketFactory();
+    const baileys = require('@whiskeysockets/baileys');
+    const nodeCrypto = require('crypto');
+
+    const phone = '2348077112233';
+    const ME_PN = `${phone}@s.whatsapp.net`;
+    const ME_LID = '90901122334455@lid';
+    const TOSIN_PN = '2348144556677@s.whatsapp.net';
+    const TOSIN_LID = '77665544332211@lid';
+
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        socketFactory: mock.factory,
+        silent: true,
+        bootSaved: false,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'call-sync-pass-123' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, lid: `${ME_LID.split('@')[0]}:1@lid`, name: 'Owner' };
+        sock.authState.creds.me = sock.user;
+        sock.authState.creds.registered = true;
+
+        // Wire live Baileys lidMapping resolver so unmapped @lid call peers resolve to TOSIN_PN automatically
+        sock.signalRepository = {
+            lidMapping: {
+                getPNForLID: async (lid) => (String(lid).replace(/:[0-9]+(?=@)/, '') === TOSIN_LID ? TOSIN_PN : null),
+                getLIDForPN: async (pn) => (String(pn).replace(/:[0-9]+(?=@)/, '') === TOSIN_PN ? TOSIN_LID : null),
+            },
+        };
+
+        // Provision a valid 32-byte key + a second "missing" key to verify defensive per-record decoding
+        const goodKeyId = Buffer.from([7, 8, 9, 10, 11, 12]).toString('base64');
+        const missingKeyId = Buffer.from([99, 98, 97, 96, 95, 94]).toString('base64');
+        const goodKeyData = { keyData: nodeCrypto.randomBytes(32) };
+        const missingKeyData = { keyData: nodeCrypto.randomBytes(32) };
+        const clientKeys = new Map([[goodKeyId, goodKeyData]]); // note: missingKeyId intentionally absent on client!
+        const encodeKeys = new Map([[goodKeyId, goodKeyData], [missingKeyId, missingKeyData]]);
+
+        const origGet = sock.authState.keys?.get ? sock.authState.keys.get.bind(sock.authState.keys) : async () => ({});
+        sock.authState.keys = {
+            ...(sock.authState.keys || {}),
+            get: async (type, ids) => {
+                if (type === 'app-state-sync-key') {
+                    const out = {};
+                    for (const id of ids) {
+                        if (clientKeys.has(id)) out[id] = clientKeys.get(id);
+                    }
+                    return out;
+                }
+                return origGet(type, ids);
+            },
+        };
+        const getKeyForEncode = async (id) => (
+            encodeKeys.has(id) ? baileys.proto.Message.AppStateSyncKeyData.fromObject(encodeKeys.get(id)) : undefined
+        );
+
+        const buildRegularCallResponse = async (entries, startVer = 1) => {
+            let st = baileys.newLTHashState();
+            const patchNodes = [];
+            let ver = startVer;
+            for (const e of entries) {
+                const enc = await baileys.encodeSyncdPatch(
+                    {
+                        syncAction: {
+                            callLogAction: { callLogRecord: e.record },
+                            timestamp: (e.record.startTime || Math.floor(Date.now() / 1000)) * 1000,
+                        },
+                        index: e.index,
+                        type: 'regular',
+                        apiVersion: 7,
+                        operation: baileys.proto.SyncdMutation.SyncdOperation.SET,
+                    },
+                    e.keyId || goodKeyId,
+                    st,
+                    getKeyForEncode
+                );
+                st = enc.state;
+                const patchObj = { ...enc.patch, version: { version: ver++ } };
+                patchNodes.push({
+                    tag: 'patch',
+                    attrs: {},
+                    content: baileys.proto.SyncdPatch.encode(patchObj).finish(),
+                });
+            }
+            return {
+                tag: 'iq',
+                attrs: { type: 'result' },
+                content: [{
+                    tag: 'sync',
+                    attrs: {},
+                    content: [{
+                        tag: 'collection',
+                        attrs: { name: 'regular', version: String(ver), has_more_patches: 'false' },
+                        content: [{ tag: 'patches', attrs: {}, content: patchNodes }],
+                    }],
+                }],
+            };
+        };
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        const yestMissedTs = nowSec - 86400;
+        const yestOutNoAnsTs = nowSec - 80000;
+        const yestOutDurTs = nowSec - 72000;
+        const todayLiveTs = nowSec - 300;
+
+        let regularEntries = [
+            // Undecodable record using rotated/missing key — must NOT abort the rest of `regular`!
+            {
+                keyId: missingKeyId,
+                index: ['call_log', TOSIN_LID, 'ROTATED_KEY_CALL'],
+                record: {
+                    callId: 'ROTATED_KEY_CALL',
+                    callCreatorJid: TOSIN_LID,
+                    isIncoming: true,
+                    isVideo: false,
+                    callResult: 4,
+                    startTime: yestMissedTs - 600,
+                    duration: 0,
+                },
+            },
+            // Yesterday incoming missed call (addressed by @lid only!)
+            {
+                index: ['call_log', TOSIN_LID, 'YEST_MISSED_1', '1'],
+                record: {
+                    callId: 'YEST_MISSED_1',
+                    callCreatorJid: TOSIN_LID,
+                    isIncoming: true,
+                    isVideo: false,
+                    callResult: 4, // MISSED
+                    startTime: yestMissedTs,
+                    duration: 0,
+                },
+            },
+            // Yesterday outgoing phone call unanswered (callResult: MISSED, isIncoming: false, @lid callee)
+            {
+                index: ['call_log', ME_LID, 'YEST_OUT_NOANS_1', '1'],
+                record: {
+                    callId: 'YEST_OUT_NOANS_1',
+                    callCreatorJid: ME_LID,
+                    participants: [{ userJid: TOSIN_LID, callResult: 4 }],
+                    isIncoming: false,
+                    isVideo: false,
+                    callResult: 4, // MISSED on outgoing -> No answer!
+                    startTime: yestOutNoAnsTs,
+                    duration: 0,
+                },
+            },
+            // Yesterday outgoing phone call answered with 2 min (120 sec) duration
+            {
+                index: ['call_log', ME_LID, 'YEST_OUT_2M', '1'],
+                record: {
+                    callId: 'YEST_OUT_2M',
+                    callCreatorJid: ME_LID,
+                    participants: [{ userJid: TOSIN_LID, callResult: 0 }],
+                    isIncoming: false,
+                    isVideo: false,
+                    callResult: 0, // CONNECTED
+                    startTime: yestOutDurTs,
+                    duration: 120,
+                },
+            },
+        ];
+
+        const origQuery = typeof sock.query === 'function'
+            ? sock.query.bind(sock)
+            : async () => ({ tag: 'iq', attrs: { type: 'result' }, content: [] });
+        let regularQueries = 0;
+        sock.query = async (node) => {
+            if (node?.attrs?.xmlns === 'w:sync:app:state') {
+                const colNode = node.content?.[0]?.content?.[0];
+                if (colNode?.attrs?.name === 'regular') {
+                    regularQueries++;
+                    return buildRegularCallResponse(regularEntries, regularQueries * 10);
+                }
+            }
+            return origQuery(node);
+        };
+
+        sock.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 80));
+
+        // 1) Trigger defensive regular App-State Sync (also runs automatically 3s after open)
+        const userSess = srv.sessionManager.getSession(phone);
+        const syncRes = await userSess.webChatHandle.syncCallLogsFromWhatsApp(sock, { force: true });
+        assert.equal(syncRes.ok, true);
+        assert.equal(syncRes.synced, 3, 'All 3 decodable calls imported despite 1 missing-key record');
+
+        const msgs1 = await reqJson(base, `/api/messages?jid=${encodeURIComponent(TOSIN_PN)}&limit=50`, { cookie });
+        assert.equal(msgs1.status, 200);
+        const cards1 = msgs1.json.messages.filter((m) => m.callLog);
+        assert.equal(cards1.length, 3, 'All 3 Yesterday calls appear under Brother Tosin canonical PN thread');
+
+        const missedCard = cards1.find((m) => m.id === 'CALL-YEST_MISSED_1');
+        assert.ok(missedCard, 'Yesterday incoming missed call present');
+        assert.equal(missedCard.callLog.outcome, 'missed');
+        assert.equal(missedCard.callLog.direction, 'incoming');
+
+        const outNoAnsCard = cards1.find((m) => m.id === 'CALL-YEST_OUT_NOANS_1');
+        assert.ok(outNoAnsCard, 'Yesterday outgoing phone call (No answer) present');
+        assert.equal(outNoAnsCard.fromMe, true);
+        assert.equal(outNoAnsCard.callLog.outcome, 'no answer');
+        assert.equal(outNoAnsCard.callLog.direction, 'outgoing');
+
+        const out2mCard = cards1.find((m) => m.id === 'CALL-YEST_OUT_2M');
+        assert.ok(out2mCard, 'Yesterday outgoing 2 min call present');
+        assert.equal(out2mCard.callLog.outcome, 'answered');
+        assert.equal(out2mCard.callLog.durationSecs, 120);
+        assert.equal(out2mCard.text, '📞 Voice call · 2 min');
+
+        // 2) Live incoming call answered on phone (duration 0 initially), simulate restart (clear RAM store),
+        //    then deliver live <notification type="server_sync"><collection name="regular"/> carrying duration=48
+        //    with omitted callId -> must upgrade existing CALL-TODAY_LIVE_1 IN-PLACE without duplicating!
+        sock.ev.emit('call', [{
+            id: 'TODAY_LIVE_1',
+            chatId: TOSIN_LID,
+            from: TOSIN_LID,
+            status: 'offer',
+            isVideo: false,
+            date: new Date(todayLiveTs * 1000),
+        }]);
+        sock.ws.emit('CB:call', {
+            tag: 'call',
+            attrs: { from: ME_PN, t: String(todayLiveTs + 2) },
+            content: [{ tag: 'terminate', attrs: { 'call-id': 'TODAY_LIVE_1', 'call-creator': TOSIN_LID, reason: 'accepted_elsewhere' } }],
+        });
+        sock.ev.emit('call', [{
+            id: 'TODAY_LIVE_1',
+            chatId: ME_PN,
+            from: TOSIN_LID,
+            status: 'terminate',
+            isVideo: false,
+            date: new Date((todayLiveTs + 2) * 1000),
+        }]);
+        // Clear RAM messages to simulate a restart before the duration sync arrives
+        userSess.store.messages.clear();
+
+        regularEntries = [
+            ...regularEntries,
+            {
+                index: ['call_log', TOSIN_LID, '1'],
+                record: {
+                    callCreatorJid: TOSIN_LID,
+                    isIncoming: true,
+                    isVideo: false,
+                    callResult: 0,
+                    startTime: todayLiveTs + 1,
+                    duration: 48,
+                },
+            },
+        ];
+
+        // Emit raw WhatsApp server_sync notification for `regular`
+        sock.ws.emit('CB:notification,type:server_sync', {
+            tag: 'notification',
+            attrs: { type: 'server_sync', from: 's.whatsapp.net' },
+            content: [{ tag: 'collection', attrs: { name: 'regular', version: '42' } }],
+        });
+        await new Promise((r) => setTimeout(r, 950));
+
+        const msgs2 = await reqJson(base, `/api/messages?jid=${encodeURIComponent(TOSIN_PN)}&limit=50`, { cookie });
+        assert.equal(msgs2.status, 200);
+        const cards2 = msgs2.json.messages.filter((m) => m.callLog);
+        assert.equal(cards2.length, 4, 'Live call upgraded in-place with ZERO duplicates (4 total calls)');
+        const liveUpgraded = cards2.find((m) => m.id === 'CALL-TODAY_LIVE_1');
+        assert.ok(liveUpgraded, 'Original CALL-TODAY_LIVE_1 row preserved');
+        assert.equal(liveUpgraded.callLog.durationSecs, 48, 'Upgraded in-place to 48 sec');
+        assert.equal(liveUpgraded.text, '📞 Voice call · 48 sec');
+
+        // 3) Calls tab (/api/calls) preserves durationSecs & outgoing "no answer" outcome
+        const callsRes = await reqJson(base, '/api/calls', { cookie });
+        assert.equal(callsRes.status, 200);
+        const outNoAnsTab = callsRes.json.calls.find((c) => c.id === 'YEST_OUT_NOANS_1');
+        assert.ok(outNoAnsTab);
+        assert.equal(outNoAnsTab.outcome, 'no answer', 'Outgoing unanswered call is "no answer", not red "missed"');
+        const out2mTab = callsRes.json.calls.find((c) => c.id === 'YEST_OUT_2M');
+        assert.ok(out2mTab);
+        assert.equal(out2mTab.durationSecs, 120, 'Calls tab exposes durationSecs');
+
+        // 4) Frontend chatList.js formats call tab durations cleanly
+        const chatListJs = await (await fetch(`${base}/webchat-assets/js/chatList.js`, { headers: { Cookie: cookie } })).text();
+        assert.ok(chatListJs.includes('formatCallTabDuration'), 'chatList.js renders formatted call durations in Calls tab');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+
 
 
 

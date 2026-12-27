@@ -16,7 +16,16 @@
 const fs = require('fs');
 const path = require('path');
 const { openWebChatDb } = require('./sqliteDriver');
-const { messageText, msgTs, digits, msgSenderOf, unwrapMessage, cleanDisplayName } = require('./webChatText');
+const {
+    messageText,
+    msgTs,
+    digits,
+    msgSenderOf,
+    unwrapMessage,
+    cleanDisplayName,
+    formatCallDurationLabel,
+    parseCallDurationText,
+} = require('./webChatText');
 
 const MAX_ROWS = 500000;
 const RETENTION_MS = 365 * 24 * 60 * 60 * 1000; // keep a year of history, like WhatsApp
@@ -223,6 +232,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         'ALTER TABLE webchat_flags ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0',
         "ALTER TABLE webchat_pinned_msgs ADD COLUMN sender TEXT NOT NULL DEFAULT ''",
         'ALTER TABLE webchat_channels ADD COLUMN created_ts INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE webchat_calls ADD COLUMN duration_secs INTEGER NOT NULL DEFAULT 0',
     ]) {
         try { db.exec(sql); } catch (_) {}
     }
@@ -1307,7 +1317,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     function getCall(callId) {
         try {
             const r = db.prepare(
-                'SELECT call_id, chat_jid, direction, outcome, is_video, ts FROM webchat_calls WHERE call_id = ?'
+                'SELECT call_id, chat_jid, direction, outcome, is_video, ts, duration_secs FROM webchat_calls WHERE call_id = ?'
             ).get(String(callId));
             if (!r) return null;
             return {
@@ -1316,22 +1326,26 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 direction: r.direction,
                 outcome: r.outcome,
                 isVideo: r.is_video === 1,
+                durationSecs: Math.max(0, Math.round(Number(r.duration_secs) || 0)),
                 ts: Number(r.ts) > 1e14 ? Math.floor(Number(r.ts) / 1000) : r.ts,
             };
         } catch (_) { return null; }
     }
 
-    function recordCall(callId, chatJid, direction, outcome, isVideo, ts, final) {
+    function recordCall(callId, chatJid, direction, outcome, isVideo, ts, final, durationSecs = 0) {
         try {
             const id = String(callId || '').trim();
             const jid = String(chatJid || '').trim();
             if (!id || !jid) return;
-            const sql = final
-                ? `INSERT INTO webchat_calls (call_id, chat_jid, direction, outcome, is_video, ts) VALUES (?, ?, ?, ?, ?, ?)
+            const dur = Math.max(0, Math.round(Number(durationSecs) || 0));
+            const sql = (final || dur > 0)
+                ? `INSERT INTO webchat_calls (call_id, chat_jid, direction, outcome, is_video, ts, duration_secs) VALUES (?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(call_id) DO UPDATE SET
                        outcome = CASE
                            WHEN webchat_calls.outcome = 'answered' AND excluded.outcome IN ('ended', 'missed', 'no answer')
                            THEN webchat_calls.outcome
+                           WHEN excluded.duration_secs > 0
+                           THEN 'answered'
                            ELSE excluded.outcome
                        END,
                        chat_jid = CASE
@@ -1340,21 +1354,64 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                            THEN excluded.chat_jid
                            ELSE webchat_calls.chat_jid
                        END,
-                       is_video = CASE WHEN excluded.is_video = 1 THEN 1 ELSE webchat_calls.is_video END`
-                : 'INSERT OR IGNORE INTO webchat_calls (call_id, chat_jid, direction, outcome, is_video, ts) VALUES (?, ?, ?, ?, ?, ?)';
-            db.prepare(sql).run(id, jid, direction || 'incoming', outcome || 'ringing', isVideo ? 1 : 0, Number(ts) || Date.now());
+                       is_video = CASE WHEN excluded.is_video = 1 THEN 1 ELSE webchat_calls.is_video END,
+                       duration_secs = CASE
+                           WHEN excluded.duration_secs > webchat_calls.duration_secs THEN excluded.duration_secs
+                           ELSE webchat_calls.duration_secs
+                       END`
+                : 'INSERT OR IGNORE INTO webchat_calls (call_id, chat_jid, direction, outcome, is_video, ts, duration_secs) VALUES (?, ?, ?, ?, ?, ?, ?)';
+            db.prepare(sql).run(id, jid, direction || 'incoming', outcome || 'ringing', isVideo ? 1 : 0, Number(ts) || Date.now(), dur);
         } catch (_) {}
     }
 
     function listCalls(limit = 100) {
         try {
-            return db.prepare('SELECT call_id, chat_jid, direction, outcome, is_video, ts FROM webchat_calls ORDER BY ts DESC LIMIT ?')
+            return db.prepare('SELECT call_id, chat_jid, direction, outcome, is_video, ts, duration_secs FROM webchat_calls ORDER BY ts DESC LIMIT ?')
                 .all(limit).map((r) => ({
-                    id: r.call_id, jid: r.chat_jid, direction: r.direction, outcome: r.outcome, isVideo: r.is_video === 1,
+                    id: r.call_id,
+                    jid: r.chat_jid,
+                    direction: r.direction,
+                    outcome: r.outcome,
+                    isVideo: r.is_video === 1,
+                    durationSecs: Math.max(0, Math.round(Number(r.duration_secs) || 0)),
                     // Rows stored before the fix can hold microseconds (1000x too large). Bring them back to ms.
                     ts: Number(r.ts) > 1e14 ? Math.floor(Number(r.ts) / 1000) : r.ts,
                 }));
         } catch (_) { return []; }
+    }
+
+    function findRecentCallMsg(chatJids, fromMe, ts, windowMs = 90000) {
+        try {
+            const list = (Array.isArray(chatJids) ? chatJids : [chatJids]).filter(Boolean).map(String);
+            const t = Number(ts) || 0;
+            if (!list.length || !t) return null;
+            const placeholders = list.map(() => '?').join(',');
+            const rows = db.prepare(
+                `SELECT chat_jid, msg_id, from_me, text, ts
+                   FROM webchat_messages
+                  WHERE chat_jid IN (${placeholders})
+                    AND deleted = 0
+                    AND from_me = ?
+                    AND ts BETWEEN ? AND ?
+                    AND (msg_id LIKE 'CALL-%' OR text LIKE '📞 %')
+                  ORDER BY ABS(ts - ?) ASC
+                  LIMIT 5`
+            ).all(...list, fromMe ? 1 : 0, t - windowMs, t + windowMs, t);
+            for (const r of rows) {
+                const lower = String(r.text || '').toLowerCase();
+                if (lower.includes('scheduled call')) continue;
+                return {
+                    chatJid: r.chat_jid,
+                    id: r.msg_id,
+                    fromMe: r.from_me === 1,
+                    text: r.text || '',
+                    ts: Number(r.ts) || 0,
+                };
+            }
+            return null;
+        } catch (_) {
+            return null;
+        }
     }
 
     // One-time startup/connect self-heal:
@@ -1438,7 +1495,13 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                   ORDER BY ts DESC LIMIT 200`
             ).all();
             const insertBackfill = db.prepare(
-                'INSERT OR IGNORE INTO webchat_calls (call_id, chat_jid, direction, outcome, is_video, ts) VALUES (?, ?, ?, ?, ?, ?)'
+                `INSERT INTO webchat_calls (call_id, chat_jid, direction, outcome, is_video, ts, duration_secs)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(call_id) DO UPDATE SET
+                     duration_secs = CASE
+                         WHEN excluded.duration_secs > webchat_calls.duration_secs THEN excluded.duration_secs
+                         ELSE webchat_calls.duration_secs
+                     END`
             );
             for (const row of callMsgs) {
                 if (selfSet.size && selfSet.has(digits(row.chat_jid))) continue;
@@ -1447,20 +1510,22 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 const lower = String(row.text || '').toLowerCase();
                 if (lower.includes('scheduled call')) continue;
                 const isVideo = lower.includes('video') ? 1 : 0;
+                const dur = parseCallDurationText(row.text || '');
                 let outcome = 'missed';
-                if (lower.includes('declined')) outcome = 'declined';
+                if (dur > 0) outcome = 'answered';
+                else if (lower.includes('declined')) outcome = 'declined';
                 else if (lower.includes('unanswered') || lower.includes('no answer')) outcome = 'no answer';
                 else if (lower.includes('ringing')) outcome = 'ringing';
                 else if (!lower.includes('missed') && (lower.includes('voice call') || lower.includes('video call'))) outcome = 'answered';
                 const direction = row.from_me ? 'outgoing' : 'incoming';
-                const info = insertBackfill.run(callId, row.chat_jid, direction, outcome, isVideo, Number(row.ts) || Date.now());
+                const info = insertBackfill.run(callId, row.chat_jid, direction, outcome, isVideo, Number(row.ts) || Date.now(), dur);
                 if (info && info.changes > 0) res.backfilledCalls++;
             }
 
             // 4) Backfill missing 1:1 in-chat call cards from existing webchat_calls rows
             //    (e.g. answered calls recorded before answered cards were rendered in chat).
             const existingCalls = db.prepare(
-                `SELECT call_id, chat_jid, direction, outcome, is_video, ts FROM webchat_calls
+                `SELECT call_id, chat_jid, direction, outcome, is_video, ts, duration_secs FROM webchat_calls
                   WHERE chat_jid NOT LIKE '%@g.us'
                     AND chat_jid NOT LIKE '%@newsletter'
                     AND chat_jid NOT LIKE '%@broadcast'
@@ -1480,10 +1545,17 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 const outgoing = c.direction === 'outgoing';
                 const isVideo = c.is_video === 1;
                 const kind = isVideo ? 'video' : 'voice';
+                const durLabel = formatCallDurationLabel(c.duration_secs);
                 let text = `📞 Missed ${kind} call`;
-                if (c.outcome === 'answered') text = `📞 ${isVideo ? 'Video' : 'Voice'} call`;
-                else if (c.outcome === 'rejected' || c.outcome === 'declined') text = `📞 Declined ${kind} call`;
-                else if (c.outcome === 'no answer') text = `📞 Unanswered ${kind} call`;
+                if (c.outcome === 'answered') {
+                    text = durLabel
+                        ? `📞 ${isVideo ? 'Video' : 'Voice'} call · ${durLabel}`
+                        : `📞 ${isVideo ? 'Video' : 'Voice'} call`;
+                } else if (c.outcome === 'rejected' || c.outcome === 'declined') {
+                    text = `📞 Declined ${kind} call`;
+                } else if (c.outcome === 'no answer') {
+                    text = `📞 Unanswered ${kind} call`;
+                }
                 const ts = Number(c.ts) > 1e14 ? Math.floor(Number(c.ts) / 1000) : (Number(c.ts) || Date.now());
                 insertStmt.run(c.chat_jid, cardId, outgoing ? 1 : 0, outgoing ? '' : c.chat_jid, '', text, ts);
                 res.backfilledCalls++;
@@ -2116,6 +2188,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         oldestKey,
         getCall,
         recordCall,
+        findRecentCallMsg,
         repairCallsAndSelfChat,
         outgoingCounts,
         savedContacts,

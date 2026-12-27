@@ -885,6 +885,17 @@ export async function loadCalls() {
   } catch (_) {}
 }
 
+function formatCallTabDuration(secs) {
+  const s = Math.max(0, Math.floor(Number(secs) || 0));
+  if (!s) return '';
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return m > 0 ? `${h} hr ${m} min` : `${h} hr`;
+  if (m > 0) return `${m} min`;
+  return `${rem} sec`;
+}
+
 export function renderCalls() {
   const box = $('calls-list');
   if (!box) return;
@@ -909,12 +920,15 @@ export function renderCalls() {
     row.appendChild(av);
     const meta = el('div', 'call-meta');
     const missed = c.outcome === 'missed' || c.outcome === 'no answer' || c.outcome === 'declined';
-    meta.appendChild(el('div', 'call-name' + (missed && c.direction !== 'outgoing' ? ' missed' : ''), c.name || c.number));
+    const incomingMissed = missed && c.direction !== 'outgoing';
+    meta.appendChild(el('div', 'call-name' + (incomingMissed ? ' missed' : ''), c.name || c.number));
     const dirLabel = c.direction === 'outgoing' ? '↗ Outgoing' : '↙ Incoming';
     const kindLabel = c.isVideo ? 'video' : 'voice';
-    meta.appendChild(el('div', 'call-sub' + (missed ? ' missed' : ''), `${dirLabel} ${kindLabel} · ${c.outcome}`));
+    const durLabel = formatCallTabDuration(c.durationSecs);
+    const detail = durLabel || (c.outcome === 'no answer' ? 'No answer' : c.outcome);
+    meta.appendChild(el('div', 'call-sub' + (incomingMissed ? ' missed' : ''), `${dirLabel} ${kindLabel} · ${detail}`));
     const right = el('div', 'call-right');
-    const typeIco = el('span', 'call-type-ico' + (missed ? ' missed' : ''));
+    const typeIco = el('span', 'call-type-ico' + (incomingMissed ? ' missed' : ''));
     typeIco.innerHTML = iconHtml(c.isVideo ? 'mediaVideo' : 'mediaCall');
     right.append(el('div', 'call-time', fmtChatTime(c.ts) || fmtTime(c.ts)), typeIco);
     row.append(meta, right);

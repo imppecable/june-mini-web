@@ -1438,6 +1438,8 @@ module.exports = {
     statusMentionOf,
     groupInviteOf,
     callLogInfoOf,
+    formatCallDurationLabel,
+    parseCallDurationText,
     eventInfoOf,
     contactsInfoOf,
     extractFirstLinkUrl,
