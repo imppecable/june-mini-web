@@ -209,7 +209,7 @@ function extractHistorySyncExtras(sess, m, { isCurrent, log, historyDownloader }
     } catch (_) {}
 }
 
-function createSessionManager({ config, authStore, socketFactory, historyDownloader, onSessionChange, log = console.log }) {
+function createSessionManager({ config, authStore, socketFactory, historyDownloader, metaAiClient, onSessionChange, log = console.log }) {
     const makeSocket = socketFactory || defaultSocketFactory();
     const notifyChange = () => { try { onSessionChange?.(); } catch (_) {} };
 
@@ -306,6 +306,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             mediaCacheMaxBytes: config.mediaCacheBytesPerUser,
             mediaCacheMaxEntries: 24,
             avatarCacheMax: 40,
+            metaAiClient,
             onLogout: (req, res) => {
                 authStore.revokeUserCookie(req, res);
                 res.json({ ok: true });
@@ -332,6 +333,17 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
 
     function wireSocketEvents(sess, sock, saveCreds, { isFreshPair = false } = {}) {
         const isCurrent = () => sess.sock === sock && !sess.destroyed && !shuttingDown;
+
+        // Expose alias-aware message store as sock.botStore so Meta AI client can pre-store
+        // outgoing messageSecrets under all @bot / PN / LID aliases for getMessage() & msmsg decryption.
+        if (sess.store && !sock.botStore) {
+            sock.botStore = sess.store;
+        }
+        if (sock.ws && typeof sock.ws.on === 'function') {
+            import('./webchat/metaAiClient.mjs')
+                .then((m) => { if (isCurrent()) m.attachMetaAiHook?.(sock); })
+                .catch(() => {});
+        }
 
         sock.ev.on('creds.update', (creds) => {
             if (!isCurrent()) return;

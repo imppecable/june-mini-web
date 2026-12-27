@@ -2415,6 +2415,220 @@ test('WhatsApp Web Settings APIs: Profile, About, Display Name, Avatar & Privacy
     }
 });
 
+test('13. Canonical Auth June Meta AI: threads CRUD, SSE live streaming, vision & generated image persistence, and vendored metaAiClient crypto helpers', async () => {
+    // 1. Verify vendored Canonical Auth Meta AI ESM module & RSA-OAEP + AES-GCM crypto helpers directly
+    const realMod = await import('../src/webchat/metaAiClient.mjs');
+    assert.equal(typeof realMod.authenticateWhatsAppWebCanonical, 'function');
+    assert.equal(typeof realMod.listMetaAiThreads, 'function');
+    assert.equal(typeof realMod.createMetaAiThread, 'function');
+    assert.equal(typeof realMod.deleteMetaAiThread, 'function');
+    assert.equal(typeof realMod.askMetaAi, 'function');
+    assert.equal(typeof realMod.attachMetaAiHook, 'function');
+    assert.equal(realMod.normalizeBotThreadJid('999123456789'), '999123456789@bot');
+    assert.equal(realMod.extractCompanionDeviceId({ user: { id: '2348158109977:42@s.whatsapp.net' } }), 42);
+    assert.match(realMod.computeJazoest('token123'), /^2\d+$/);
+
+    // Round-trip Canonical Auth RSA-OAEP(SHA-1) + AES-256-GCM token decryption test (matches WAWebAccountLinkingCryptoUtils)
+    const { publicKey, privateKey, pem } = realMod.generateRsaOaepKeyPair();
+    assert.ok(pem.includes('BEGIN PUBLIC KEY'));
+    const cryptoNode = require('crypto');
+    const aesKey = cryptoNode.randomBytes(32);
+    const iv = cryptoNode.randomBytes(12);
+    const cipher = cryptoNode.createCipheriv('aes-256-gcm', aesKey, iv);
+    const outerJson = Buffer.from(JSON.stringify({ data: JSON.stringify({ wa_token: 'canonical_tok_ok' }) }), 'utf8');
+    const encData = Buffer.concat([cipher.update(outerJson), cipher.final()]);
+    const authTag = cipher.getAuthTag();
+    const encAesKey = cryptoNode.publicEncrypt(
+        { key: publicKey, padding: cryptoNode.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha1' },
+        aesKey
+    );
+    const decrypted = realMod.decryptRsaOaepAesGcmPayload(privateKey, {
+        key: encAesKey.toString('base64'),
+        data: encData.toString('base64'),
+        nonce: iv.toString('base64'),
+        tag: authTag.toString('base64'),
+    });
+    assert.deepEqual(decrypted, { wa_token: 'canonical_tok_ok' });
+
+    // 2. End-to-end Worker API + SQLite + SSE streaming test with mock Canonical Meta AI client
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-metaai-'));
+    const phone = '2348158109977';
+    const mock = createMockSocketFactory();
+    const createdThreads = [
+        { jid: '190011223344@bot', name: 'Synced Canonical Thread', generatedEmoji: '🚀' },
+    ];
+    const deletedJids = [];
+    const fakeGenPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+
+    const mockMetaAiClient = {
+        extractCompanionNoiseCredentials: () => ({ staticKeyPair: true }),
+        extractCompanionDeviceId: () => 5,
+        listMetaAiThreads: async () => [...createdThreads],
+        createMetaAiThread: async (_sock, { name }) => {
+            const t = { jid: '190099887766@bot', name: name || 'June Meta AI', generatedEmoji: '✨' };
+            createdThreads.push(t);
+            return t;
+        },
+        deleteMetaAiThread: async (_sock, jid) => {
+            deletedJids.push(jid);
+            return true;
+        },
+        askMetaAi: async (_sock, prompt, opts = {}) => {
+            if (typeof opts.onProgress === 'function') {
+                opts.onProgress('Thinking over Canonical Auth…');
+                await new Promise((r) => setTimeout(r, 140));
+                opts.onProgress('Streaming answer from June Meta AI…');
+            }
+            return {
+                text: `Answer to: ${prompt}${opts.thinkHard ? ' [Think Hard]' : ''}${opts.imageBuffer ? ` [Vision:${opts.imageBuffer.length}B]` : ''}`,
+                targetJid: opts.targetBotJid || '190099887766@bot',
+                threadName: opts.threadName || 'June Meta AI',
+                route: 'canonical-wass',
+                replyMsgId: `MAI_REPLY_${Date.now()}`,
+                promptTimestamp: Math.floor(Date.now() / 1000),
+                replyTimestamp: Math.floor(Date.now() / 1000),
+                sources: [{ title: 'Meta AI Docs', url: 'https://ai.meta.com/' }],
+                imageBuffer: fakeGenPng,
+                imageMime: 'image/png',
+            };
+        },
+    };
+
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        maxSessions: 5,
+        socketFactory: mock.factory,
+        metaAiClient: mockMetaAiClient,
+        silent: true,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'meta-ai-password' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+
+        const sock = mock.sockets.get(phone);
+        sock.user = { id: `${phone}:5@s.whatsapp.net`, name: 'Impeccable' };
+        sock.authState.creds.registered = true;
+        sock.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 50));
+
+        // Verify /chat renders June Meta AI rail button, mobile FAB & workspace + JS asset loads
+        const htmlRes = await fetch(`${base}/chat`, { headers: { Cookie: cookie } });
+        assert.equal(htmlRes.status, 200);
+        const html = await htmlRes.text();
+        assert.ok(html.includes('id="rail-meta-ai"'), '/chat includes desktop June Meta AI rail button');
+        assert.ok(html.includes('id="mobile-meta-ai-fab"'), '/chat includes mobile floating Meta AI FAB');
+        assert.ok(html.includes('id="meta-ai-view"'), '/chat includes June Meta AI workspace');
+        const jsRes = await fetch(`${base}/webchat-assets/js/metaAi.js`);
+        assert.equal(jsRes.status, 200);
+
+        // Sync Canonical threads from WhatsApp
+        const tList = await reqJson(base, '/api/meta-ai/threads?refresh=1', { cookie });
+        assert.equal(tList.status, 200);
+        assert.equal(tList.json.canonicalCapable, true);
+        assert.ok(tList.json.threads.some((t) => t.jid === '867051314767696@bot' && t.isMain));
+        assert.ok(tList.json.threads.some((t) => t.jid === '190011223344@bot' && t.name === 'Synced Canonical Thread'));
+
+        // Create a dedicated Canonical thread
+        const tCreate = await reqJson(base, '/api/meta-ai/threads', {
+            method: 'POST',
+            cookie,
+            body: { name: 'Coding Helper' },
+        });
+        assert.equal(tCreate.status, 200);
+        assert.equal(tCreate.json.thread.jid, '190099887766@bot');
+        assert.equal(tCreate.json.thread.name, 'Coding Helper');
+
+        // Open SSE stream to capture live meta_ai_progress & meta_ai_done events
+        const sseAbort = new AbortController();
+        const sseEvents = [];
+        const sseRes = await fetch(`${base}/api/events`, {
+            headers: { Cookie: cookie },
+            signal: sseAbort.signal,
+        });
+        assert.equal(sseRes.status, 200);
+        const sseReader = sseRes.body.getReader();
+        const pumpPromise = (async () => {
+            let buf = '';
+            try {
+                while (true) {
+                    const { value, done } = await sseReader.read();
+                    if (done) break;
+                    buf += Buffer.from(value).toString('utf8');
+                    const frames = buf.split('\n\n');
+                    buf = frames.pop() || '';
+                    for (const f of frames) {
+                        const evMatch = f.match(/event:\s*(\S+)/);
+                        const dataMatch = f.match(/data:\s*(.*)/);
+                        if (evMatch && dataMatch) {
+                            try { sseEvents.push({ event: evMatch[1], data: JSON.parse(dataMatch[1]) }); } catch (_) {}
+                        }
+                    }
+                }
+            } catch (_) {}
+        })();
+
+        // Ask June Meta AI with Think Hard + Vision image attached
+        const visionImg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22]).toString('base64');
+        const askRes = await reqJson(base, '/api/meta-ai/ask', {
+            method: 'POST',
+            cookie,
+            body: {
+                reqId: 'test_req_01',
+                prompt: 'Summarize this architecture',
+                threadJid: '190099887766@bot',
+                thinkHard: true,
+                imageData: visionImg,
+                imageMime: 'image/jpeg',
+            },
+        });
+        await new Promise((r) => setTimeout(r, 80));
+        sseAbort.abort();
+        await pumpPromise;
+
+        assert.equal(askRes.status, 200);
+        assert.equal(askRes.json.threadJid, '190099887766@bot');
+        assert.ok(askRes.json.assistantMsg.text.includes('Summarize this architecture [Think Hard] [Vision:6B]'));
+        assert.ok(askRes.json.assistantMsg.imageUrl.startsWith('/api/meta-ai/image/'));
+        assert.equal(askRes.json.assistantMsg.sources[0].url, 'https://ai.meta.com/');
+        assert.ok(sseEvents.some((e) => e.event === 'meta_ai_progress' && e.data.reqId === 'test_req_01'), 'SSE emitted live meta_ai_progress');
+        assert.ok(sseEvents.some((e) => e.event === 'meta_ai_done' && e.data.reqId === 'test_req_01'), 'SSE emitted meta_ai_done');
+
+        // Verify generated image binary endpoint & persisted thread history
+        const imgFetch = await fetch(`${base}${askRes.json.assistantMsg.imageUrl}`, { headers: { Cookie: cookie } });
+        assert.equal(imgFetch.status, 200);
+        assert.equal(imgFetch.headers.get('content-type'), 'image/png');
+        const imgBytes = Buffer.from(await imgFetch.arrayBuffer());
+        assert.deepEqual(imgBytes, fakeGenPng);
+
+        const hist = await reqJson(base, `/api/meta-ai/messages?thread=${encodeURIComponent('190099887766@bot')}`, { cookie });
+        assert.equal(hist.status, 200);
+        assert.equal(hist.json.messages.length, 2);
+        assert.equal(hist.json.messages[0].role, 'user');
+        assert.equal(hist.json.messages[1].role, 'assistant');
+
+        // Delete isolated Canonical thread
+        const delRes = await reqJson(base, `/api/meta-ai/threads/${encodeURIComponent('190099887766@bot')}`, {
+            method: 'DELETE',
+            cookie,
+        });
+        assert.equal(delRes.status, 200);
+        assert.ok(deletedJids.includes('190099887766@bot'));
+        assert.equal(delRes.json.threads.some((t) => t.jid === '190099887766@bot'), false);
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+
 
 
 

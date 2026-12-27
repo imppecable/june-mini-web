@@ -171,6 +171,7 @@
 }
 
 .side-pane {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -601,6 +602,8 @@
 
   #app.chat-open #sidebar,
   #app.chat-open #nav-rail,
+  #app.meta-ai-open #sidebar,
+  #app.meta-ai-open #nav-rail,
   #app.settings-open #nav-rail {
     display: none;
   }
@@ -609,10 +612,15 @@
     padding-bottom: 0;
   }
 
-  #app.chat-open #main {
+  #app.chat-open #main,
+  #app.meta-ai-open #main {
     display: flex;
     width: 100%;
     flex: 1;
+  }
+
+  .rail-meta-ai {
+    display: none;
   }
 
   .back-btn {

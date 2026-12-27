@@ -114,6 +114,7 @@ function createApp(overrides = {}) {
         authStore,
         socketFactory: overrides.socketFactory,
         historyDownloader: overrides.historyDownloader,
+        metaAiClient: overrides.metaAiClient,
         onSessionChange: () => workerAgent?.sendHeartbeat?.().catch?.(() => {}),
         log,
     });

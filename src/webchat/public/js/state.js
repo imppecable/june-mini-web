@@ -42,6 +42,7 @@ export const state = {
   meAbout: '',
   meAvatarVer: 0,
   settingsOpen: false,
+  metaAiOpen: false,
   sseConnected: false,
   syncing: false,
   syncInfo: null,

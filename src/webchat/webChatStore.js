@@ -126,6 +126,28 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             can_post    INTEGER NOT NULL DEFAULT 0,
             updated_ts  INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS webchat_meta_ai_threads (
+            thread_jid  TEXT PRIMARY KEY,
+            name        TEXT NOT NULL DEFAULT '',
+            emoji       TEXT NOT NULL DEFAULT '',
+            isolated    INTEGER NOT NULL DEFAULT 0,
+            created_ts  INTEGER NOT NULL DEFAULT 0,
+            updated_ts  INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS webchat_meta_ai_messages (
+            msg_id       TEXT PRIMARY KEY,
+            thread_jid   TEXT NOT NULL,
+            role         TEXT NOT NULL,
+            text         TEXT NOT NULL DEFAULT '',
+            image_data   TEXT NOT NULL DEFAULT '',
+            image_mime   TEXT NOT NULL DEFAULT '',
+            sources_json TEXT NOT NULL DEFAULT '[]',
+            route        TEXT NOT NULL DEFAULT '',
+            think_hard   INTEGER NOT NULL DEFAULT 0,
+            ts           INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_meta_ai_msg_thread_ts
+            ON webchat_meta_ai_messages (thread_jid, ts);
     `);
     // Reaction rows and silent-control "· Unsupported message ·" rows written by earlier builds
     // show up as ghost bubbles that do not exist on WhatsApp. Remove them.
@@ -1616,6 +1638,157 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         } catch (_) { return []; }
     }
 
+    function upsertMetaAiThread({ jid, name = '', emoji = '', isolated = false, createdAt, updatedAt } = {}) {
+        if (!jid) return;
+        const now = Number(updatedAt) || Math.floor(Date.now() / 1000);
+        const created = Number(createdAt) || now;
+        try {
+            db.prepare(
+                `INSERT INTO webchat_meta_ai_threads (thread_jid, name, emoji, isolated, created_ts, updated_ts)
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(thread_jid) DO UPDATE SET
+                   name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE name END,
+                   emoji = CASE WHEN excluded.emoji <> '' THEN excluded.emoji ELSE emoji END,
+                   isolated = excluded.isolated,
+                   updated_ts = CASE WHEN excluded.updated_ts > updated_ts THEN excluded.updated_ts ELSE updated_ts END`
+            ).run(String(jid), String(name || ''), String(emoji || ''), isolated ? 1 : 0, created, now);
+        } catch (_) {}
+    }
+
+    function listMetaAiThreads() {
+        try {
+            const threads = db.prepare(
+                `SELECT t.thread_jid, t.name, t.emoji, t.isolated, t.created_ts, t.updated_ts,
+                        (SELECT COUNT(*) FROM webchat_meta_ai_messages m WHERE m.thread_jid = t.thread_jid) AS msg_count,
+                        (SELECT m.text FROM webchat_meta_ai_messages m WHERE m.thread_jid = t.thread_jid ORDER BY m.ts DESC, rowid DESC LIMIT 1) AS last_text,
+                        (SELECT m.ts FROM webchat_meta_ai_messages m WHERE m.thread_jid = t.thread_jid ORDER BY m.ts DESC, rowid DESC LIMIT 1) AS last_ts
+                   FROM webchat_meta_ai_threads t
+                  ORDER BY COALESCE(last_ts, t.updated_ts) DESC`
+            ).all();
+            return threads.map((r) => ({
+                jid: r.thread_jid,
+                name: r.name || 'June Meta AI',
+                emoji: r.emoji || '',
+                isolated: !!r.isolated,
+                createdAt: Number(r.created_ts) || 0,
+                updatedAt: Number(r.last_ts || r.updated_ts) || 0,
+                messageCount: Number(r.msg_count) || 0,
+                preview: String(r.last_text || '').slice(0, 120),
+            }));
+        } catch (_) { return []; }
+    }
+
+    function deleteMetaAiThread(jid) {
+        if (!jid) return;
+        try {
+            db.prepare('DELETE FROM webchat_meta_ai_messages WHERE thread_jid = ?').run(String(jid));
+            db.prepare('DELETE FROM webchat_meta_ai_threads WHERE thread_jid = ?').run(String(jid));
+        } catch (_) {}
+    }
+
+    function clearMetaAiThreadMessages(jid) {
+        if (!jid) return;
+        try {
+            db.prepare('DELETE FROM webchat_meta_ai_messages WHERE thread_jid = ?').run(String(jid));
+        } catch (_) {}
+    }
+
+    function appendMetaAiMessage({
+        id,
+        threadJid,
+        role,
+        text = '',
+        imageData = '',
+        imageMime = '',
+        sources = [],
+        route = '',
+        thinkHard = false,
+        ts,
+    } = {}) {
+        if (!id || !threadJid || !role) return null;
+        const stamp = Number(ts) || Math.floor(Date.now() / 1000);
+        const sourcesJson = JSON.stringify(Array.isArray(sources) ? sources.slice(0, 20) : []);
+        try {
+            db.prepare(
+                `INSERT OR REPLACE INTO webchat_meta_ai_messages
+                   (msg_id, thread_jid, role, text, image_data, image_mime, sources_json, route, think_hard, ts)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            ).run(
+                String(id),
+                String(threadJid),
+                String(role),
+                String(text || ''),
+                String(imageData || ''),
+                String(imageMime || ''),
+                sourcesJson,
+                String(route || ''),
+                thinkHard ? 1 : 0,
+                stamp
+            );
+            db.prepare(
+                `UPDATE webchat_meta_ai_threads SET updated_ts = ? WHERE thread_jid = ?`
+            ).run(stamp, String(threadJid));
+        } catch (_) {}
+        return {
+            id: String(id),
+            threadJid: String(threadJid),
+            role: String(role),
+            text: String(text || ''),
+            hasImage: Boolean(imageData),
+            imageUrl: imageData ? `/api/meta-ai/image/${encodeURIComponent(String(id))}` : null,
+            sources: Array.isArray(sources) ? sources.slice(0, 20) : [],
+            route: String(route || ''),
+            thinkHard: !!thinkHard,
+            ts: stamp,
+        };
+    }
+
+    function listMetaAiMessages(threadJid, limit = 120) {
+        if (!threadJid) return [];
+        const cap = Math.min(300, Math.max(1, Number(limit) || 120));
+        try {
+            const rows = db.prepare(
+                `SELECT msg_id, thread_jid, role, text,
+                        CASE WHEN image_data <> '' THEN 1 ELSE 0 END AS has_img,
+                        sources_json, route, think_hard, ts
+                   FROM webchat_meta_ai_messages
+                  WHERE thread_jid = ?
+                  ORDER BY ts ASC, rowid ASC
+                  LIMIT ?`
+            ).all(String(threadJid), cap);
+            return rows.map((r) => {
+                let sources = [];
+                try { sources = JSON.parse(r.sources_json || '[]'); } catch (_) {}
+                return {
+                    id: r.msg_id,
+                    threadJid: r.thread_jid,
+                    role: r.role,
+                    text: r.text || '',
+                    hasImage: !!r.has_img,
+                    imageUrl: r.has_img ? `/api/meta-ai/image/${encodeURIComponent(r.msg_id)}` : null,
+                    sources: Array.isArray(sources) ? sources : [],
+                    route: r.route || '',
+                    thinkHard: !!r.think_hard,
+                    ts: Number(r.ts) || 0,
+                };
+            });
+        } catch (_) { return []; }
+    }
+
+    function getMetaAiMessageImage(msgId) {
+        if (!msgId) return null;
+        try {
+            const row = db.prepare(
+                `SELECT image_data, image_mime FROM webchat_meta_ai_messages WHERE msg_id = ? LIMIT 1`
+            ).get(String(msgId));
+            if (!row || !row.image_data) return null;
+            return {
+                buffer: Buffer.from(row.image_data, 'base64'),
+                mime: row.image_mime || 'image/jpeg',
+            };
+        } catch (_) { return null; }
+    }
+
     function close() {
         flush();
         try { db.close(); } catch (_) {}
@@ -1638,6 +1811,13 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         getChannelMeta,
         setChannelMeta,
         listChannelMetas,
+        upsertMetaAiThread,
+        listMetaAiThreads,
+        deleteMetaAiThread,
+        clearMetaAiThreadMessages,
+        appendMetaAiMessage,
+        listMetaAiMessages,
+        getMetaAiMessageImage,
         countSince,
         senderName,
         phonebookName,

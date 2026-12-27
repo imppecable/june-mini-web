@@ -10,6 +10,7 @@ import { initComposer, updateComposerState, setReply, setEditing, stopTyping, ca
 import { initModals, openForwardModal, openInfoModal, openStatusViewer, closeNewChat, closeStatusViewer } from './modals.js';
 import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
 import { initSettings, openSettings, handleSettingsBack, isSettingsOpen } from './settings.js';
+import { initMetaAi, closeMetaAi, isMetaAiOpen, handleMetaAiProgress, handleMetaAiDone, handleMetaAiError } from './metaAi.js';
 
 hydrateIcons(document);
 syncThemeIcons();
@@ -156,6 +157,8 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
     if (jrBar) jrBar.hidden = true;
     renderHeaderAbout();
   }
+
+  if (isMetaAiOpen()) closeMetaAi({ restoreChat: false });
 
   $('empty-state').hidden = true;
   $('chat-view').hidden = false;
@@ -345,6 +348,7 @@ window.addEventListener('popstate', () => {
   if (!$('status-viewer').hidden) { closeStatusViewer(); return; }
   if (!$('new-chat-dialog').hidden) { closeNewChat(); return; }
   if (handleSettingsBack()) return;
+  if (isMetaAiOpen()) { closeMetaAi(); return; }
   if (isChatInfoOpen()) { closeChatInfo(); return; }
   if (state.selectMode) { setSelectMode(false); return; }
   if (state.currentJid && isTouchDevice()) closeChat(true);
@@ -355,12 +359,15 @@ document.addEventListener('keydown', (ev) => {
     ev.preventDefault();
     if (isSettingsOpen()) handleSettingsBack();
     $('search')?.focus();
-  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'f' && state.currentJid && !isSettingsOpen()) {
+  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'f' && state.currentJid && !isSettingsOpen() && !isMetaAiOpen()) {
     ev.preventDefault();
     openInChatSearch();
   } else if (ev.key === 'Escape' && isSettingsOpen()) {
     ev.preventDefault();
     handleSettingsBack();
+  } else if (ev.key === 'Escape' && isMetaAiOpen()) {
+    ev.preventDefault();
+    closeMetaAi();
   }
 });
 
@@ -388,6 +395,7 @@ async function doLogout() {
 }
 
 function openSettingsWithHistory() {
+  if (isMetaAiOpen()) closeMetaAi({ restoreChat: false });
   openSettings();
   if (isTouchDevice() && history.state?.settings !== true) {
     try { history.pushState({ settings: true }, ''); } catch (_) {}
@@ -504,6 +512,10 @@ initChatInfo({
   onMessagesChanged: () => loadMessages(true),
 });
 
+initMetaAi({
+  onOpenImage: (url, caption) => openLightbox('image', url, caption),
+});
+
 /* ── Real-Time SSE Event Stream + Light Safety-Net Fallback ─────────────── */
 let msgDebounce = null;
 let chatDebounce = null;
@@ -560,6 +572,9 @@ const sse = createEventStream({
   calls: () => loadCalls(),
   updates: () => scheduleUpdatesRefresh(),
   status: () => loadStatus(),
+  meta_ai_progress: (payload) => handleMetaAiProgress(payload),
+  meta_ai_done: (payload) => handleMetaAiDone(payload),
+  meta_ai_error: (payload) => handleMetaAiError(payload),
 });
 sse.connect();
 

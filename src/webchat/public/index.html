@@ -44,6 +44,10 @@
         <span class="rail-ico" data-icon="calls"></span>
         <span class="rail-label">Calls</span>
       </button>
+      <button id="rail-meta-ai" class="rail-btn rail-meta-ai-btn" type="button" title="June Meta AI" aria-label="June Meta AI">
+        <span class="rail-ico mai-ring-ico" data-icon="metaAiRing"></span>
+        <span class="rail-label">June AI</span>
+      </button>
     </div>
 
     <div class="rail-group rail-bottom">
@@ -94,6 +98,11 @@
 
         <div id="chat-list" role="list"></div>
       </div>
+
+      <!-- Floating Glowing June Meta AI Ring Button (mobile & quick access) -->
+      <button id="mobile-meta-ai-fab" class="meta-ai-fab" type="button" title="Ask June Meta AI" aria-label="Ask June Meta AI">
+        <span class="mai-ring-ico" data-icon="metaAiRing"></span>
+      </button>
     </div>
 
     <div id="updates-list" class="side-pane pane-scroll" hidden></div>
@@ -217,6 +226,83 @@
           <span>End-to-end encrypted via your linked WhatsApp account</span>
         </div>
       </div>
+    </section>
+
+    <!-- June Meta AI Workspace (Native WhatsApp Canonical Auth & Isolated Threads) -->
+    <section id="meta-ai-view" class="meta-ai-view" aria-label="June Meta AI" hidden>
+      <header class="mai-head">
+        <button id="mai-back-btn" class="icon-btn" type="button" title="Back" aria-label="Back" data-icon="back"></button>
+        <div class="mai-head-av" aria-hidden="true">
+          <span class="mai-ring-ico" data-icon="metaAiRing"></span>
+        </div>
+        <div class="mai-head-info">
+          <div class="mai-head-title-row">
+            <h2 id="mai-thread-title">June Meta AI</h2>
+            <span id="mai-mode-badge" class="mai-mode-badge">Canonical</span>
+          </div>
+          <div id="mai-head-sub" class="mai-head-sub">Native WhatsApp Meta AI · No API keys</div>
+        </div>
+        <div class="mai-head-actions">
+          <button id="mai-threads-toggle" class="icon-btn" type="button" title="Switch or create Canonical threads" aria-label="Threads" data-icon="threads"></button>
+          <button id="mai-clear-btn" class="icon-btn" type="button" title="Clear / delete current thread" aria-label="Clear thread" data-icon="trash"></button>
+        </div>
+      </header>
+
+      <!-- Slide-down Canonical Thread Switcher Drawer -->
+      <div id="mai-threads-drawer" class="mai-threads-drawer" hidden>
+        <div class="mai-threads-top">
+          <span class="mai-threads-heading">Canonical AI Threads</span>
+          <div class="mai-threads-top-btns">
+            <button id="mai-threads-sync" class="settings-pill-btn" type="button">Sync</button>
+            <button id="mai-thread-new" class="mai-new-thread-btn" type="button">+ New thread</button>
+          </div>
+        </div>
+        <div id="mai-threads-list" class="mai-threads-list"></div>
+      </div>
+
+      <!-- Messages Canvas -->
+      <div class="mai-messages-wrap">
+        <div id="mai-empty" class="mai-empty">
+          <div class="mai-hero-orb" aria-hidden="true">
+            <span class="mai-ring-ico" data-icon="metaAiRing"></span>
+          </div>
+          <h3>Ask June Meta AI</h3>
+          <p>Runs directly over your linked WhatsApp session with Canonical Auth isolated threads, image vision, generated images &amp; web sources.</p>
+          <div class="mai-starters">
+            <button class="mai-starter" type="button" data-prompt="Explain quantum computing in 3 simple bullet points">✨ Explain a topic</button>
+            <button class="mai-starter" type="button" data-prompt="Imagine a futuristic cyberpunk Lagos skyline at sunset with glowing neon bridges">🎨 Imagine an image</button>
+            <button class="mai-starter" type="button" data-prompt="Write a clean JavaScript debounce function with a quick example">💻 Write code</button>
+            <button class="mai-starter" type="button" data-prompt="Give me 5 creative startup ideas for Africa in 2026">🌍 Brainstorm ideas</button>
+          </div>
+        </div>
+        <div id="mai-messages" class="mai-messages" role="log" aria-live="polite"></div>
+      </div>
+
+      <!-- Optional Vision Image Attachment Preview -->
+      <div id="mai-attach-bar" class="mai-attach-bar" hidden>
+        <img id="mai-attach-thumb" class="mai-attach-thumb" alt="Attached preview">
+        <div class="mai-attach-meta">
+          <span id="mai-attach-name" class="mai-attach-name">Image attached</span>
+          <span class="mai-attach-hint">Meta AI will analyze this image with your prompt</span>
+        </div>
+        <button id="mai-attach-remove" class="icon-btn sm" type="button" aria-label="Remove image" data-icon="close"></button>
+      </div>
+
+      <!-- June Meta AI Composer -->
+      <form id="mai-composer" class="mai-composer">
+        <div class="mai-composer-tools">
+          <button id="mai-img-btn" class="icon-btn" type="button" title="Attach image for Meta AI Vision" aria-label="Attach image" data-icon="camera"></button>
+          <button id="mai-think-btn" class="mai-think-pill" type="button" aria-pressed="false" title="Toggle Think Hard deep reasoning">
+            <span data-icon="sparkles"></span>
+            <span>Think Hard</span>
+          </button>
+        </div>
+        <div class="mai-input-wrap">
+          <textarea id="mai-input" rows="1" placeholder="Ask June Meta AI anything…" autocomplete="off"></textarea>
+        </div>
+        <button id="mai-send-btn" class="mai-send-btn" type="submit" title="Send" aria-label="Send" data-icon="send"></button>
+        <input id="mai-img-input" type="file" accept="image/*" hidden>
+      </form>
     </section>
 
     <!-- Active Chat View -->

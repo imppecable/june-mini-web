@@ -3087,6 +3087,362 @@ function attachChatUI(app, deps) {
         }
     });
 
+    /* ── June Meta AI (Native WhatsApp Web Canonical Auth & Isolated Threads) */
+
+    const META_AI_MAIN_JID = '867051314767696@bot';
+    const META_AI_DEFAULT_NAME = 'June Meta AI';
+    let cachedMetaAiMod = null;
+
+    async function loadMetaAiMod() {
+        if (deps.metaAiClient) return deps.metaAiClient;
+        if (!cachedMetaAiMod) {
+            cachedMetaAiMod = await import('./metaAiClient.mjs');
+        }
+        return cachedMetaAiMod;
+    }
+
+    function buildMergedMetaAiThreads(liveThreads = []) {
+        const now = Math.floor(Date.now() / 1000);
+        // Ensure Main Meta AI row always exists cleanly in SQLite
+        const storedBefore = chatStore.listMetaAiThreads ? chatStore.listMetaAiThreads() : [];
+        if (!storedBefore.some((t) => t.jid === META_AI_MAIN_JID)) {
+            chatStore.upsertMetaAiThread?.({
+                jid: META_AI_MAIN_JID,
+                name: 'Main Meta AI',
+                emoji: '✨',
+                isolated: false,
+                createdAt: now,
+                updatedAt: now,
+            });
+        }
+        for (const lt of (Array.isArray(liveThreads) ? liveThreads : [])) {
+            if (!lt?.jid || lt.isDeprecated) continue;
+            chatStore.upsertMetaAiThread?.({
+                jid: lt.jid,
+                name: lt.name || META_AI_DEFAULT_NAME,
+                emoji: lt.generatedEmoji || '✨',
+                isolated: lt.jid !== META_AI_MAIN_JID,
+                updatedAt: now,
+            });
+        }
+        const merged = chatStore.listMetaAiThreads ? chatStore.listMetaAiThreads() : [];
+        // Keep Canonical isolated threads cleanly grouped above or by most recent, with Main always present
+        return merged.map((t) => ({
+            ...t,
+            isMain: t.jid === META_AI_MAIN_JID,
+        }));
+    }
+
+    async function resolveMetaAiGeneratedImage(result, sock) {
+        if (!result) return null;
+        // 0. Direct Buffer returned by Meta AI client (if already downloaded/decoded)
+        if (Buffer.isBuffer(result.imageBuffer) && result.imageBuffer.length > 0 && result.imageBuffer.length <= 8 * 1024 * 1024) {
+            return {
+                base64: result.imageBuffer.toString('base64'),
+                mime: (typeof result.imageMime === 'string' && result.imageMime.startsWith('image/')) ? result.imageMime : 'image/jpeg',
+            };
+        }
+        // 1. Download encrypted WhatsApp imageMessage returned directly by Meta AI
+        if (result.imageFullMsg || result.imageMessage) {
+            try {
+                const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+                const full = result.imageFullMsg || {
+                    key: { id: result.replyMsgId || `mai_${Date.now()}`, remoteJid: result.targetJid || META_AI_MAIN_JID },
+                    message: { imageMessage: result.imageMessage },
+                };
+                if (typeof downloadMediaMessage === 'function') {
+                    const buf = await withSoftTimeout(
+                        downloadMediaMessage(full, 'buffer', {}, { reuploadRequest: sock?.updateMediaMessage }),
+                        15000
+                    );
+                    if (Buffer.isBuffer(buf) && buf.length > 0 && buf.length <= 8 * 1024 * 1024) {
+                        return {
+                            base64: buf.toString('base64'),
+                            mime: result.imageMessage?.mimetype || 'image/jpeg',
+                        };
+                    }
+                }
+            } catch (_) {}
+        }
+        // 2. Fallback: fetch HTTPS imageUrl from richResponse if present
+        const url = Array.isArray(result.imageUrls) ? result.imageUrls.find((u) => typeof u === 'string' && /^https:\/\//i.test(u)) : '';
+        if (url && typeof global.fetch === 'function') {
+            try {
+                const r = await withSoftTimeout(global.fetch(url, { signal: AbortSignal.timeout(12000) }), 12500);
+                if (r && r.ok) {
+                    const ct = String(r.headers.get('content-type') || 'image/jpeg').split(';')[0].trim();
+                    if (ct.startsWith('image/')) {
+                        const ab = await r.arrayBuffer();
+                        const buf = Buffer.from(ab);
+                        if (buf.length > 0 && buf.length <= 8 * 1024 * 1024) {
+                            return { base64: buf.toString('base64'), mime: ct };
+                        }
+                    }
+                }
+            } catch (_) {}
+        }
+        return null;
+    }
+
+    app.get('/api/meta-ai/threads', requireAuth, async (req, res) => {
+        try {
+            const sock = getSock();
+            const mod = await loadMetaAiMod();
+            const refresh = req.query.refresh === '1';
+            let liveThreads = [];
+            let canonicalError = null;
+            const canonicalCapable = Boolean(
+                sock && (
+                    mod.extractCompanionNoiseCredentials?.(sock) ||
+                    (mod.extractCompanionDeviceId?.(sock) !== null && typeof sock?.sendPeerDataOperationMessage === 'function')
+                )
+            );
+            if (refresh && sock && typeof mod.listMetaAiThreads === 'function') {
+                try {
+                    const list = await withSoftTimeout(mod.listMetaAiThreads(sock, { transport: 'auto' }), 10000);
+                    if (Array.isArray(list)) liveThreads = list.filter(Boolean);
+                } catch (err) {
+                    canonicalError = err?.message || 'Could not sync Canonical threads';
+                }
+            }
+            const threads = buildMergedMetaAiThreads(liveThreads);
+            res.json({
+                ok: true,
+                mainJid: META_AI_MAIN_JID,
+                canonicalCapable,
+                canonicalError,
+                threads,
+            });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message || 'Could not load June Meta AI threads' });
+        }
+    });
+
+    app.post('/api/meta-ai/threads', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const sock = getSock();
+            if (!sock) return res.status(503).json({ ok: false, error: 'WhatsApp session is not connected' });
+            const mod = await loadMetaAiMod();
+            const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+            const cleanName = (rawName || META_AI_DEFAULT_NAME).slice(0, 48);
+            if (typeof mod.createMetaAiThread !== 'function') {
+                return res.status(501).json({ ok: false, error: 'Canonical thread creation unavailable' });
+            }
+            const created = await mod.createMetaAiThread(sock, { name: cleanName, transport: 'auto' });
+            if (!created?.jid) {
+                return res.status(502).json({ ok: false, error: 'WhatsApp did not return a thread JID' });
+            }
+            const now = Math.floor(Date.now() / 1000);
+            chatStore.upsertMetaAiThread?.({
+                jid: created.jid,
+                name: created.name || cleanName,
+                emoji: created.generatedEmoji || '✨',
+                isolated: created.jid !== META_AI_MAIN_JID,
+                createdAt: now,
+                updatedAt: now,
+            });
+            const threads = buildMergedMetaAiThreads();
+            const thread = threads.find((t) => t.jid === created.jid) || {
+                jid: created.jid,
+                name: created.name || cleanName,
+                emoji: created.generatedEmoji || '✨',
+                isolated: true,
+                isMain: false,
+                messageCount: 0,
+                preview: '',
+            };
+            res.json({ ok: true, thread, threads });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message || 'Could not create Canonical Meta AI thread' });
+        }
+    });
+
+    app.delete('/api/meta-ai/threads/:jid', requireAuth, async (req, res) => {
+        try {
+            const jid = String(req.params.jid || '').trim();
+            if (!jid) return res.status(400).json({ ok: false, error: 'missing thread jid' });
+            const sock = getSock();
+            const mod = await loadMetaAiMod();
+            if (jid === META_AI_MAIN_JID) {
+                chatStore.clearMetaAiThreadMessages?.(jid);
+                return res.json({ ok: true, cleared: true, threads: buildMergedMetaAiThreads() });
+            }
+            if (sock && typeof mod.deleteMetaAiThread === 'function') {
+                await withSoftTimeout(mod.deleteMetaAiThread(sock, jid, { transport: 'auto' }), 10000);
+            }
+            chatStore.deleteMetaAiThread?.(jid);
+            res.json({ ok: true, deleted: true, threads: buildMergedMetaAiThreads() });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message || 'Could not delete Meta AI thread' });
+        }
+    });
+
+    app.get('/api/meta-ai/messages', requireAuth, (req, res) => {
+        try {
+            const threadJid = String(req.query.thread || META_AI_MAIN_JID).trim();
+            const messages = chatStore.listMetaAiMessages ? chatStore.listMetaAiMessages(threadJid, 150) : [];
+            res.json({ ok: true, threadJid, messages });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message || 'Could not load messages' });
+        }
+    });
+
+    app.get('/api/meta-ai/image/:id', requireAuth, (req, res) => {
+        try {
+            const img = chatStore.getMetaAiMessageImage?.(String(req.params.id || ''));
+            if (!img || !img.buffer) return res.status(404).end();
+            res.setHeader('Content-Type', img.mime || 'image/jpeg');
+            res.setHeader('Cache-Control', 'private, max-age=86400');
+            res.send(img.buffer);
+        } catch (_) {
+            res.status(500).end();
+        }
+    });
+
+    app.post('/api/meta-ai/ask', requireAuth, sendParser, async (req, res) => {
+        try {
+            const sock = getSock();
+            if (!sock) return res.status(503).json({ ok: false, error: 'WhatsApp session is not connected' });
+            const mod = await loadMetaAiMod();
+
+            const rawPrompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+            if (!rawPrompt) return res.status(400).json({ ok: false, error: 'Prompt cannot be empty' });
+            if (rawPrompt.length > 4000) return res.status(400).json({ ok: false, error: 'Prompt too long (max 4000 chars)' });
+
+            const requestedThread = typeof req.body?.threadJid === 'string' ? req.body.threadJid.trim() : '';
+            const thinkHard = Boolean(req.body?.thinkHard);
+            const useIsolated = req.body?.useIsolatedThread === true || requestedThread === 'auto';
+            const reqId = (typeof req.body?.reqId === 'string' && req.body.reqId.trim())
+                ? req.body.reqId.trim().slice(0, 64)
+                : `mai_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+
+            let imageBuffer = null;
+            let userImgBase64 = '';
+            let userImgMime = '';
+            if (typeof req.body?.imageData === 'string' && req.body.imageData.trim()) {
+                const rawB64 = req.body.imageData.replace(/^data:[^;]+;base64,/, '').trim();
+                const buf = Buffer.from(rawB64, 'base64');
+                if (buf.length > 6 * 1024 * 1024) {
+                    return res.status(400).json({ ok: false, error: 'Attached image too large (max 6 MB)' });
+                }
+                if (buf.length > 0) {
+                    imageBuffer = buf;
+                    userImgBase64 = rawB64;
+                    userImgMime = (typeof req.body?.imageMime === 'string' && /^image\//.test(req.body.imageMime))
+                        ? req.body.imageMime
+                        : 'image/jpeg';
+                }
+            }
+
+            const now = Math.floor(Date.now() / 1000);
+            const explicitTarget = (requestedThread && requestedThread !== 'auto') ? requestedThread : undefined;
+            const userMsgId = `u_${reqId}`;
+
+            let lastProgressEmit = 0;
+            const onProgress = (partial) => {
+                if (!partial) return;
+                const t = Date.now();
+                if (t - lastProgressEmit < 120) return;
+                lastProgressEmit = t;
+                emitEvent('meta_ai_progress', {
+                    reqId,
+                    threadJid: explicitTarget || META_AI_MAIN_JID,
+                    text: String(partial),
+                });
+            };
+
+            const result = await mod.askMetaAi(sock, rawPrompt, {
+                targetBotJid: explicitTarget,
+                useIsolatedThread: explicitTarget ? false : useIsolated,
+                tryHiddenBotJids: false,
+                threadName: typeof req.body?.threadName === 'string' && req.body.threadName.trim()
+                    ? req.body.threadName.trim().slice(0, 48)
+                    : META_AI_DEFAULT_NAME,
+                fallbackToMainOnThreadError: true,
+                thinkHard,
+                imageBuffer,
+                includeOwnFanout: true,
+                onProgress,
+            });
+
+            const finalThreadJid = result?.targetJid || explicitTarget || META_AI_MAIN_JID;
+            const isIsolated = finalThreadJid !== META_AI_MAIN_JID;
+            const resolvedName = result?.threadName || (isIsolated ? META_AI_DEFAULT_NAME : 'Main Meta AI');
+
+            chatStore.upsertMetaAiThread?.({
+                jid: finalThreadJid,
+                name: resolvedName,
+                emoji: '✨',
+                isolated: isIsolated,
+                createdAt: now,
+                updatedAt: now,
+            });
+
+            const userMsg = chatStore.appendMetaAiMessage?.({
+                id: userMsgId,
+                threadJid: finalThreadJid,
+                role: 'user',
+                text: rawPrompt,
+                imageData: userImgBase64,
+                imageMime: userImgMime,
+                thinkHard,
+                ts: result?.promptTimestamp || now,
+            });
+
+            const genImg = await resolveMetaAiGeneratedImage(result, sock);
+            const assistantMsgId = result?.replyMsgId || `a_${reqId}`;
+            const assistantMsg = chatStore.appendMetaAiMessage?.({
+                id: assistantMsgId,
+                threadJid: finalThreadJid,
+                role: 'assistant',
+                text: String(result?.text || (genImg ? '' : 'No response received from Meta AI.')),
+                imageData: genImg?.base64 || '',
+                imageMime: genImg?.mime || '',
+                sources: Array.isArray(result?.sources) ? result.sources : [],
+                route: String(result?.route || ''),
+                thinkHard,
+                ts: result?.replyTimestamp || Math.floor(Date.now() / 1000),
+            });
+
+            const threads = buildMergedMetaAiThreads();
+            const thread = threads.find((t) => t.jid === finalThreadJid) || {
+                jid: finalThreadJid,
+                name: resolvedName,
+                isolated: isIsolated,
+                isMain: !isIsolated,
+            };
+
+            emitEvent('meta_ai_done', {
+                reqId,
+                threadJid: finalThreadJid,
+                assistantMsg,
+                thread,
+            });
+
+            res.json({
+                ok: true,
+                reqId,
+                threadJid: finalThreadJid,
+                userMsg,
+                assistantMsg,
+                thread,
+                threads,
+                meta: {
+                    route: result?.route || null,
+                    isolatedThreadUsed: Boolean(result?.isolatedThreadUsed || isIsolated),
+                    threadName: result?.threadName || resolvedName,
+                    threadError: result?.threadError || null,
+                },
+            });
+        } catch (e) {
+            emitEvent('meta_ai_error', {
+                reqId: req.body?.reqId || null,
+                error: e.message || 'June Meta AI failed to reply',
+            });
+            res.status(500).json({ ok: false, error: e.message || 'June Meta AI failed to reply' });
+        }
+    });
+
     // Trigger an on-demand sync of groups, saved contacts, and app-state chat flags
     // (archived/pinned/muted/unread). Safe to call repeatedly — concurrent calls coalesce.
     app.post('/api/sync', requireAuth, async (req, res) => {
