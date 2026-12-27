@@ -6205,7 +6205,7 @@ html.kb-open .rec-bar {
   width: 52px;
   height: 52px;
   border-radius: 16px;
-  background: var(--bg-panel);
+  background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(139, 92, 246, 0.16);
   align-items: center;
@@ -6237,7 +6237,7 @@ html.kb-open .rec-bar {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg-chat);
+  background: var(--bg-app);
   position: relative;
   z-index: 4;
 }
@@ -6247,8 +6247,8 @@ html.kb-open .rec-bar {
 }
 
 .mai-head {
-  height: var(--head-h);
-  min-height: var(--head-h);
+  height: var(--header-h);
+  min-height: var(--header-h);
   padding: 0 12px 0 10px;
   background: var(--bg-header);
   border-bottom: 1px solid var(--border);
@@ -6340,15 +6340,26 @@ html.kb-open .rec-bar {
 
 /* Slide-down Canonical Threads Switcher Drawer */
 .mai-threads-drawer {
-  background: var(--bg-panel);
+  background: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
   padding: 10px 14px 12px;
-  max-height: 290px;
+  max-height: 310px;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
   z-index: 6;
+}
+
+.mai-canon-note {
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: var(--warning);
+  background: rgba(245, 166, 35, 0.12);
+  border: 1px solid rgba(245, 166, 35, 0.28);
+  border-radius: 8px;
+  padding: 7px 10px;
+  word-break: break-word;
 }
 
 .mai-threads-drawer[hidden] {
@@ -6562,7 +6573,7 @@ html.kb-open .rec-bar {
 .mai-starter {
   padding: 8px 13px;
   border-radius: 999px;
-  background: var(--bg-panel);
+  background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   color: var(--text-primary);
   font-size: 0.82rem;
@@ -6605,7 +6616,7 @@ html.kb-open .rec-bar {
   width: 28px;
   height: 28px;
   border-radius: 50%;
-  background: var(--bg-panel);
+  background: var(--bg-elevated);
   border: 1px solid rgba(139, 92, 246, 0.3);
   display: flex;
   align-items: center;
@@ -6631,16 +6642,16 @@ html.kb-open .rec-bar {
   color: var(--text-primary);
   word-wrap: break-word;
   overflow-wrap: anywhere;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+  box-shadow: var(--shadow-bubble);
 }
 
 .mai-bubble.out {
-  background: var(--bubble-out);
+  background: var(--bg-bubble-me);
   border-bottom-right-radius: 4px;
 }
 
 .mai-bubble.in {
-  background: var(--bubble-in);
+  background: var(--bg-bubble-them);
   border-bottom-left-radius: 4px;
   border: 1px solid var(--border);
 }
@@ -6788,14 +6799,18 @@ html.kb-open .rec-bar {
   justify-content: flex-end;
   gap: 8px;
   font-size: 0.69rem;
-  color: var(--text-secondary);
+  color: var(--text-meta-them);
+}
+
+.mai-bubble.out .mai-bubble-foot {
+  color: var(--text-meta-me);
 }
 
 .mai-foot-tag {
   padding: 1px 6px;
   border-radius: 999px;
-  background: rgba(139, 92, 246, 0.18);
-  color: #c4b5fd;
+  background: rgba(139, 92, 246, 0.24);
+  color: #ddd6fe;
   font-weight: 600;
 }
 
@@ -6845,7 +6860,7 @@ html.kb-open .rec-bar {
   align-items: center;
   gap: 10px;
   padding: 8px 14px;
-  background: var(--bg-panel);
+  background: var(--bg-elevated);
   border-top: 1px solid var(--border);
 }
 
@@ -6889,7 +6904,7 @@ html.kb-open .rec-bar {
   align-items: flex-end;
   gap: 8px;
   padding: 10px 12px calc(10px + var(--safe-bottom));
-  background: var(--bg-header);
+  background: var(--bg-composer);
   border-top: 1px solid var(--border);
   flex: none;
 }
@@ -6909,7 +6924,7 @@ html.kb-open .rec-bar {
   height: 34px;
   padding: 0 10px;
   border-radius: 999px;
-  background: var(--bg-input);
+  background: var(--bg-composer-pill);
   border: 1px solid var(--border-strong);
   color: var(--text-secondary);
   font-size: 0.76rem;
@@ -6938,9 +6953,9 @@ html.kb-open .rec-bar {
 .mai-input-wrap {
   flex: 1;
   min-width: 0;
-  background: var(--bg-input);
+  background: var(--bg-composer-pill);
   border-radius: 22px;
-  padding: 8px 14px;
+  padding: 9px 14px;
   display: flex;
   align-items: center;
 }
@@ -6956,6 +6971,7 @@ html.kb-open .rec-bar {
   line-height: 1.38;
   resize: none;
   max-height: 132px;
+  overflow-y: hidden;
 }
 
 #mai-input::placeholder {

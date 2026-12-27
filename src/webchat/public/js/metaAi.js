@@ -23,6 +23,13 @@ let busyReqId = null;
 let streamingBubble = null;
 let streamingTextEl = null;
 let threadsSyncedOnce = false;
+let lastCanonicalError = '';
+
+function fmtAiTime(ts) {
+  const n = Number(ts);
+  if (!n || Number.isNaN(n)) return fmtTime(Date.now());
+  return fmtTime(n < 1e12 ? n * 1000 : n);
+}
 
 function formatAiContent(container, rawText) {
   container.textContent = '';
@@ -174,6 +181,12 @@ function renderThreadsDrawer() {
   if (!listEl) return;
   listEl.textContent = '';
 
+  if (lastCanonicalError) {
+    const note = el('div', 'mai-canon-note');
+    note.textContent = `Canonical Auth note: ${lastCanonicalError}`;
+    listEl.appendChild(note);
+  }
+
   for (const t of threads) {
     const isSelected = t.jid === activeThreadJid || (activeThreadJid === 'auto' && !t.isMain && t === threads.find((x) => !x.isMain));
     const row = el('div', `mai-thread-row${isSelected ? ' active' : ''}`);
@@ -311,7 +324,7 @@ function createMessageBubble(msg) {
     });
     foot.appendChild(copyBtn);
   }
-  foot.appendChild(el('span', 'mai-time', fmtTime(msg.ts || Math.floor(Date.now() / 1000))));
+  foot.appendChild(el('span', 'mai-time', fmtAiTime(msg.ts)));
   bubble.appendChild(foot);
 
   row.appendChild(bubble);
@@ -342,6 +355,7 @@ async function loadThreads(refresh = false) {
     if (!r || !r.ok) return;
     threads = Array.isArray(r.threads) ? r.threads : [];
     threadsSyncedOnce = true;
+    lastCanonicalError = r.canonicalError ? String(r.canonicalError) : (refresh ? '' : lastCanonicalError);
 
     // Pick best initial thread: existing isolated Canonical thread if any, else keep 'auto' (which creates one on first ask) or Main
     if (activeThreadJid === 'auto') {
@@ -498,7 +512,12 @@ async function sendPrompt(promptText) {
     renderMessages();
 
     if (r.meta?.threadError && !r.meta?.isolatedThreadUsed) {
-      toast('Replied via Main Meta AI');
+      lastCanonicalError = String(r.meta.threadError);
+      renderThreadsDrawer();
+      toast('Replied via Main Meta AI (open Threads for Canonical status)');
+    } else if (r.meta?.isolatedThreadUsed) {
+      lastCanonicalError = '';
+      renderThreadsDrawer();
     }
   } catch (err) {
     if (busyReqId === reqId) {
@@ -721,7 +740,9 @@ export function initMetaAi(cbs = {}) {
   const form = $('mai-composer');
   ta?.addEventListener('input', () => {
     ta.style.height = 'auto';
-    ta.style.height = `${Math.min(132, ta.scrollHeight)}px`;
+    const nextH = Math.min(132, ta.scrollHeight);
+    ta.style.height = `${nextH}px`;
+    ta.style.overflowY = ta.scrollHeight > 132 ? 'auto' : 'hidden';
   });
   ta?.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter' && !ev.shiftKey && !isTouchDevice() && getEnterIsSend()) {
@@ -736,6 +757,7 @@ export function initMetaAi(cbs = {}) {
     if (!val) return;
     ta.value = '';
     ta.style.height = 'auto';
+    ta.style.overflowY = 'hidden';
     sendPrompt(val);
   });
 }

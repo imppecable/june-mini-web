@@ -53,7 +53,20 @@ const WA_WEB_BASE_URL = 'https://web.whatsapp.com';
 const WA_WEB_NOISE_ASSERT_PREFIX = 'WA:CLIENT:ASSERT:v1';
 const WA_WEB_AUTH_TTL_MS = 25 * 60 * 1000;
 const WA_WEB_HTTP_TIMEOUT_MS = 20000;
-const WA_WEB_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+const WA_WEB_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
+const WA_WEB_BOOTSTRAP_HEADERS = Object.freeze({
+    'User-Agent': WA_WEB_USER_AGENT,
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Sec-Ch-Ua': '"Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="99"',
+    'Sec-Ch-Ua-Mobile': '?0',
+    'Sec-Ch-Ua-Platform': '"Windows"',
+    'Sec-Fetch-Dest': 'document',
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-Site': 'none',
+    'Sec-Fetch-User': '?1',
+    'Upgrade-Insecure-Requests': '1',
+});
 const META_AI_JID_ALIASES = Object.freeze([
     META_AI_FBID_JID,
     META_AI_PN_JID,
@@ -497,6 +510,7 @@ function getSocketState(sock) {
             replyIdToPromptId: new Map(), // firstReplyId -> promptMsgId
             stanzaMeta: new Map(), // stanzaId -> { targetId, edit, editTargetId, from, timestampS, seenAt }
             handledStanzaIds: new Set(), // stanzaIds delivered via upsert so fallback doesn't double-fire
+            sentBotPrompts: new Map(), // msgId -> { botJid, messageProto, extraEncAttrs, isImage, ts }
         };
         socketStates.set(sock, state);
     }
@@ -694,14 +708,84 @@ function attachMetaAiHook(sock) {
             // Never crash the socket stanza loop
         }
     });
-    // Invalidate cached 1@bot shared prekey bundle if server sends a retry receipt from a bot
+    // Invalidate cached 1@bot shared prekey bundle if server sends a retry receipt from a bot,
+    // and fulfill Signal retry receipts from our own primary phone / companion devices for @bot prompts
+    // (Baileys' generic relayMessage cannot resolve USync devices for @bot JIDs on device-0 retries).
     sock.ws.on('CB:receipt,type:retry', (node) => {
         try {
             const from = node?.attrs?.from || '';
             if (isMetaAiJid(from)) {
                 state.sharedPrekey = null;
                 debugLog(`invalidated cached 1@bot shared prekey bundle after retry receipt from ${from}`);
+                return;
             }
+            const msgId = node?.attrs?.id || '';
+            const recipient = node?.attrs?.recipient || '';
+            const saved = msgId ? state.sentBotPrompts?.get(msgId) : null;
+            if (!saved || !from || (recipient && !isMetaAiJid(recipient) && !recipient.endsWith('@bot'))) {
+                return;
+            }
+            const requesterJid = normalizeDeviceJid(node?.attrs?.participant || from);
+            const mePn = normalizeBareUserJid(sock.user?.id || sock.authState?.creds?.me?.id || '');
+            const meLid = normalizeBareUserJid(sock.user?.lid || sock.authState?.creds?.me?.lid || '');
+            const reqBare = normalizeBareUserJid(requesterJid);
+            if (!reqBare || (reqBare !== mePn && reqBare !== meLid)) {
+                return;
+            }
+            const retryNode = getChildNode(node, 'retry');
+            const retryCount = String(Number(retryNode?.attrs?.count) || 1);
+            const b = getBaileys();
+            const repo = sock.signalRepository;
+            if (!repo || typeof sock.sendNode !== 'function') return;
+
+            (async () => {
+                try {
+                    // Inject prekey bundle from retry receipt if present, otherwise force-refresh session
+                    let injected = false;
+                    if (typeof b.extractE2ESessionFromRetryReceipt === 'function') {
+                        const bundle = b.extractE2ESessionFromRetryReceipt(node);
+                        if (bundle) {
+                            await repo.injectE2ESession({ jid: requesterJid, session: bundle });
+                            injected = true;
+                        }
+                    }
+                    if (!injected && typeof sock.assertSessions === 'function') {
+                        await sock.assertSessions([requesterJid], true).catch(() => {});
+                    }
+                    const dsmMessage = wrapDeviceSentMessage(saved.messageProto, saved.botJid);
+                    const encodedDsm = b.encodeWAMessage(dsmMessage);
+                    const enc = await repo.encryptMessage({ jid: requesterJid, data: encodedDsm });
+                    const retryContent = [
+                        {
+                            tag: 'enc',
+                            attrs: { v: '2', type: enc.type, count: retryCount, ...(saved.extraEncAttrs || {}) },
+                            content: enc.ciphertext,
+                        },
+                    ];
+                    const account = sock.authState?.creds?.account;
+                    if (account && typeof b.encodeSignedDeviceIdentity === 'function') {
+                        retryContent.push({
+                            tag: 'device-identity',
+                            attrs: {},
+                            content: b.encodeSignedDeviceIdentity(account, true),
+                        });
+                    }
+                    await sock.sendNode({
+                        tag: 'message',
+                        attrs: {
+                            id: msgId,
+                            to: requesterJid,
+                            type: saved.isImage ? 'media' : 'text',
+                            device_fanout: 'false',
+                        },
+                        content: retryContent,
+                    });
+                    debugLog(`fulfilled own-device @bot retry receipt for ${msgId} -> ${requesterJid} (count=${retryCount})`);
+                }
+                catch (err) {
+                    debugLog(`failed own-device @bot retry resend for ${msgId} -> ${requesterJid}: ${err?.message || err}`);
+                }
+            })();
         }
         catch (_) { }
     });
@@ -1029,9 +1113,9 @@ async function buildOwnDeviceFanoutNodes(sock, { botJid, messageProto, extraEncA
             work(),
             new Promise((resolve) => {
                 timer = setTimeout(() => {
-                    debugLog('own-device fan-out timed out after 4000ms, continuing bot-only');
+                    debugLog('own-device fan-out timed out after 8000ms, continuing bot-only');
                     resolve({ nodes: [], jids: [], shouldIncludeDeviceIdentity: false });
-                }, 4000);
+                }, 8000);
             }),
         ]);
     }
@@ -1239,14 +1323,7 @@ async function authenticateWhatsAppWebNoise(sock, options = {}) {
         // Step 1: Bootstrap web.whatsapp.com to acquire LSD CSRF token, client_revision, and wa_ul cookie
         const pageRes = await fetchWithTimeout(fetchImpl, `${baseUrl}/`, {
             method: 'GET',
-            headers: {
-                'User-Agent': WA_WEB_USER_AGENT,
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                'Accept-Language': 'en-US,en;q=0.9',
-                'Sec-Fetch-Dest': 'document',
-                'Sec-Fetch-Mode': 'navigate',
-                'Sec-Fetch-Site': 'none',
-            },
+            headers: WA_WEB_BOOTSTRAP_HEADERS,
         }, timeoutMs);
         mergeResponseCookies(cookies, pageRes.headers);
         const html = await pageRes.text();
@@ -1487,8 +1564,11 @@ async function requestCanonicalNonceFromPrimary(sock, options = {}) {
             }
         };
         const onUpsert = ({ messages = [] } = {}) => {
+            const b = getBaileys();
             for (const msg of messages) {
-                const pdoResp = msg?.message?.protocolMessage?.peerDataOperationRequestResponseMessage;
+                const unwrapped = (typeof b.normalizeMessageContent === 'function' ? b.normalizeMessageContent(msg?.message) : null) || msg?.message;
+                const pdoResp = unwrapped?.protocolMessage?.peerDataOperationRequestResponseMessage
+                    || msg?.message?.protocolMessage?.peerDataOperationRequestResponseMessage;
                 const results = pdoResp?.peerDataOperationResult;
                 if (!Array.isArray(results))
                     continue;
@@ -1531,14 +1611,7 @@ async function exchangeCanonicalAuthToken(sock, { userId, deviceId, accessToken 
     // Step 1: Bootstrap web.whatsapp.com to acquire LSD CSRF token, client_revision, and wa_ul cookie
     const pageRes = await fetchWithTimeout(fetchFn, `${rootUrl}/`, {
         method: 'GET',
-        headers: {
-            'User-Agent': WA_WEB_USER_AGENT,
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
-            'Sec-Fetch-Dest': 'document',
-            'Sec-Fetch-Mode': 'navigate',
-            'Sec-Fetch-Site': 'none',
-        },
+        headers: WA_WEB_BOOTSTRAP_HEADERS,
     }, httpTimeout);
     mergeResponseCookies(cookies, pageRes.headers);
     const html = await pageRes.text();
@@ -2157,6 +2230,20 @@ async function sendViaBotFbid(sock, state, { botJid = META_AI_FBID_JID, msgId, m
         },
         content,
     };
+    if (state.sentBotPrompts) {
+        state.sentBotPrompts.set(msgId, {
+            botJid: targetBotJid,
+            messageProto,
+            extraEncAttrs,
+            isImage,
+            ts: Date.now(),
+        });
+        while (state.sentBotPrompts.size > 100) {
+            const oldestKey = state.sentBotPrompts.keys().next().value;
+            if (oldestKey === undefined) break;
+            state.sentBotPrompts.delete(oldestKey);
+        }
+    }
     preStorePromptSecret(sock, targetBotJid, msgId, messageProto, b);
     const ackPromise = waitForMessageAck(sock, msgId);
     await sock.sendNode(stanza);

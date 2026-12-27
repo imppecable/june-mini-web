@@ -3199,10 +3199,11 @@ function attachChatUI(app, deps) {
             );
             if (refresh && sock && typeof mod.listMetaAiThreads === 'function') {
                 try {
-                    const list = await withSoftTimeout(mod.listMetaAiThreads(sock, { transport: 'auto' }), 10000);
+                    const list = await withSoftTimeout(mod.listMetaAiThreads(sock, { transport: 'auto' }), 25000);
                     if (Array.isArray(list)) liveThreads = list.filter(Boolean);
                 } catch (err) {
                     canonicalError = err?.message || 'Could not sync Canonical threads';
+                    console.warn(`[meta-ai] Canonical thread sync failed: ${canonicalError}`);
                 }
             }
             const threads = buildMergedMetaAiThreads(liveThreads);
@@ -3368,6 +3369,9 @@ function attachChatUI(app, deps) {
             const finalThreadJid = result?.targetJid || explicitTarget || META_AI_MAIN_JID;
             const isIsolated = finalThreadJid !== META_AI_MAIN_JID;
             const resolvedName = result?.threadName || (isIsolated ? META_AI_DEFAULT_NAME : 'Main Meta AI');
+            if (result?.threadError) {
+                console.warn(`[meta-ai] Canonical thread fallback (${result.route || 'unknown'}): ${result.threadError}`);
+            }
 
             chatStore.upsertMetaAiThread?.({
                 jid: finalThreadJid,

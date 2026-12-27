@@ -2528,6 +2528,13 @@ test('13. Canonical Auth June Meta AI: threads CRUD, SSE live streaming, vision 
         assert.ok(html.includes('id="meta-ai-view"'), '/chat includes June Meta AI workspace');
         const jsRes = await fetch(`${base}/webchat-assets/js/metaAi.js`);
         assert.equal(jsRes.status, 200);
+        const metaAiJsText = await jsRes.text();
+        assert.ok(metaAiJsText.includes('fmtAiTime('), 'metaAi.js normalizes Unix seconds to ms for fmtTime()');
+        const iconsText = await (await fetch(`${base}/webchat-assets/js/icons.js`)).text();
+        const ringLine = iconsText.split('\n').find((l) => l.includes('metaAiRing:'));
+        assert.ok(ringLine && !ringLine.includes('url(#'), 'metaAiRing SVG avoids duplicate gradient IDs hidden on mobile');
+        const cssText = await (await fetch(`${base}/webchat-assets/css/components.css`)).text();
+        assert.equal(/var\(--(?:bg-chat|bg-panel|bubble-out|bubble-in|head-h)\)/.test(cssText), false, 'components.css uses real tokens.css variables');
 
         // Sync Canonical threads from WhatsApp
         const tList = await reqJson(base, '/api/meta-ai/threads?refresh=1', { cookie });
