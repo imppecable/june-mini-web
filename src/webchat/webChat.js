@@ -911,6 +911,26 @@ function attachChatUI(app, deps) {
         return '';
     }
 
+    function lookupMessageTs(chatJid, msgId) {
+        const id = String(msgId || '');
+        if (!id) return 0;
+        const related = getJidMap().related(chatJid);
+        if (store?.messages) {
+            for (const rj of related) {
+                const m = store.messages.get(rj)?.get(id);
+                if (m) {
+                    const t = msgTs(m);
+                    if (t > 0) return t;
+                }
+            }
+        }
+        for (const rj of related) {
+            const idx = chatStore.getIndexed?.(rj, id);
+            if (idx?.ts > 0) return idx.ts;
+        }
+        return 0;
+    }
+
     function findStoredChatForMsgId(msgId) {
         const id = String(msgId || '');
         if (!id) return null;
@@ -1027,21 +1047,26 @@ function attachChatUI(app, deps) {
         chatStore.setMsgMeta(canonChat, msgId, { reactions });
         const cleanEmoji = typeof emoji === 'string' ? emoji.trim() : '';
         if (cleanEmoji) {
-            const targetText = opts?.targetText || lookupMessageText(canonChat, msgId);
-            const senderName = fromMe
-                ? ''
-                : (pushClean ||
-                    chatDisplayName(normSender, null) ||
-                    (normSender && normSender !== 'unknown' ? String(normSender).split('@')[0].split(':')[0] : ''));
-            chatStore.setLastReaction?.(canonChat, {
-                emoji: cleanEmoji,
-                fromMe,
-                sender: normSender,
-                senderName,
-                msgId: String(msgId),
-                targetText,
-                ts: toTsMs(opts?.ts) || Date.now(),
-            });
+            // Only incoming reactions from others replace the chat list preview — matching
+            // real WhatsApp, where your own reactions never hijack a chat's preview or timestamp.
+            if (!fromMe) {
+                const rxTs = toTsMs(opts?.ts) || lookupMessageTs(canonChat, msgId) || (opts?.isLive ? Date.now() : 0);
+                if (rxTs > 0) {
+                    const targetText = opts?.targetText || lookupMessageText(canonChat, msgId);
+                    const senderName = pushClean ||
+                        chatDisplayName(normSender, null) ||
+                        (normSender && normSender !== 'unknown' ? String(normSender).split('@')[0].split(':')[0] : '');
+                    chatStore.setLastReaction?.(canonChat, {
+                        emoji: cleanEmoji,
+                        fromMe: false,
+                        sender: normSender,
+                        senderName,
+                        msgId: String(msgId),
+                        targetText,
+                        ts: rxTs,
+                    });
+                }
+            }
         } else {
             chatStore.clearLastReactionIfMatch?.(canonChat, msgId, normSender);
             if (sender && sender !== normSender) chatStore.clearLastReactionIfMatch?.(canonChat, msgId, sender);
@@ -3584,16 +3609,45 @@ function attachChatUI(app, deps) {
         return best;
     }
 
-    function formatReactionPreview(rx) {
+    const REACTION_MEDIA_PHRASES = [
+        { re: /^🩹\s*Sticker(?:\s+pack)?(?::\s*(.*))?$/iu, noun: 'a sticker' },
+        { re: /^(?:🖼️|📷)\s*Photo(?::\s*(.*))?$/iu, noun: 'a photo' },
+        { re: /^(?:🎬|🎥)\s*Video(?:\s+note)?(?::\s*(.*))?$/iu, noun: 'a video' },
+        { re: /^🎤\s*Voice\s+(?:message|note)(?::\s*(.*))?$/iu, noun: 'a voice message' },
+        { re: /^🎵\s*Audio(?::\s*(.*))?$/iu, noun: 'an audio' },
+        { re: /^(?:📄|📎)\s*Document(?::\s*(.*))?$/iu, noun: 'a document' },
+        { re: /^📍\s*(?:Live\s+)?[Ll]ocation(?::\s*(.*))?$/u, noun: 'a location' },
+        { re: /^👤\s*Contacts?(?::\s*(.*))?$/iu, noun: 'a contact' },
+        { re: /^📊\s*Poll(?::\s*(.*))?$/iu, noun: 'a poll' },
+        { re: /^📅\s*Event(?::\s*(.*))?$/iu, noun: 'an event' },
+        { re: /^①\s*(?:Photo|Video|Voice message|View once)(?::\s*(.*))?$/iu, noun: 'a message' },
+    ];
+
+    function formatReactionTarget(rawTarget) {
+        const clean = String(rawTarget || '').replace(/\s+/g, ' ').trim();
+        if (!clean) return 'a message';
+        for (const rule of REACTION_MEDIA_PHRASES) {
+            const m = clean.match(rule.re);
+            if (m) {
+                const caption = String(m[1] || '').trim();
+                return caption ? `"${caption.slice(0, 72)}"` : rule.noun;
+            }
+        }
+        return `"${clean.slice(0, 72)}"`;
+    }
+
+    function formatReactionPreview(rx, isGroup = false) {
         if (!rx?.emoji) return '';
-        const target = String(rx.targetText || '').replace(/\s+/g, ' ').trim();
-        const quoted = target ? `"${target.slice(0, 72)}"` : '';
+        const target = formatReactionTarget(rx.targetText);
         if (rx.fromMe) {
-            return quoted ? `You reacted ${rx.emoji} to: ${quoted}` : `You reacted ${rx.emoji} to a message`;
+            return `You reacted ${rx.emoji} to ${target}`;
+        }
+        if (!isGroup) {
+            return `Reacted ${rx.emoji} to ${target}`;
         }
         const who = cleanDisplayName(rx.senderName) ||
             (rx.sender ? (chatDisplayName(rx.sender, null) || String(rx.sender).split('@')[0].split(':')[0]) : 'Someone');
-        return quoted ? `${who} reacted ${rx.emoji} to: ${quoted}` : `${who} reacted ${rx.emoji} to a message`;
+        return `${who} reacted ${rx.emoji} to ${target}`;
     }
 
     app.get('/api/chats', requireAuth, (req, res) => {
@@ -3827,8 +3881,8 @@ function attachChatUI(app, deps) {
             }
             let lastMediaKind = c.lastMediaKind || null;
             let isReactionPreview = false;
-            if (rx?.emoji && ((rx.ts || 0) >= (lastTs || 0) || (c.lastMsgId && rx.msgId === c.lastMsgId))) {
-                preview = formatReactionPreview(rx);
+            if (rx?.emoji && !rx.fromMe && (rx.ts || 0) > (lastTs || 0)) {
+                preview = formatReactionPreview(rx, !!c.isGroup);
                 lastTs = Math.max(lastTs || 0, rx.ts || 0) || lastTs;
                 lastFromMe = false;
                 lastStatus = null;

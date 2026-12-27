@@ -723,7 +723,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             const ts = normTsMs(reaction.ts) || Date.now();
             const existingRow = getLastReactionStmt.get(jid);
             const existing = parseJson(existingRow?.last_reaction, null);
-            if (existing && (existing.ts || 0) > ts) return;
+            if (existing && !existing.fromMe && (existing.ts || 0) > ts) return;
             const payload = {
                 emoji: String(reaction.emoji).slice(0, 16),
                 fromMe: !!reaction.fromMe,

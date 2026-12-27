@@ -2177,6 +2177,55 @@ test('Direct-chat header presence (last seen + active web online), Contact About
         assert.equal(lastSent.opts.quoted.key.fromMe, false);
         assert.ok(String(lastSent.opts.quoted.key.id).startsWith('ABOUT-'));
         assert.equal(lastSent.opts.quoted.message.conversation, 'Omo');
+
+        // Reaction preview parity: own reaction never hijacks chat list preview/timestamp,
+        // and incoming sticker reaction formats cleanly as "Reacted 🙏 to a sticker" (no 🩹 emoji)
+        const hopeJid = '2348011223344@s.whatsapp.net';
+        const baseSec = Math.floor(Date.now() / 1000) - 3600;
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [
+                {
+                    key: { remoteJid: hopeJid, id: 'HOPE_STK_1', fromMe: false },
+                    pushName: 'Hope',
+                    messageTimestamp: baseSec - 600,
+                    message: { stickerMessage: { mimetype: 'image/webp' } },
+                },
+                {
+                    key: { remoteJid: hopeJid, id: 'HOPE_TXT_2', fromMe: true },
+                    messageTimestamp: baseSec,
+                    message: { conversation: 'Good night sweetheart' },
+                },
+            ],
+        });
+        // Even if a stale own reaction row was stored in SQLite (pre-fix state), /api/chats must ignore it
+        inst.chatStore.setLastReaction(hopeJid, {
+            emoji: '🙏',
+            fromMe: true,
+            sender: 'me',
+            msgId: 'HOPE_STK_1',
+            targetText: '🩹 Sticker',
+            ts: (baseSec + 1800) * 1000,
+        });
+        const chatsOwnRx = await reqJson(base, '/api/chats', { cookie });
+        const hopeRow1 = chatsOwnRx.json.chats.find((c) => c.jid === hopeJid);
+        assert.ok(hopeRow1, 'Hope chat present in /api/chats');
+        assert.equal(hopeRow1.preview, 'Good night sweetheart', 'Own reaction never overwrites newer chat preview');
+        assert.equal(hopeRow1.lastTs, baseSec * 1000, 'Own reaction never bumps chat timestamp');
+
+        // Incoming reaction from Hope on a sticker uses clean natural phrasing without 🩹
+        sock.ev.emit('messages.reaction', [{
+            key: { remoteJid: hopeJid, id: 'HOPE_STK_1', fromMe: false },
+            reaction: {
+                text: '🙏',
+                key: { remoteJid: hopeJid, fromMe: false, id: 'RX_HOPE_1' },
+                senderTimestampMs: (baseSec + 120) * 1000,
+            },
+            pushName: 'Hope',
+        }]);
+        const chatsInRx = await reqJson(base, '/api/chats', { cookie });
+        const hopeRow2 = chatsInRx.json.chats.find((c) => c.jid === hopeJid);
+        assert.equal(hopeRow2.preview, 'Reacted 🙏 to a sticker', 'Incoming sticker reaction uses clean WhatsApp phrasing without 🩹');
     } finally {
         await srv.stop().catch(() => {});
         fs.rmSync(dataDir, { recursive: true, force: true });

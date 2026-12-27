@@ -12,6 +12,8 @@
   --bg-composer: #202c33;
   --bg-composer-pill: #2a3942;
   --bg-elevated: #233138;
+  --bg-about-pill: #263137;
+  --border-about-pill: rgba(255, 255, 255, 0.09);
   --bg-bubble-me: #005c4b;
   --bg-bubble-them: #202c33;
   --bg-quote-me: rgba(0, 0, 0, 0.22);
@@ -56,6 +58,8 @@
   --bg-composer: #f0f2f5;
   --bg-composer-pill: #ffffff;
   --bg-elevated: #ffffff;
+  --bg-about-pill: #ffffff;
+  --border-about-pill: rgba(17, 27, 33, 0.1);
   --bg-bubble-me: #d9fdd3;
   --bg-bubble-them: #ffffff;
   --bg-quote-me: rgba(17, 27, 33, 0.06);

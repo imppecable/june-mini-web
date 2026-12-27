@@ -347,27 +347,29 @@
   flex: none;
 }
 
-/* WhatsApp Web floating About thought-bubble pill directly under contact avatar */
+/* WhatsApp floating About thought-bubble pill directly under contact avatar */
 .chat-about-pill {
   position: absolute;
-  top: calc(100% + 12px);
-  left: -4px;
-  max-width: min(210px, 58vw);
-  min-width: 36px;
-  padding: 4px 11px;
+  top: calc(100% + 9px);
+  left: -6px;
+  min-width: 112px;
+  max-width: min(225px, 64vw);
+  padding: 7px 20px;
   border-radius: 999px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
+  background: var(--bg-about-pill, #263137);
+  border: 1px solid var(--border-about-pill, rgba(255, 255, 255, 0.09));
   color: var(--text-primary);
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 450;
-  line-height: 1.3;
+  line-height: 1.25;
   display: inline-flex;
   align-items: center;
-  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.34);
+  justify-content: center;
+  text-align: center;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.42);
   cursor: pointer;
   z-index: 7;
-  transition: transform 0.12s ease, background-color 0.12s ease;
+  transition: transform 0.12s ease, filter 0.12s ease;
 }
 
 .chat-about-text {
@@ -378,26 +380,41 @@
   text-overflow: ellipsis;
 }
 
+/* Merged semicircular cloud lobe fused seamlessly into top edge of the pill */
 .chat-about-pill::before {
   content: '';
   position: absolute;
-  top: -7px;
-  left: 20px;
-  width: 5px;
-  height: 5px;
+  top: -6px;
+  left: 16px;
+  width: 20px;
+  height: 10px;
+  border-radius: 50% 50% 0 0 / 100% 100% 0 0;
+  background: var(--bg-about-pill, #263137);
+  border: 1px solid var(--border-about-pill, rgba(255, 255, 255, 0.09));
+  border-bottom: 0;
+  pointer-events: none;
+}
+
+/* Tiny solid upper thought dot kissing the lower edge of the avatar */
+.chat-about-pill::after {
+  content: '';
+  position: absolute;
+  top: -12px;
+  left: 25px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  background: var(--bg-about-pill, #263137);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
   pointer-events: none;
 }
 
 .chat-about-pill:hover {
-  background: var(--bg-active);
+  filter: brightness(1.08);
 }
 
 .chat-about-pill:active {
-  transform: scale(0.96);
+  transform: scale(0.97);
 }
 
 .chat-about-pill[hidden] {
@@ -405,7 +422,7 @@
 }
 
 #chat-view.has-pinned .chat-about-pill {
-  top: calc(100% + 52px);
+  top: calc(100% + 50px);
 }
 
 .head-info {
@@ -595,6 +612,42 @@
   .back-btn {
     display: flex;
     margin-left: -4px;
+  }
+
+  #chat-head {
+    padding: 0 8px 0 6px;
+    gap: 4px;
+  }
+
+  .head-profile {
+    gap: 9px;
+    padding: 4px 2px;
+    margin-left: 0;
+  }
+
+  .head-sub {
+    font-size: 0.72rem;
+  }
+
+  .head-actions {
+    gap: 0;
+  }
+
+  .head-actions .icon-btn {
+    width: 34px;
+    height: 34px;
+  }
+
+  .chat-about-pill {
+    left: -26px;
+  }
+
+  .chat-about-pill::before {
+    left: 26px;
+  }
+
+  .chat-about-pill::after {
+    left: 36px;
   }
 
   .messages-scroll {
