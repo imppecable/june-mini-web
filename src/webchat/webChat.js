@@ -9826,7 +9826,16 @@ function attachChatUI(app, deps) {
             } else if (call.status === 'offer' || call.status === 'ringing') {
                 chatStore.recordCall(callId, peerJid, dir, 'ringing', video, ts, false);
             }
-            emitEvent('calls', { jid: peerJid });
+            const callNotify = (!finalOutcome && !outgoing && (call.status === 'offer' || call.status === 'ringing'))
+                ? {
+                    id: String(callId || ''),
+                    jid: peerJid,
+                    name: chatDisplayName(peerJid) || formatPhonePretty(digits(peerJid)) || peerJid.split('@')[0],
+                    isVideo: !!video,
+                    incoming: true,
+                }
+                : null;
+            emitEvent('calls', callNotify ? { jid: peerJid, notify: callNotify } : { jid: peerJid });
 
             if (peerJid.endsWith('@lid')) {
                 Promise.resolve(getJidMap().enrich?.(peerJid, getSock())).catch(() => {});
@@ -10141,7 +10150,40 @@ function attachChatUI(app, deps) {
             if (canon && msg.key.id) rememberPollCreation(canon, msg, inner);
             if (!silent) {
                 if (rawJid === 'status@broadcast') emitEvent('updates', {});
-                else if (canon) emitEvent('message', { jid: canon });
+                else if (canon) {
+                    const isChannel = rawJid.endsWith('@newsletter') || canon.endsWith('@newsletter');
+                    const isGroup = canon.endsWith('@g.us');
+                    const isStub = !msg.message && msg.messageStubType != null;
+                    const fromMe = isStub ? false : !!msg.key?.fromMe;
+                    const mTs = msgTs(msg) || Date.now();
+                    const isFresh = (Date.now() - mTs) < 120000;
+                    let notify = null;
+                    if (!fromMe && !isStub && !callInfo && !isChannel && !rawJid.endsWith('@broadcast') && isFresh) {
+                        const preview = String(messageText(msg, textOpts) || '').slice(0, 120);
+                        if (preview && !isSystemNoticeText(preview)) {
+                            const aliases = Array.from(new Set([canon, rawJid, ...getJidMap().related(canon)].filter(Boolean)));
+                            const muted = (chatStore.getChatMuteEnd?.(aliases) || 0) > Date.now();
+                            const archived = aliases.some((j) => chatStore.isArchived(j));
+                            const name = chatDisplayName(canon, msg) || formatPhonePretty(digits(canon)) || canon.split('@')[0];
+                            const sender = isGroup
+                                ? (formatGroupPreviewSender(msg.key?.participant || msg.key?.participantAlt || msg.participant, msg.pushName) || null)
+                                : null;
+                            notify = {
+                                id: msg.key?.id ? String(msg.key.id) : '',
+                                jid: canon,
+                                isGroup,
+                                isChannel: false,
+                                name,
+                                sender,
+                                preview,
+                                muted,
+                                archived,
+                                ts: mTs,
+                            };
+                        }
+                    }
+                    emitEvent('message', notify ? { jid: canon, notify } : { jid: canon });
+                }
             }
         } catch (_) {}
     }

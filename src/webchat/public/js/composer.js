@@ -218,8 +218,10 @@ function bindComposerInput() {
     syncSendOrMicButton();
 
     let pend = null;
+    let wasEdit = false;
     try {
       if (state.editing) {
+        wasEdit = true;
         const id = state.editing.id;
         state.editing = null;
         updateReplyBar();
@@ -255,7 +257,7 @@ function bindComposerInput() {
           throw err;
         }
       }
-      callbacks.onAfterSend();
+      callbacks.onAfterSend({ edited: wasEdit });
     } catch (err) {
       if (pend) state.pending = state.pending.filter((p) => p !== pend);
       callbacks.onRenderMessages(false);

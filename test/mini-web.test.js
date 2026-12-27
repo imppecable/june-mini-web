@@ -3826,6 +3826,229 @@ test('18. Subscribed empty Channels (xwa2_newsletter_subscribed) + Channel Statu
     }
 });
 
+test('19. Live SSE Notification Metadata (incoming messages, muted/archived, groups, own/stale suppression & incoming calls)', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-notif-'));
+    const mock = createMockSocketFactory();
+    const phone = '2348099887766';
+    const dmJid = '2348011223344@s.whatsapp.net';
+    const grpJid = '120363998877665544@g.us';
+    const senderJid = '2348055667788@s.whatsapp.net';
+
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        socketFactory: mock.factory,
+        silent: true,
+        bootSaved: false,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    let sseController = null;
+    try {
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'notif-pass-123' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+
+        // Verify notifications.js asset is served with ?v= import stamping
+        const assetRes = await fetch(`${base}/webchat-assets/js/notifications.js?v=testv1`, {
+            headers: { cookie },
+        });
+        assert.equal(assetRes.status, 200);
+        const assetText = await assetRes.text();
+        assert.ok(assetText.includes("from './state.js?v=testv1'"), 'notifications.js ES import is cache-busted');
+
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
+        sock.authState.creds.me = sock.user;
+        sock.authState.creds.registered = true;
+        sock.chatModify = async () => {};
+        sock.ev.emit('connection.update', { connection: 'open' });
+
+        // Open real SSE stream on /api/events and capture parsed events
+        const events = [];
+        sseController = new AbortController();
+        const sseRes = await fetch(`${base}/api/events`, {
+            headers: { cookie, accept: 'text/event-stream' },
+            signal: sseController.signal,
+        });
+        assert.equal(sseRes.status, 200);
+
+        const reader = sseRes.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        let connected = false;
+        const pump = (async () => {
+            try {
+                while (true) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    connected = true;
+                    buf += decoder.decode(value, { stream: true });
+                    let sep;
+                    while ((sep = buf.indexOf('\n\n')) !== -1) {
+                        const frame = buf.slice(0, sep);
+                        buf = buf.slice(sep + 2);
+                        let eventName = 'message';
+                        let dataStr = '';
+                        for (const line of frame.split('\n')) {
+                            if (line.startsWith('event:')) eventName = line.slice(6).trim();
+                            else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+                        }
+                        if (dataStr) {
+                            try { events.push({ event: eventName, data: JSON.parse(dataStr) }); } catch (_) {}
+                        }
+                    }
+                }
+            } catch (_) {}
+        })();
+
+        const waitForEvent = async (pred, timeoutMs = 3000) => {
+            const deadline = Date.now() + timeoutMs;
+            while (Date.now() < deadline) {
+                const found = events.find(pred);
+                if (found) return found;
+                await new Promise((r) => setTimeout(r, 25));
+            }
+            return null;
+        };
+
+        // Wait for initial `retry: 3000` chunk confirming SSE client registration
+        const deadline = Date.now() + 2000;
+        while (!connected && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.ok(connected, 'SSE stream connected and received retry directive');
+
+        const nowSec = Math.floor(Date.now() / 1000);
+
+        // 1) Fresh incoming DM -> emits notify metadata
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { remoteJid: dmJid, id: 'NOTIF_DM_1', fromMe: false },
+                pushName: 'Tunde',
+                messageTimestamp: nowSec,
+                message: { conversation: 'Hey! Are you around?' },
+            }],
+        });
+        const dmEv = await waitForEvent((e) => e.event === 'message' && e.data?.notify?.id === 'NOTIF_DM_1');
+        assert.ok(dmEv, 'Live incoming DM emits SSE notify payload');
+        assert.equal(dmEv.data.notify.jid, dmJid);
+        assert.equal(dmEv.data.notify.isGroup, false);
+        assert.equal(dmEv.data.notify.name, 'Tunde');
+        assert.equal(dmEv.data.notify.preview, 'Hey! Are you around?');
+        assert.equal(dmEv.data.notify.muted, false);
+        assert.equal(dmEv.data.notify.archived, false);
+
+        // 2) Own outgoing message & stale (>2 min old) message -> NO notify payload
+        const beforeOwnCount = events.filter((e) => e.event === 'message').length;
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [
+                {
+                    key: { remoteJid: dmJid, id: 'NOTIF_OWN_1', fromMe: true },
+                    messageTimestamp: nowSec,
+                    message: { conversation: 'Yes I am!' },
+                },
+                {
+                    key: { remoteJid: dmJid, id: 'NOTIF_STALE_1', fromMe: false },
+                    pushName: 'Tunde',
+                    messageTimestamp: nowSec - 600,
+                    message: { conversation: 'Old synced message' },
+                },
+            ],
+        });
+        await waitForEvent(() => events.filter((e) => e.event === 'message').length >= beforeOwnCount + 2);
+        const ownOrStaleNotify = events.find((e) => e.event === 'message' && (e.data?.notify?.id === 'NOTIF_OWN_1' || e.data?.notify?.id === 'NOTIF_STALE_1'));
+        assert.equal(ownOrStaleNotify, undefined, 'Own messages and stale (>2m) messages never trigger notify');
+
+        // 3) Mute the DM -> next incoming message sets notify.muted = true
+        const muteRes = await reqJson(base, '/api/chat/mute', {
+            method: 'POST',
+            cookie,
+            body: { jid: dmJid, durationSec: 3600 },
+        });
+        assert.equal(muteRes.status, 200);
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { remoteJid: dmJid, id: 'NOTIF_MUTED_1', fromMe: false },
+                pushName: 'Tunde',
+                messageTimestamp: nowSec,
+                message: { conversation: 'Muted ping' },
+            }],
+        });
+        const mutedEv = await waitForEvent((e) => e.event === 'message' && e.data?.notify?.id === 'NOTIF_MUTED_1');
+        assert.ok(mutedEv);
+        assert.equal(mutedEv.data.notify.muted, true, 'Muted chat carries muted: true so client silences sound & popup');
+
+        // 4) Archive the DM -> next incoming message sets notify.archived = true
+        const archRes = await reqJson(base, '/api/chat/action', {
+            method: 'POST',
+            cookie,
+            body: { jid: dmJid, action: 'archive' },
+        });
+        assert.equal(archRes.status, 200);
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { remoteJid: dmJid, id: 'NOTIF_ARCH_1', fromMe: false },
+                pushName: 'Tunde',
+                messageTimestamp: nowSec,
+                message: { conversation: 'Archived ping' },
+            }],
+        });
+        const archEv = await waitForEvent((e) => e.event === 'message' && e.data?.notify?.id === 'NOTIF_ARCH_1');
+        assert.ok(archEv);
+        assert.equal(archEv.data.notify.archived, true, 'Archived chat carries archived: true');
+
+        // 5) Incoming group message includes isGroup: true and sender label
+        sock.ev.emit('groups.upsert', [{ id: grpJid, subject: 'June Builders' }]);
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { remoteJid: grpJid, participant: senderJid, id: 'NOTIF_GRP_1', fromMe: false },
+                pushName: 'Ada',
+                messageTimestamp: nowSec,
+                message: { conversation: 'Build is green!' },
+            }],
+        });
+        const grpEv = await waitForEvent((e) => e.event === 'message' && e.data?.notify?.id === 'NOTIF_GRP_1');
+        assert.ok(grpEv);
+        assert.equal(grpEv.data.notify.isGroup, true);
+        assert.equal(grpEv.data.notify.name, 'June Builders');
+        assert.ok(grpEv.data.notify.sender, 'Group notification carries sender name');
+        assert.equal(grpEv.data.notify.preview, 'Build is green!');
+
+        // 6) Incoming ringing video call -> emits calls event with notify.incoming = true
+        sock.ev.emit('call', [{
+            id: 'CALL_NOTIF_1',
+            from: dmJid,
+            status: 'offer',
+            isVideo: true,
+            isGroup: false,
+            date: new Date(),
+        }]);
+        const callEv = await waitForEvent((e) => e.event === 'calls' && e.data?.notify?.id === 'CALL_NOTIF_1');
+        assert.ok(callEv, 'Incoming ringing call emits calls notify payload');
+        assert.equal(callEv.data.notify.incoming, true);
+        assert.equal(callEv.data.notify.isVideo, true);
+        assert.equal(callEv.data.notify.jid, dmJid);
+
+        sseController.abort();
+        await pump.catch(() => {});
+    } finally {
+        try { sseController?.abort(); } catch (_) {}
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

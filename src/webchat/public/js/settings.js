@@ -14,6 +14,7 @@ import {
   getNotifPrefs,
   setNotifPrefs,
 } from './state.js';
+import { playIncomingSound, playOutgoingSound } from './notifications.js';
 
 const ABOUT_PRESETS = [
   'Available',
@@ -233,26 +234,6 @@ async function fetchMyProfile(force = false) {
     renderAvatarInto($('settings-hero-avatar'), 96);
     if (currentSection === 'profile') renderProfileSection();
     if (currentSection === 'account') renderAccountSection();
-  } catch (_) {}
-}
-
-function playTestChime() {
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(660, ctx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.09);
-    gain.gain.setValueAtTime(0.08, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.22);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.23);
-    setTimeout(() => { try { ctx.close(); } catch (_) {} }, 350);
   } catch (_) {}
 }
 
@@ -782,7 +763,8 @@ function renderNotificationsSection() {
   addToggle('messages', 'Message notifications', 'Show alerts for incoming direct messages');
   addToggle('groups', 'Group notifications', 'Show alerts for incoming group messages');
   addToggle('calls', 'Call alerts', 'Show incoming voice and video call alerts');
-  addToggle('sounds', 'Notification sounds', 'Play a subtle chime for incoming messages', () => playTestChime());
+  addToggle('sounds', 'Notification sounds', 'Play a subtle chime for incoming messages', () => playIncomingSound({ force: true }));
+  addToggle('outgoingSounds', 'Outgoing sounds', 'Play a subtle sound when you send a message', () => playOutgoingSound({ force: true }));
   addToggle('preview', 'Show message preview', 'Display message text inside notifications');
 }
 

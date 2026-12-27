@@ -916,8 +916,22 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         if (!chatJid) return;
         const val = muteEndTime && Number(muteEndTime) > 0 ? Number(muteEndTime) : 0;
         try {
-            db.prepare('UPDATE webchat_chats SET mute_end_time = ? WHERE chat_jid = ?').run(val, String(chatJid));
+            db.prepare('UPDATE webchat_chats SET mute_end = ? WHERE chat_jid = ?').run(val, String(chatJid));
         } catch (_) {}
+    }
+
+    function getChatMuteEnd(chatJids) {
+        const list = Array.isArray(chatJids) ? chatJids : [chatJids];
+        let maxEnd = 0;
+        for (const j of list) {
+            if (!j) continue;
+            try {
+                const row = db.prepare('SELECT mute_end FROM webchat_chats WHERE chat_jid = ?').get(String(j));
+                const v = Number(row?.mute_end || 0);
+                if (v > maxEnd) maxEnd = v;
+            } catch (_) {}
+        }
+        return maxEnd;
     }
 
     function chatCount() {
@@ -2006,6 +2020,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         purgeChat,
         clearChatMessages,
         setChatMute,
+        getChatMuteEnd,
         chatCount,
         clearSyncedUnread,
         lastIncomingName,

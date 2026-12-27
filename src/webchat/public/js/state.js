@@ -161,6 +161,7 @@ const DEFAULT_NOTIF_PREFS = {
   groups: true,
   calls: true,
   sounds: true,
+  outgoingSounds: true,
   preview: true,
 };
 

@@ -11,6 +11,7 @@ import { initModals, openForwardModal, openInfoModal, openStatusViewer, closeNew
 import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
 import { initSettings, openSettings, handleSettingsBack, isSettingsOpen } from './settings.js';
 import { initMetaAi, closeMetaAi, isMetaAiOpen, handleMetaAiProgress, handleMetaAiDone, handleMetaAiError, handleMetaAiSync } from './metaAi.js';
+import { initNotifications, handleIncomingMessageNotification, handleIncomingCallNotification, playOutgoingSound } from './notifications.js';
 
 hydrateIcons(document);
 syncThemeIcons();
@@ -498,8 +499,16 @@ initMessages({
 });
 
 initComposer({
-  onAfterSend: () => { loadMessages(true); loadChats(); },
+  onAfterSend: (opts) => {
+    if (!opts?.edited) playOutgoingSound();
+    loadMessages(true);
+    loadChats();
+  },
   onRenderMessages: renderMessages,
+});
+
+initNotifications({
+  onOpenChat: openChat,
 });
 
 initModals({
@@ -555,6 +564,9 @@ const sse = createEventStream({
       applyLiveChatStatus(payload.jid, su.id, su.status);
       applyLiveStatusUpdate(payload.jid, su.id, su.status);
     }
+    if (payload?.notify) {
+      handleIncomingMessageNotification(payload.notify);
+    }
     scheduleChatsRefresh();
     if (payload?.jid === 'status@broadcast' || String(payload?.jid || '').endsWith('@newsletter')) {
       scheduleUpdatesRefresh();
@@ -579,7 +591,10 @@ const sse = createEventStream({
       }
     }
   },
-  calls: () => loadCalls(),
+  calls: (payload) => {
+    if (payload?.notify) handleIncomingCallNotification(payload.notify);
+    loadCalls();
+  },
   updates: () => scheduleUpdatesRefresh(),
   status: () => loadStatus(),
   meta_ai_progress: (payload) => handleMetaAiProgress(payload),
