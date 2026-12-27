@@ -493,8 +493,8 @@ export async function sendTestNotification() {
   }
   const res = await showSystemNotification({
     title: 'June Chat',
-    body: "Test notification — alerts and sounds are working!",
-    tag: `june-test-${Date.now()}`,
+    body: 'This is a test notification.',
+    tag: 'june-test',
     shouldSound: wantSound,
     forceSystemSound: true,
   });
