@@ -54,7 +54,6 @@ export function updateComposerState() {
   const selMode = !!state.selectMode;
   $('send-form').hidden = selMode || suspended || restricted || readOnly || blocked || !!state.rec;
   $('admin-only-bar').hidden = selMode || !restricted;
-  $('readonly-bar').hidden = selMode || !readOnly;
   const suspendedBar = $('suspended-bar');
   if (suspendedBar) suspendedBar.hidden = selMode || !suspended;
   const blockedBar = $('blocked-bar');
