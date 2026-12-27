@@ -5289,22 +5289,6 @@ function attachChatUI(app, deps) {
     app.get('/api/updates', requireAuth, async (req, res) => {
         const since = Date.now() - STATUS_WINDOW_MS;
         const statusMap = buildActiveStatusMap(since);
-        const statuses = Array.from(statusMap.values())
-            .map((p) => ({
-                sender: p.sender,
-                name: statusNameFor(p.sender, p.pushName),
-                count: p.count,
-                lastTs: p.lastTs,
-                unread: p.unread,
-                fromMe: isOwnCallJid(p.sender),
-            }))
-            .sort((a, b) => {
-                if (a.fromMe !== b.fromMe) return a.fromMe ? -1 : 1;
-                const aUnread = (a.unread || 0) > 0 ? 1 : 0;
-                const bUnread = (b.unread || 0) > 0 ? 1 : 0;
-                if (aUnread !== bUnread) return bUnread - aUnread;
-                return (b.lastTs || 0) - (a.lastTs || 0);
-            });
         // Discover subscribed/owned/admin channels (e.g. brand-new channels with no posts yet like "Test 400").
         // On the very first load, await up to 2.5s so missing channels appear immediately; afterwards refresh in background.
         if (!subscribedChannelsSyncedAt) {
@@ -5350,6 +5334,36 @@ function attachChatUI(app, deps) {
                 statusUnread,
                 lastStatusTs,
             };
+        });
+
+        // Include active 24h Channel Statuses right alongside normal contact statuses in the Status strip
+        // (sorted identically: My status -> unviewed newest-first -> viewed newest-first).
+        const statuses = [
+            ...Array.from(statusMap.values()).map((p) => ({
+                sender: p.sender,
+                name: statusNameFor(p.sender, p.pushName),
+                count: p.count,
+                lastTs: p.lastTs,
+                unread: p.unread,
+                fromMe: isOwnCallJid(p.sender),
+            })),
+            ...channels
+                .filter((ch) => (ch.statusCount || 0) > 0)
+                .map((ch) => ({
+                    sender: ch.jid,
+                    name: ch.name,
+                    count: ch.statusCount,
+                    lastTs: ch.lastStatusTs,
+                    unread: ch.statusUnread,
+                    fromMe: false,
+                    isChannelStatus: true,
+                })),
+        ].sort((a, b) => {
+            if (a.fromMe !== b.fromMe) return a.fromMe ? -1 : 1;
+            const aUnread = (a.unread || 0) > 0 ? 1 : 0;
+            const bUnread = (b.unread || 0) > 0 ? 1 : 0;
+            if (aUnread !== bUnread) return bUnread - aUnread;
+            return (b.lastTs || 0) - (a.lastTs || 0);
         });
         res.json({ ok: true, statuses, channels });
     });

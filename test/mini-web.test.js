@@ -3641,7 +3641,21 @@ test('18. Subscribed empty Channels (xwa2_newsletter_subscribed) + Channel Statu
             }],
         });
 
-        // 1) GET /api/updates MUST list Test 400 (even with 0 feed messages!) BEFORE older Test401, with green ring!
+        // Seed a normal contact status too so we verify Channel Statuses appear alongside normal statuses
+        // in /api/updates.statuses and follow the exact same unviewed-first ordering!
+        const contactJid = '2348099988776@s.whatsapp.net';
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { id: 'NORM_ST_1', remoteJid: 'status@broadcast', fromMe: false, participant: contactJid },
+                message: { conversation: 'Normal friend status' },
+                messageTimestamp: nowS - 3600,
+                pushName: 'Friend',
+            }],
+        });
+
+        // 1) GET /api/updates MUST list Test 400 (even with 0 feed messages!) BEFORE older Test401, with green ring,
+        //    AND include Test 400's active Channel Status right inside statuses[] alongside normal contact statuses!
         const upd1 = await reqJson(base, '/api/updates', { cookie });
         assert.equal(upd1.status, 200);
         const chans = upd1.json.channels || [];
@@ -3655,6 +3669,17 @@ test('18. Subscribed empty Channels (xwa2_newsletter_subscribed) + Channel Statu
         assert.equal(c400.statusCount, 1, 'Test 400 has 1 active channel status');
         assert.equal(c400.statusUnread, 1, 'Test 400 has 1 unviewed channel status (green ring!)');
         assert.ok(chans.indexOf(c400) < chans.indexOf(c401), 'Test 400 (Tuesday) sorts ahead of Test401 (Monday)');
+
+        const sts1 = upd1.json.statuses || [];
+        const chStEntry1 = sts1.find((s) => s.sender === test400Jid);
+        const normStEntry1 = sts1.find((s) => s.sender === contactJid);
+        assert.ok(chStEntry1, 'Active Channel Status appears in /api/updates statuses[] alongside normal statuses');
+        assert.equal(chStEntry1.isChannelStatus, true);
+        assert.equal(chStEntry1.name, 'Test 400');
+        assert.equal(chStEntry1.count, 1);
+        assert.equal(chStEntry1.unread, 1);
+        assert.ok(normStEntry1, 'Normal contact status is also present in statuses[]');
+        assert.ok(sts1.indexOf(chStEntry1) < sts1.indexOf(normStEntry1), 'Newer unviewed Channel Status sorts ahead of older unviewed contact status');
 
         // 2) Live newsletter.status event adds a second active channel status slide + sends Step 0 delivery ack
         sentNodes.length = 0;
@@ -3765,6 +3790,11 @@ test('18. Subscribed empty Channels (xwa2_newsletter_subscribed) + Channel Statu
         const c400After = (upd2.json.channels || []).find((c) => c.jid === test400Jid);
         assert.equal(c400After.statusCount, 2);
         assert.equal(c400After.statusUnread, 0, 'Channel status green ring clears after viewing');
+        const sts2 = upd2.json.statuses || [];
+        const chStEntry2 = sts2.find((s) => s.sender === test400Jid);
+        const normStEntry2 = sts2.find((s) => s.sender === contactJid);
+        assert.equal(chStEntry2?.unread, 0, 'Channel status entry in statuses[] also clears to 0 unread');
+        assert.ok(sts2.indexOf(normStEntry2) < sts2.indexOf(chStEntry2), 'Viewed Channel Status automatically moves behind unviewed contact status');
 
         // 6) Incoming read-self receipt from WhatsApp Web / Primary Phone clears a new channel status green ring too
         sock.ev.emit('newsletter.status', {

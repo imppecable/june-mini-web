@@ -85,12 +85,22 @@ async function loadStatus() {
   } catch (_) {}
 }
 
+function currentHeadStatusState() {
+  if (!state.currentJid || state.currentIsGroup) return { hasStatus: false, viewed: false, isChannelStatus: false };
+  if (state.currentJid.endsWith('@newsletter')) {
+    const ch = (state.updates?.channels || []).find((c) => c.jid === state.currentJid);
+    const hasStatus = (Number(ch?.statusCount) || 0) > 0;
+    return { hasStatus, viewed: hasStatus && (Number(ch?.statusUnread) || 0) === 0, isChannelStatus: true };
+  }
+  const chatSummary = state.chats.find((c) => c.jid === state.currentJid);
+  const hasStatus = !!chatSummary?.hasStatus;
+  return { hasStatus, viewed: hasStatus && !!chatSummary?.statusViewed, isChannelStatus: false };
+}
+
 function syncHeadStatusRing() {
   const av = $('head-avatar')?.querySelector('.avatar');
   if (!av || !state.currentJid) return;
-  const chatSummary = state.chats.find((c) => c.jid === state.currentJid);
-  const hasStatus = !state.currentIsGroup && !!chatSummary?.hasStatus;
-  const viewed = hasStatus && !!chatSummary?.statusViewed;
+  const { hasStatus, viewed } = currentHeadStatusState();
   av.classList.toggle('has-status', hasStatus);
   av.classList.toggle('status-viewed', viewed);
   if (hasStatus) {
@@ -169,10 +179,10 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
   avWrap.textContent = '';
   const headAv = createAvatar(jid, state.currentName, 'sm');
   headAv.addEventListener('click', (ev) => {
-    const summary = state.chats.find((c) => c.jid === state.currentJid);
-    if (!state.currentIsGroup && summary?.hasStatus) {
+    const st = currentHeadStatusState();
+    if (st.hasStatus) {
       ev.stopPropagation();
-      openStatusViewer({ sender: state.currentJid, name: state.currentName });
+      openStatusViewer({ sender: state.currentJid, name: state.currentName, isChannelStatus: st.isChannelStatus });
     }
   });
   avWrap.appendChild(headAv);
@@ -494,8 +504,8 @@ initComposer({
 
 initModals({
   onOpenChat: openChat,
-  onStatusPosted: () => { loadUpdates(); loadChats(); },
-  onStatusViewed: () => { loadUpdates(); loadChats(true); },
+  onStatusPosted: () => { loadUpdates().then(syncHeadStatusRing); loadChats(); },
+  onStatusViewed: () => { loadUpdates().then(syncHeadStatusRing); loadChats(true); },
 });
 
 initChatInfo({
