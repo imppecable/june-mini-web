@@ -130,7 +130,7 @@
             <span id="settings-about-bubble-text" class="settings-about-bubble-text">What's happening?</span>
           </button>
           <button id="settings-hero-avatar" class="settings-hero-avatar" type="button" title="Open profile" aria-label="Open profile"></button>
-          <button id="settings-hero-identity" class="settings-hero-identity" type="button" title="Edit profile & username">
+          <button id="settings-hero-identity" class="settings-hero-identity" type="button" title="Switch or add WhatsApp account">
             <span class="settings-hero-name-row">
               <span id="settings-hero-name" class="settings-hero-name"></span>
               <span class="settings-hero-chevron" data-icon="chevronDown"></span>
@@ -812,6 +812,70 @@
     <div class="about-edit-actions">
       <button id="about-edit-cancel" class="btn-secondary" type="button">Cancel</button>
       <button id="about-edit-save" class="btn-primary" type="button">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- Account Switcher & Add WhatsApp Account Bottom Sheet -->
+<div id="account-switcher-modal" class="modal acct-sheet-backdrop" hidden>
+  <div class="acct-sheet" role="dialog" aria-modal="true" aria-label="Switch or add WhatsApp account">
+    <div class="acct-sheet-handle" aria-hidden="true"></div>
+
+    <!-- View 1: Signed-in accounts + Add WhatsApp account -->
+    <div id="acct-list-view">
+      <div class="acct-card">
+        <div id="acct-list" class="acct-list"></div>
+        <button id="acct-add-trigger" class="acct-row acct-add-row" type="button">
+          <span class="acct-add-ico" data-icon="plus"></span>
+          <span class="acct-row-info">
+            <span class="acct-row-name">Add WhatsApp account</span>
+          </span>
+        </button>
+      </div>
+    </div>
+
+    <!-- View 2: Sign in to another account or Pair a new number -->
+    <div id="acct-add-view" hidden>
+      <div class="acct-add-head">
+        <button id="acct-add-back" class="icon-btn sm" type="button" aria-label="Back" data-icon="back"></button>
+        <h3>Add WhatsApp account</h3>
+        <button id="acct-add-close" class="icon-btn sm" type="button" aria-label="Close" data-icon="close"></button>
+      </div>
+
+      <div class="acct-mode-tabs" role="tablist">
+        <button id="acct-tab-login" class="acct-mode-tab active" type="button" role="tab" aria-selected="true">Sign in</button>
+        <button id="acct-tab-pair" class="acct-mode-tab" type="button" role="tab" aria-selected="false">Pair new number</button>
+      </div>
+
+      <form id="acct-login-form" class="acct-form">
+        <label class="acct-field-label" for="acct-login-phone">WhatsApp Number (with country code)</label>
+        <input id="acct-login-phone" class="modal-input" type="tel" inputmode="numeric" placeholder="e.g. 2348012345678" autocomplete="username" required>
+        <label class="acct-field-label" for="acct-login-pass">Password</label>
+        <input id="acct-login-pass" class="modal-input" type="password" placeholder="Your June Web password" autocomplete="current-password" required>
+        <div id="acct-login-err" class="acct-err" hidden></div>
+        <button id="acct-login-submit" class="btn-primary acct-submit-btn" type="submit">Sign in &amp; switch</button>
+      </form>
+
+      <form id="acct-pair-form" class="acct-form" hidden>
+        <label class="acct-field-label" for="acct-pair-phone">WhatsApp Number (with country code)</label>
+        <input id="acct-pair-phone" class="modal-input" type="tel" inputmode="numeric" placeholder="e.g. 2348012345678" autocomplete="tel" required>
+        <label class="acct-field-label" for="acct-pair-pass">June Web Password (optional)</label>
+        <input id="acct-pair-pass" class="modal-input" type="password" placeholder="Leave blank to auto-generate" autocomplete="new-password">
+        <div id="acct-pair-err" class="acct-err" hidden></div>
+        <button id="acct-pair-submit" class="btn-primary acct-submit-btn" type="submit">Get Pairing Code</button>
+        <div id="acct-pair-result" class="acct-pair-result" hidden>
+          <div class="acct-pair-hint">Open WhatsApp → Linked Devices → Link with phone number:</div>
+          <div class="acct-pair-code-row">
+            <span id="acct-pair-code" class="acct-pair-code"></span>
+            <button id="acct-pair-copy" class="settings-pill-btn" type="button">Copy</button>
+          </div>
+          <div id="acct-pair-genpass" class="acct-pair-genpass" hidden></div>
+          <div id="acct-pair-status" class="acct-pair-status">Waiting for WhatsApp confirmation…</div>
+        </div>
+        <div class="acct-pair-footer">
+          Prefer QR code? <a href="/">Open full pairing page →</a>
+        </div>
+      </form>
     </div>
   </div>
 </div>

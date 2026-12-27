@@ -2382,6 +2382,33 @@ test('WhatsApp Web Settings APIs: Profile, About, Display Name, Avatar & Privacy
         assert.ok(calls.some((c) => c.fn === 'updateLastSeenPrivacy' && c.v === 'none'));
         assert.ok(calls.some((c) => c.fn === 'updateReadReceiptsPrivacy' && c.v === 'none'));
         assert.ok(calls.some((c) => c.fn === 'updateDefaultDisappearingMode' && c.d === 86400));
+
+        // 6. Standalone Multi-Account Switcher (add second account, list, switch, reject unauthorized, remove)
+        const phone2 = '2348088899900';
+        const pair2 = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            cookie,
+            body: { phone: phone2, password: 'second-account-pass' },
+        });
+        assert.equal(pair2.status, 200);
+        const mergedJar = pair2.cookie;
+        const acctList = await reqJson(base, '/api/hub/accounts', { cookie: mergedJar });
+        assert.equal(acctList.status, 200);
+        assert.equal(acctList.json.activePhone, phone2);
+        assert.equal(acctList.json.accounts.length, 2, 'Both accounts kept in signed vault');
+
+        const swBack = await reqJson(base, '/api/hub/accounts/switch', { method: 'POST', cookie: mergedJar, body: { phone } });
+        assert.equal(swBack.status, 200);
+        assert.equal(swBack.json.phone, phone);
+
+        const swUnauth = await reqJson(base, '/api/hub/accounts/switch', { method: 'POST', cookie: swBack.cookie, body: { phone: '2348011199988' } });
+        assert.equal(swUnauth.status, 401, 'Unauthenticated phone cannot be switched into');
+
+        const rm2 = await reqJson(base, '/api/hub/accounts/remove', { method: 'POST', cookie: swBack.cookie, body: { phone: phone2 } });
+        assert.equal(rm2.status, 200);
+        const acctAfter = await reqJson(base, '/api/hub/accounts', { cookie: rm2.cookie });
+        assert.equal(acctAfter.json.accounts.length, 1);
+        assert.equal(acctAfter.json.accounts[0].phone, phone);
     } finally {
         await srv.stop().catch(() => {});
         fs.rmSync(dataDir, { recursive: true, force: true });

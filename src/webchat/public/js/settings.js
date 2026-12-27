@@ -83,6 +83,70 @@ let callbacks = {
 let currentSection = null;
 let profileLoadedOnce = false;
 let privacyData = null;
+let acctPairPollTimer = null;
+
+const ACCT_CACHE_KEY = 'june_web_account_profiles';
+
+function formatPhoneDisplay(raw) {
+  const digits = String(raw || '').replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  if (digits.length === 11 && digits.startsWith('1')) {
+    return `+1 ${digits.slice(1, 4)} ${digits.slice(4, 7)} ${digits.slice(7)}`;
+  }
+  if (digits.length === 13) {
+    return `+${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 9)} ${digits.slice(9)}`;
+  }
+  if (digits.length === 12) {
+    return `+${digits.slice(0, 2)} ${digits.slice(2, 5)} ${digits.slice(5, 8)} ${digits.slice(8)}`;
+  }
+  if (digits.length >= 10) {
+    const ccLen = digits.length - 10;
+    const cc = digits.slice(0, ccLen);
+    const rest = digits.slice(ccLen);
+    return `+${cc} ${rest.slice(0, 3)} ${rest.slice(3, 6)} ${rest.slice(6)}`.trim();
+  }
+  return `+${digits}`;
+}
+
+function loadAccountProfileCache() {
+  try {
+    const raw = localStorage.getItem(ACCT_CACHE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return (parsed && typeof parsed === 'object') ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function saveOwnAccountProfileCache(avatarDataUrl = null) {
+  const phone = String(state.myNumber || '').replace(/[^0-9]/g, '');
+  if (!phone) return;
+  try {
+    const cache = loadAccountProfileCache();
+    const prev = cache[phone] || {};
+    cache[phone] = {
+      name: (state.meName || '').trim() || prev.name || '',
+      username: (state.meUsername || '').trim().replace(/^@+/, '') || prev.username || '',
+      avatar: avatarDataUrl || prev.avatar || '',
+    };
+    localStorage.setItem(ACCT_CACHE_KEY, JSON.stringify(cache));
+  } catch (_) {}
+}
+
+function captureAvatarThumb(img) {
+  try {
+    if (!img || !img.naturalWidth || !img.naturalHeight) return;
+    const c = document.createElement('canvas');
+    c.width = 88;
+    c.height = 88;
+    const ctx = c.getContext('2d');
+    const side = Math.min(img.naturalWidth, img.naturalHeight);
+    const sx = Math.floor((img.naturalWidth - side) / 2);
+    const sy = Math.floor((img.naturalHeight - side) / 2);
+    ctx.drawImage(img, sx, sy, side, side, 0, 0, 88, 88);
+    saveOwnAccountProfileCache(c.toDataURL('image/jpeg', 0.78));
+  } catch (_) {}
+}
 
 function ownAvatarUrl() {
   const jid = state.meJid || (state.myNumber ? `${state.myNumber}@s.whatsapp.net` : '');
@@ -106,7 +170,10 @@ function renderAvatarInto(container, size = 96) {
   img.height = size;
   img.loading = 'eager';
   img.src = url;
-  img.addEventListener('load', () => { fallback.hidden = true; });
+  img.addEventListener('load', () => {
+    fallback.hidden = true;
+    captureAvatarThumb(img);
+  });
   img.addEventListener('error', () => { img.remove(); fallback.hidden = false; });
   container.appendChild(img);
 }
@@ -160,6 +227,7 @@ async function fetchMyProfile(force = false) {
     if (typeof r.username === 'string') state.meUsername = r.username.trim().replace(/^@+/, '');
     if (typeof r.about === 'string') state.meAbout = r.about;
     profileLoadedOnce = true;
+    saveOwnAccountProfileCache();
     syncAboutBubble();
     syncHeroIdentity();
     renderAvatarInto($('settings-hero-avatar'), 96);
@@ -849,7 +917,209 @@ export function openSettings(section = null) {
   fetchMyProfile(!profileLoadedOnce);
 }
 
+/* ── Account Switcher & Add WhatsApp Account Bottom Sheet ───────────────── */
+
+function stopAccountPairPoll() {
+  if (acctPairPollTimer) {
+    clearInterval(acctPairPollTimer);
+    acctPairPollTimer = null;
+  }
+}
+
+function setAddAccountTab(mode) {
+  const isLogin = mode !== 'pair';
+  const tabLogin = $('acct-tab-login');
+  const tabPair = $('acct-tab-pair');
+  const formLogin = $('acct-login-form');
+  const formPair = $('acct-pair-form');
+  if (tabLogin) {
+    tabLogin.classList.toggle('active', isLogin);
+    tabLogin.setAttribute('aria-selected', String(isLogin));
+  }
+  if (tabPair) {
+    tabPair.classList.toggle('active', !isLogin);
+    tabPair.setAttribute('aria-selected', String(!isLogin));
+  }
+  if (formLogin) formLogin.hidden = !isLogin;
+  if (formPair) formPair.hidden = isLogin;
+  if (isLogin) stopAccountPairPoll();
+}
+
+function showAccountListView() {
+  stopAccountPairPoll();
+  const listView = $('acct-list-view');
+  const addView = $('acct-add-view');
+  if (listView) listView.hidden = false;
+  if (addView) addView.hidden = true;
+}
+
+function showAddAccountView(mode = 'login') {
+  const listView = $('acct-list-view');
+  const addView = $('acct-add-view');
+  if (listView) listView.hidden = true;
+  if (addView) addView.hidden = false;
+
+  const loginErr = $('acct-login-err');
+  const pairErr = $('acct-pair-err');
+  const pairRes = $('acct-pair-result');
+  if (loginErr) { loginErr.hidden = true; loginErr.textContent = ''; }
+  if (pairErr) { pairErr.hidden = true; pairErr.textContent = ''; }
+  if (pairRes) pairRes.hidden = true;
+  const loginPass = $('acct-login-pass');
+  if (loginPass) loginPass.value = '';
+  setAddAccountTab(mode);
+  setTimeout(() => {
+    (mode === 'pair' ? $('acct-pair-phone') : $('acct-login-phone'))?.focus();
+  }, 40);
+}
+
+function closeAccountSwitcher() {
+  stopAccountPairPoll();
+  const modal = $('account-switcher-modal');
+  if (modal) modal.hidden = true;
+  showAccountListView();
+}
+
+function renderAccountList(accounts, activePhone) {
+  const listEl = $('acct-list');
+  if (!listEl) return;
+  listEl.textContent = '';
+  saveOwnAccountProfileCache();
+  const cache = loadAccountProfileCache();
+  const curPhone = String(activePhone || state.myNumber || '').replace(/[^0-9]/g, '');
+
+  const normalized = [];
+  const seen = new Set();
+  for (const a of (Array.isArray(accounts) ? accounts : [])) {
+    const p = String(a?.phone || '').replace(/[^0-9]/g, '');
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    normalized.push({ phone: p, name: a.name || '', active: p === curPhone || Boolean(a.active) });
+  }
+  if (curPhone && !seen.has(curPhone)) {
+    normalized.unshift({ phone: curPhone, name: state.meName || '', active: true });
+  }
+
+  // Put currently active account first (matching WhatsApp's switcher order)
+  normalized.sort((a, b) => (b.active ? 1 : 0) - (a.active ? 1 : 0));
+
+  for (const acct of normalized) {
+    const cached = cache[acct.phone] || {};
+    const displayName = acct.active
+      ? ((state.meName || '').trim() || cached.name || formatPhoneDisplay(acct.phone))
+      : (acct.name || cached.name || formatPhoneDisplay(acct.phone));
+    const phoneText = formatPhoneDisplay(acct.phone);
+
+    const row = el('div', `acct-row${acct.active ? ' is-active' : ''}`);
+    row.setAttribute('role', 'button');
+    row.tabIndex = 0;
+
+    // Circular avatar
+    const av = el('div', 'acct-av');
+    const initial = (displayName.replace(/^[^A-Za-z0-9]+/, '')[0] || displayName[0] || 'W').toUpperCase();
+    const fb = el('span', 'acct-av-fallback', initial);
+    av.appendChild(fb);
+    const imgUrl = acct.active ? ownAvatarUrl() : (cached.avatar || '');
+    if (imgUrl) {
+      const img = document.createElement('img');
+      img.alt = displayName;
+      img.width = 44;
+      img.height = 44;
+      img.src = imgUrl;
+      img.addEventListener('load', () => { fb.hidden = true; });
+      img.addEventListener('error', () => { img.remove(); fb.hidden = false; });
+      av.appendChild(img);
+    }
+
+    const info = el('div', 'acct-row-info');
+    info.appendChild(el('div', 'acct-row-name', displayName));
+    if (phoneText && phoneText !== displayName) {
+      info.appendChild(el('div', 'acct-row-phone', phoneText));
+    }
+
+    row.append(av, info);
+
+    if (acct.active) {
+      const badge = el('span', 'acct-active-check');
+      badge.setAttribute('aria-label', 'Current account');
+      badge.innerHTML = iconHtml('check');
+      row.appendChild(badge);
+      row.addEventListener('click', () => closeAccountSwitcher());
+    } else {
+      const rmBtn = el('button', 'icon-btn sm acct-remove-btn');
+      rmBtn.type = 'button';
+      rmBtn.title = 'Remove saved account';
+      rmBtn.setAttribute('aria-label', `Remove ${phoneText}`);
+      rmBtn.innerHTML = iconHtml('close');
+      rmBtn.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        rmBtn.disabled = true;
+        try {
+          await postJson('/api/hub/accounts/remove', { phone: acct.phone });
+          toast(`Removed ${phoneText}`);
+          loadAccountsIntoSwitcher();
+        } catch (err) {
+          toast(err.message || 'Could not remove account');
+          rmBtn.disabled = false;
+        }
+      });
+      row.appendChild(rmBtn);
+
+      const doSwitch = async () => {
+        if (row.dataset.busy === '1') return;
+        row.dataset.busy = '1';
+        toast(`Switching to ${displayName}…`);
+        try {
+          const r = await postJson('/api/hub/accounts/switch', { phone: acct.phone });
+          window.location.replace(r.webUrl || '/chat');
+        } catch (err) {
+          row.dataset.busy = '0';
+          toast(err.message || 'Please sign in to this account again');
+          const inp = $('acct-login-phone');
+          if (inp) inp.value = acct.phone;
+          showAddAccountView('login');
+        }
+      };
+      row.addEventListener('click', doSwitch);
+      row.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); doSwitch(); }
+      });
+    }
+
+    listEl.appendChild(row);
+  }
+}
+
+async function loadAccountsIntoSwitcher() {
+  // Render current account immediately so there's zero flicker
+  renderAccountList([], state.myNumber || '');
+  try {
+    const r = await api('/api/hub/accounts');
+    if (r && r.ok) {
+      renderAccountList(r.accounts || [], r.activePhone || state.myNumber || '');
+    }
+  } catch (_) {}
+}
+
+function openAccountSwitcher() {
+  const modal = $('account-switcher-modal');
+  if (!modal) return;
+  showAccountListView();
+  modal.hidden = false;
+  loadAccountsIntoSwitcher();
+}
+
 export function handleSettingsBack() {
+  const acctModal = $('account-switcher-modal');
+  if (acctModal && !acctModal.hidden) {
+    const addView = $('acct-add-view');
+    if (addView && !addView.hidden) {
+      showAccountListView();
+    } else {
+      closeAccountSwitcher();
+    }
+    return true;
+  }
   if (!$('about-edit-modal')?.hidden) {
     closeAboutModal();
     return true;
@@ -873,6 +1143,7 @@ export function closeSettings() {
   currentSection = null;
   if (panel) panel.hidden = true;
   $('app')?.classList.remove('settings-open');
+  closeAccountSwitcher();
   closeAboutModal();
   const loModal = $('logout-confirm-modal');
   if (loModal) loModal.hidden = true;
@@ -904,10 +1175,132 @@ export function initSettings(cbs = {}) {
     syncNotifBanner();
   });
 
-  // Hero About thought-bubble -> Edit About modal; Hero Avatar & Identity block -> Profile
+  // Hero About thought-bubble -> Edit About modal; Hero Avatar -> Profile; Hero Name/@username -> Account Switcher popup
   $('settings-about-bubble')?.addEventListener('click', () => openAboutModal());
   $('settings-hero-avatar')?.addEventListener('click', () => openSection('profile'));
-  $('settings-hero-identity')?.addEventListener('click', () => openSection('profile'));
+  $('settings-hero-identity')?.addEventListener('click', () => openAccountSwitcher());
+
+  // Account Switcher & Add WhatsApp Account sheet handlers
+  $('account-switcher-modal')?.addEventListener('click', (ev) => {
+    if (ev.target === $('account-switcher-modal')) closeAccountSwitcher();
+  });
+  $('acct-add-trigger')?.addEventListener('click', () => showAddAccountView('login'));
+  $('acct-add-back')?.addEventListener('click', () => showAccountListView());
+  $('acct-add-close')?.addEventListener('click', () => closeAccountSwitcher());
+  $('acct-tab-login')?.addEventListener('click', () => setAddAccountTab('login'));
+  $('acct-tab-pair')?.addEventListener('click', () => setAddAccountTab('pair'));
+
+  $('acct-login-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const phone = ($('acct-login-phone')?.value || '').replace(/[^0-9]/g, '');
+    const password = $('acct-login-pass')?.value || '';
+    const errEl = $('acct-login-err');
+    const submitBtn = $('acct-login-submit');
+    if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+    if (!phone || !password) {
+      if (errEl) { errEl.textContent = 'Enter your WhatsApp number and password.'; errEl.hidden = false; }
+      return;
+    }
+    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Signing in…'; }
+    try {
+      const r = await fetch('/api/hub/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone, password }),
+      });
+      const d = await r.json().catch(() => ({ ok: false, error: 'Login failed' }));
+      if (!r.ok || !d.ok) {
+        if (errEl) { errEl.textContent = d.error || 'Invalid WhatsApp number or password.'; errEl.hidden = false; }
+        return;
+      }
+      window.location.replace(d.webUrl || '/chat');
+    } catch (_) {
+      if (errEl) { errEl.textContent = 'Network error. Please retry.'; errEl.hidden = false; }
+    } finally {
+      if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = 'Sign in & switch'; }
+    }
+  });
+
+  $('acct-pair-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    stopAccountPairPoll();
+    const phone = ($('acct-pair-phone')?.value || '').replace(/[^0-9]/g, '');
+    const password = ($('acct-pair-pass')?.value || '').trim();
+    const errEl = $('acct-pair-err');
+    const submitBtn = $('acct-pair-submit');
+    const resBox = $('acct-pair-result');
+    const codeEl = $('acct-pair-code');
+    const genPassEl = $('acct-pair-genpass');
+    const statusEl = $('acct-pair-status');
+    if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+    if (!phone) {
+      if (errEl) { errEl.textContent = 'Enter a WhatsApp number with country code.'; errEl.hidden = false; }
+      return;
+    }
+    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Requesting code…'; }
+    try {
+      const r = await fetch('/api/hub/pair', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone, password: password || undefined }),
+      });
+      const d = await r.json().catch(() => ({ ok: false, error: 'Pairing failed' }));
+      if (!r.ok || !d.ok) {
+        if (errEl) { errEl.textContent = d.error || 'Could not generate pairing code.'; errEl.hidden = false; }
+        return;
+      }
+      if (d.alreadyConnected) {
+        toast('Account already connected! Opening chats…');
+        window.location.replace(d.webUrl || '/chat');
+        return;
+      }
+      if (codeEl) codeEl.textContent = d.code || '—';
+      if (genPassEl) {
+        if (d.generatedPassword) {
+          genPassEl.textContent = `Save your June Web password: ${d.generatedPassword}`;
+          genPassEl.hidden = false;
+        } else {
+          genPassEl.hidden = true;
+        }
+      }
+      if (statusEl) statusEl.textContent = 'Waiting for WhatsApp confirmation…';
+      if (resBox) resBox.hidden = false;
+
+      let attempts = 0;
+      acctPairPollTimer = setInterval(async () => {
+        attempts++;
+        if (attempts > 55) {
+          stopAccountPairPoll();
+          if (statusEl) statusEl.textContent = 'Code expired. Request a new code above.';
+          return;
+        }
+        try {
+          const pr = await fetch(`/api/hub/pair/${encodeURIComponent(phone)}`);
+          const pd = await pr.json().catch(() => null);
+          if (pd && (pd.connected || pd.status === 'connected')) {
+            stopAccountPairPoll();
+            if (statusEl) statusEl.textContent = 'Connected! Opening chats…';
+            window.location.replace(pd.webUrl || d.webUrl || '/chat');
+          }
+        } catch (_) {}
+      }, 2500);
+    } catch (_) {
+      if (errEl) { errEl.textContent = 'Network error. Please retry.'; errEl.hidden = false; }
+    } finally {
+      if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = 'Get Pairing Code'; }
+    }
+  });
+
+  $('acct-pair-copy')?.addEventListener('click', async () => {
+    const code = ($('acct-pair-code')?.textContent || '').trim();
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      toast('Pairing code copied');
+    } catch (_) {
+      toast(code);
+    }
+  });
 
   // Settings menu items
   document.querySelectorAll('#settings-menu .settings-item[data-section]').forEach((btn) => {

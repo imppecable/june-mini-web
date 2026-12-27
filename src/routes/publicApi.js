@@ -218,6 +218,44 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
         res.json({ ok: true });
     });
 
+    // Multi-Account Switcher (standalone mode): list, switch, and remove signed-in WhatsApp accounts
+    router.get('/api/hub/accounts', (req, res) => {
+        const { activePhone, accounts } = authStore.readAccountSessions(req);
+        res.json({
+            ok: true,
+            activePhone,
+            accounts: accounts.map((a) => {
+                const sess = sessionManager.getSession(a.phone);
+                return {
+                    phone: a.phone,
+                    name: sess?.displayName || '',
+                    active: a.phone === activePhone,
+                };
+            }),
+        });
+    });
+
+    router.post('/api/hub/accounts/switch', json, (req, res) => {
+        const phone = normalizePhone(req.body?.phone || req.body?.number);
+        if (!isValidPhone(phone)) {
+            return res.status(400).json({ ok: false, error: 'Invalid WhatsApp number.' });
+        }
+        const switched = authStore.switchUserAccount(req, res, phone);
+        if (!switched) {
+            return res.status(401).json({ ok: false, error: 'Account is not signed in on this browser. Sign in with password first.' });
+        }
+        return res.json({ ok: true, phone, webUrl: '/chat' });
+    });
+
+    router.post('/api/hub/accounts/remove', json, (req, res) => {
+        const phone = normalizePhone(req.body?.phone || req.body?.number);
+        if (!isValidPhone(phone)) {
+            return res.status(400).json({ ok: false, error: 'Invalid WhatsApp number.' });
+        }
+        const result = authStore.removeUserAccount(req, res, phone);
+        res.json({ ok: true, ...result });
+    });
+
     // ─── Internal Cluster Worker API (used when another Coordinator proxies to this node) ───
     function requireClusterSecret(req, res, next) {
         if (!config.clusterSecret) return next();
