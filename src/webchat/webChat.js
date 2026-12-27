@@ -2656,21 +2656,159 @@ function attachChatUI(app, deps) {
         });
     });
 
+    const OWN_USERNAME_TTL = 10 * 60 * 1000;
+    let ownUsernameCache = { value: '', ts: 0 };
+
+    function normalizeUsername(raw) {
+        if (typeof raw !== 'string') return '';
+        const s = raw.trim().replace(/^@+/, '').trim();
+        if (!s || s.length < 3 || s.length > 35) return '';
+        if (!/^[A-Za-z0-9._-]+$/.test(s)) return '';
+        return s;
+    }
+
+    function extractBinaryText(content) {
+        if (!content) return '';
+        if (typeof content === 'string') return content.trim();
+        if (Buffer.isBuffer(content) || content instanceof Uint8Array) {
+            return Buffer.from(content).toString('utf8').trim();
+        }
+        return '';
+    }
+
+    function withSoftTimeout(promise, ms = 4000) {
+        return new Promise((resolve) => {
+            let done = false;
+            const timer = setTimeout(() => { if (!done) { done = true; resolve(null); } }, ms);
+            Promise.resolve(promise)
+                .then((val) => { if (!done) { done = true; clearTimeout(timer); resolve(val); } })
+                .catch(() => { if (!done) { done = true; clearTimeout(timer); resolve(null); } });
+        });
+    }
+
     function resolveOwnIdentity() {
         const sock = getSock();
         const me = sock?.authState?.creds?.me || sock?.user;
         if (me) rememberMe(me);
         const meId = me?.id || lastKnownMe?.id || null;
+        const meLidRaw = me?.lid || sock?.user?.lid || null;
+        const meLid = meLidRaw ? canonicalChat(meLidRaw) : null;
         const number = meId ? String(meId).split(':')[0].split('@')[0] : null;
         const meJid = number ? `${number}@s.whatsapp.net` : (meId ? canonicalChat(meId) : null);
         const meName = (typeof me?.name === 'string' && me.name.trim() && me.name.trim() !== '~')
             ? me.name.trim()
             : (lastKnownMe?.name || null);
-        return { sock, me, meId, meJid, number, meName };
+        const directUsername = normalizeUsername(
+            me?.username || sock?.user?.username || sock?.authState?.creds?.me?.username || ''
+        );
+        const meUsername = directUsername || ownUsernameCache.value || '';
+        return { sock, me, meId, meLid, meJid, number, meName, meUsername };
+    }
+
+    async function fetchOwnUsername(sock, me, meJid, meLid, forceRefresh = false) {
+        const direct = normalizeUsername(
+            me?.username || sock?.user?.username || sock?.authState?.creds?.me?.username || ''
+        );
+        if (direct && !forceRefresh) {
+            ownUsernameCache = { value: direct, ts: Date.now() };
+            return direct;
+        }
+        if (!forceRefresh && ownUsernameCache.ts && (Date.now() - ownUsernameCache.ts) < OWN_USERNAME_TTL) {
+            return ownUsernameCache.value;
+        }
+
+        const candidateJids = Array.from(new Set([
+            meJid,
+            meLid,
+            ...(meJid ? getJidMap().related(meJid) : []),
+        ].filter(Boolean)));
+
+        // 1. Check contacts map (if WhatsApp sent own contact username on sync)
+        if (!forceRefresh && store?.contacts) {
+            for (const jid of candidateJids) {
+                const c = store.contacts[jid];
+                const u = normalizeUsername(c?.username || '');
+                if (u) {
+                    ownUsernameCache = { value: u, ts: Date.now() };
+                    return u;
+                }
+            }
+        }
+
+        if (!sock) return direct || ownUsernameCache.value || '';
+
+        // 2. Baileys MEX getMyUsername() (xwa2_username_get)
+        if (typeof sock.getMyUsername === 'function') {
+            const raw = await withSoftTimeout(sock.getMyUsername(), 4000);
+            const u = normalizeUsername(typeof raw === 'string' ? raw : (raw?.username || ''));
+            if (u) {
+                ownUsernameCache = { value: u, ts: Date.now() };
+                return u;
+            }
+        }
+
+        // 3. Baileys USync fetchContactUsernames()
+        if (typeof sock.fetchContactUsernames === 'function' && candidateJids.length > 0) {
+            const list = await withSoftTimeout(sock.fetchContactUsernames(...candidateJids), 4000);
+            if (Array.isArray(list)) {
+                for (const item of list) {
+                    const u = normalizeUsername(item?.username || '');
+                    if (u) {
+                        ownUsernameCache = { value: u, ts: Date.now() };
+                        return u;
+                    }
+                }
+            }
+        }
+
+        // 4. Raw USync <username/> IQ handling both string and Buffer/Uint8Array binary nodes
+        if (typeof sock.query === 'function' && candidateJids.length > 0) {
+            const iq = {
+                tag: 'iq',
+                attrs: { to: 's.whatsapp.net', type: 'get', xmlns: 'usync' },
+                content: [{
+                    tag: 'usync',
+                    attrs: {
+                        context: 'interactive',
+                        mode: 'query',
+                        sid: (typeof sock.generateMessageTag === 'function' ? sock.generateMessageTag() : String(Date.now())),
+                        last: 'true',
+                        index: '0',
+                    },
+                    content: [
+                        { tag: 'query', attrs: {}, content: [{ tag: 'username', attrs: {} }] },
+                        {
+                            tag: 'list',
+                            attrs: {},
+                            content: candidateJids.map((jid) => ({ tag: 'user', attrs: { jid } })),
+                        },
+                    ],
+                }],
+            };
+            const res = await withSoftTimeout(sock.query(iq), 4000);
+            const usyncNode = Array.isArray(res?.content) ? res.content.find((n) => n?.tag === 'usync') : null;
+            const listNode = Array.isArray(usyncNode?.content) ? usyncNode.content.find((n) => n?.tag === 'list') : null;
+            if (Array.isArray(listNode?.content)) {
+                for (const userNode of listNode.content) {
+                    if (!Array.isArray(userNode?.content)) continue;
+                    const uNode = userNode.content.find((n) => n?.tag === 'username');
+                    if (!uNode) continue;
+                    const rawText = extractBinaryText(uNode.content) || String(uNode.attrs?.username || '');
+                    const u = normalizeUsername(rawText);
+                    if (u) {
+                        ownUsernameCache = { value: u, ts: Date.now() };
+                        return u;
+                    }
+                }
+            }
+        }
+
+        ownUsernameCache = { value: direct || '', ts: Date.now() };
+        return ownUsernameCache.value;
     }
 
     app.get('/api/status', requireAuth, (req, res) => {
-        const { meJid, number, meName } = resolveOwnIdentity();
+        const { meJid, number, meName, meUsername } = resolveOwnIdentity();
         res.json({
             ok: true,
             botState: getBotState(),
@@ -2678,6 +2816,7 @@ function attachChatUI(app, deps) {
             number,
             meJid,
             meName,
+            meUsername,
             uptimeSeconds: Math.floor(process.uptime()),
             storedChats: store?.messages?.size || 0,
             sync: {
@@ -2692,32 +2831,89 @@ function attachChatUI(app, deps) {
         });
     });
 
-    /* ── WhatsApp Web Settings: Profile, About, Avatar & Privacy ────────── */
+    /* ── WhatsApp Web Settings: Profile, About, Username, Avatar & Privacy ─ */
 
     app.get('/api/me/profile', requireAuth, async (req, res) => {
         try {
-            const { sock, meJid, number, meName } = resolveOwnIdentity();
+            const { sock, me, meJid, meLid, number, meName } = resolveOwnIdentity();
             const forceRefresh = req.query.refresh === '1';
-            let about = '';
-            if (meJid) {
-                if (forceRefresh) aboutCache.delete(meJid);
-                const cached = aboutCache.get(meJid);
-                if (!forceRefresh && cached && Date.now() - cached.ts < ABOUT_CACHE_TTL) {
-                    about = cached.about || '';
-                } else if (sock && typeof sock.fetchStatus === 'function') {
-                    about = (await fetchContactAbout(meJid, sock).catch(() => '')) || '';
-                }
-            }
+            const [about, username] = await Promise.all([
+                (async () => {
+                    if (!meJid) return '';
+                    if (forceRefresh) aboutCache.delete(meJid);
+                    const cached = aboutCache.get(meJid);
+                    if (!forceRefresh && cached && Date.now() - cached.ts < ABOUT_CACHE_TTL) {
+                        return cached.about || '';
+                    }
+                    if (sock && typeof sock.fetchStatus === 'function') {
+                        return (await fetchContactAbout(meJid, sock).catch(() => '')) || '';
+                    }
+                    return '';
+                })(),
+                fetchOwnUsername(sock, me, meJid, meLid, forceRefresh).catch(() => ownUsernameCache.value || ''),
+            ]);
             res.json({
                 ok: true,
                 jid: meJid,
                 number,
                 name: meName || (number ? `+${number}` : 'Me'),
+                username: username || '',
                 about,
                 botState: getBotState(),
             });
         } catch (e) {
             res.status(500).json({ ok: false, error: e.message || 'could not load profile' });
+        }
+    });
+
+    app.get('/api/me/username/check', requireAuth, async (req, res) => {
+        try {
+            const clean = normalizeUsername(String(req.query.u || ''));
+            if (!clean) {
+                return res.status(400).json({ ok: false, error: 'Username must be 3–35 letters, numbers, dots, hyphens, or underscores' });
+            }
+            const { sock } = resolveOwnIdentity();
+            if (!sock || typeof sock.checkUsername !== 'function') {
+                return res.status(503).json({ ok: false, error: 'username check unavailable' });
+            }
+            const result = await sock.checkUsername(clean);
+            res.json({ ok: true, username: clean, ...(result || {}) });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message || 'could not check username' });
+        }
+    });
+
+    app.post('/api/me/username', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { username, remove } = req.body || {};
+            const { sock, me } = resolveOwnIdentity();
+            if (!sock) {
+                return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            }
+            if (remove === true || username === '' || username === null) {
+                if (typeof sock.deleteUsername !== 'function') {
+                    return res.status(501).json({ ok: false, error: 'removing username is not supported' });
+                }
+                await sock.deleteUsername();
+                if (me && typeof me === 'object') delete me.username;
+                ownUsernameCache = { value: '', ts: Date.now() };
+                emitEvent('status', { botState: getBotState(), meUsername: '' });
+                return res.json({ ok: true, username: '' });
+            }
+            const clean = normalizeUsername(typeof username === 'string' ? username : '');
+            if (!clean) {
+                return res.status(400).json({ ok: false, error: 'Username must be 3–35 letters, numbers, dots, hyphens, or underscores' });
+            }
+            if (typeof sock.setUsername !== 'function') {
+                return res.status(501).json({ ok: false, error: 'setting username is not supported' });
+            }
+            await sock.setUsername(clean);
+            if (me && typeof me === 'object') me.username = clean;
+            ownUsernameCache = { value: clean, ts: Date.now() };
+            emitEvent('status', { botState: getBotState(), meUsername: clean });
+            res.json({ ok: true, username: clean });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message || 'could not update username' });
         }
     });
 

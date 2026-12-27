@@ -38,6 +38,7 @@ export const state = {
   myNumber: null,
   meJid: null,
   meName: '',
+  meUsername: '',
   meAbout: '',
   meAvatarVer: 0,
   settingsOpen: false,

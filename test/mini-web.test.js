@@ -2266,6 +2266,11 @@ test('WhatsApp Web Settings APIs: Profile, About, Display Name, Avatar & Privacy
         sock.updateProfileName = async (nm) => { calls.push({ fn: 'updateProfileName', nm }); };
         sock.updateProfilePicture = async (jid, buf) => { calls.push({ fn: 'updateProfilePicture', jid, bytes: buf.length }); };
         sock.removeProfilePicture = async (jid) => { calls.push({ fn: 'removeProfilePicture', jid }); };
+        let currentUsername = 'Impeccable01';
+        sock.getMyUsername = async () => currentUsername;
+        sock.setUsername = async (u) => { currentUsername = u; calls.push({ fn: 'setUsername', u }); };
+        sock.deleteUsername = async () => { currentUsername = null; calls.push({ fn: 'deleteUsername' }); };
+        sock.checkUsername = async (u) => ({ available: u !== 'taken_name', username: u });
         sock.fetchPrivacySettings = async () => ({
             last: 'contacts',
             online: 'match_last_seen',
@@ -2283,12 +2288,51 @@ test('WhatsApp Web Settings APIs: Profile, About, Display Name, Avatar & Privacy
         sock.authState.creds.registered = true;
         sock.ev.emit('connection.update', { connection: 'open' });
 
-        // 1. GET /api/me/profile returns live About, Name, Number, JID
+        // 1. GET /api/me/profile returns live About, Name, @username, Number, JID
         const prof1 = await reqJson(base, '/api/me/profile', { cookie });
         assert.equal(prof1.status, 200);
         assert.equal(prof1.json.name, 'impeccable✌️😎');
+        assert.equal(prof1.json.username, 'Impeccable01');
         assert.equal(prof1.json.about, 'Available');
         assert.equal(prof1.json.jid, `${phone}@s.whatsapp.net`);
+
+        // 1b. Check & update @username + verify /api/status propagates meUsername
+        const chkU = await reqJson(base, '/api/me/username/check?u=JuneBoss01', { cookie });
+        assert.equal(chkU.status, 200);
+        assert.equal(chkU.json.available, true);
+        const setU = await reqJson(base, '/api/me/username', { method: 'POST', cookie, body: { username: '@JuneBoss01' } });
+        assert.equal(setU.status, 200);
+        assert.equal(setU.json.username, 'JuneBoss01');
+        assert.ok(calls.some((c) => c.fn === 'setUsername' && c.u === 'JuneBoss01'));
+        const stWithU = await reqJson(base, '/api/status', { cookie });
+        assert.equal(stWithU.json.meUsername, 'JuneBoss01');
+        const rmU = await reqJson(base, '/api/me/username', { method: 'POST', cookie, body: { remove: true } });
+        assert.equal(rmU.status, 200);
+        assert.equal(rmU.json.username, '');
+        assert.ok(calls.some((c) => c.fn === 'deleteUsername'));
+
+        // 1c. Raw USync <username/> Buffer fallback when getMyUsername returns null
+        sock.getMyUsername = async () => null;
+        sock.query = async () => ({
+            tag: 'iq',
+            attrs: { type: 'result' },
+            content: [{
+                tag: 'usync',
+                attrs: {},
+                content: [{
+                    tag: 'list',
+                    attrs: {},
+                    content: [{
+                        tag: 'user',
+                        attrs: { jid: `${phone}@s.whatsapp.net` },
+                        content: [{ tag: 'username', attrs: {}, content: Buffer.from('Impeccable01', 'utf8') }],
+                    }],
+                }],
+            }],
+        });
+        const profUsync = await reqJson(base, '/api/me/profile?refresh=1', { cookie });
+        assert.equal(profUsync.status, 200);
+        assert.equal(profUsync.json.username, 'Impeccable01', 'Raw USync Buffer <username/> fallback resolves @username');
 
         // 2. POST /api/me/about updates real WhatsApp About & warms cache
         const updAbout = await reqJson(base, '/api/me/about', {

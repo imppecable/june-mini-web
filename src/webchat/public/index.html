@@ -124,12 +124,19 @@
           <button id="settings-notif-dismiss" class="icon-btn sm settings-notif-x" type="button" aria-label="Dismiss" data-icon="close"></button>
         </div>
 
-        <!-- Centered WhatsApp Web Hero Profile + Floating About Thought-Bubble ABOVE Avatar -->
+        <!-- Centered WhatsApp Web Hero Profile + Floating About Thought-Bubble ABOVE Avatar + Display Name & @username -->
         <div id="settings-hero" class="settings-hero">
           <button id="settings-about-bubble" class="settings-about-bubble is-placeholder" type="button" title="Set your About">
             <span id="settings-about-bubble-text" class="settings-about-bubble-text">What's happening?</span>
           </button>
           <button id="settings-hero-avatar" class="settings-hero-avatar" type="button" title="Open profile" aria-label="Open profile"></button>
+          <button id="settings-hero-identity" class="settings-hero-identity" type="button" title="Edit profile & username">
+            <span class="settings-hero-name-row">
+              <span id="settings-hero-name" class="settings-hero-name"></span>
+              <span class="settings-hero-chevron" data-icon="chevronDown"></span>
+            </span>
+            <span id="settings-hero-handle" class="settings-hero-handle" hidden></span>
+          </button>
         </div>
 
         <nav id="settings-menu" class="settings-menu" aria-label="Settings sections">

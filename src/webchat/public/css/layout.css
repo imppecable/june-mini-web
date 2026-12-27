@@ -114,7 +114,7 @@
   min-height: 0;
   flex: none;
   position: relative;
-  contain: layout style;
+  contain: style;
 }
 
 .side-header {
@@ -600,8 +600,13 @@
   }
 
   #app.chat-open #sidebar,
-  #app.chat-open #nav-rail {
+  #app.chat-open #nav-rail,
+  #app.settings-open #nav-rail {
     display: none;
+  }
+
+  #app.settings-open #sidebar {
+    padding-bottom: 0;
   }
 
   #app.chat-open #main {

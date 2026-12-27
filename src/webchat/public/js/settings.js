@@ -121,6 +121,26 @@ function syncAboutBubble() {
   btn.title = about ? `About: ${about} (click to edit)` : 'Set your About';
 }
 
+function syncHeroIdentity() {
+  const nameEl = $('settings-hero-name');
+  const handleEl = $('settings-hero-handle');
+  const displayName = (state.meName || '').trim() || (state.myNumber ? `+${state.myNumber}` : 'Me');
+  if (nameEl) nameEl.textContent = displayName;
+  if (handleEl) {
+    const uname = (state.meUsername || '').trim().replace(/^@+/, '');
+    if (uname) {
+      handleEl.textContent = `@${uname}`;
+      handleEl.hidden = false;
+    } else if (state.myNumber && displayName !== `+${state.myNumber}`) {
+      handleEl.textContent = `+${state.myNumber}`;
+      handleEl.hidden = false;
+    } else {
+      handleEl.textContent = '';
+      handleEl.hidden = true;
+    }
+  }
+}
+
 function syncNotifBanner() {
   const card = $('settings-notif-card');
   if (!card) return;
@@ -137,9 +157,11 @@ async function fetchMyProfile(force = false) {
     if (r.jid) state.meJid = r.jid;
     if (r.number) state.myNumber = r.number;
     if (r.name) state.meName = r.name;
+    if (typeof r.username === 'string') state.meUsername = r.username.trim().replace(/^@+/, '');
     if (typeof r.about === 'string') state.meAbout = r.about;
     profileLoadedOnce = true;
     syncAboutBubble();
+    syncHeroIdentity();
     renderAvatarInto($('settings-hero-avatar'), 96);
     if (currentSection === 'profile') renderProfileSection();
     if (currentSection === 'account') renderAccountSection();
@@ -308,6 +330,7 @@ function renderProfileSection() {
     try {
       const r = await postJson('/api/me/name', { name: val });
       state.meName = r.name || val;
+      syncHeroIdentity();
       callbacks.onProfileUpdated?.();
       toast('Display name updated');
     } catch (err) {
@@ -320,6 +343,48 @@ function renderProfileSection() {
   nameGroup.appendChild(nameRow);
   nameGroup.appendChild(el('div', 'settings-field-hint', 'This name is visible to your WhatsApp contacts.'));
   sub.appendChild(nameGroup);
+
+  // Username (@handle) field
+  const userGroup = el('div', 'settings-field-group');
+  userGroup.appendChild(el('div', 'settings-field-label', 'Username'));
+  const userRow = el('div', 'settings-inline-edit');
+  const atPrefix = el('span', 'settings-at-prefix', '@');
+  const userInput = el('input', 'settings-text-input');
+  userInput.type = 'text';
+  userInput.maxLength = 35;
+  userInput.value = state.meUsername || '';
+  userInput.placeholder = 'your_username';
+  userInput.autocomplete = 'off';
+  userInput.spellcheck = false;
+  const userSave = el('button', 'settings-save-btn', 'Save');
+  userSave.type = 'button';
+  userSave.addEventListener('click', async () => {
+    const clean = userInput.value.trim().replace(/^@+/, '');
+    userSave.disabled = true;
+    try {
+      if (!clean) {
+        await postJson('/api/me/username', { remove: true });
+        state.meUsername = '';
+        syncHeroIdentity();
+        toast('Username removed');
+      } else {
+        const r = await postJson('/api/me/username', { username: clean });
+        state.meUsername = r.username || clean;
+        userInput.value = state.meUsername;
+        syncHeroIdentity();
+        toast(`Username updated to @${state.meUsername}`);
+      }
+      callbacks.onProfileUpdated?.();
+    } catch (err) {
+      toast(err.message || 'Could not update username');
+    } finally {
+      userSave.disabled = false;
+    }
+  });
+  userRow.append(atPrefix, userInput, userSave);
+  userGroup.appendChild(userRow);
+  userGroup.appendChild(el('div', 'settings-field-hint', 'People can find you on WhatsApp using your @username.'));
+  sub.appendChild(userGroup);
 
   // About field (opens full About modal or quick edit)
   const aboutGroup = el('div', 'settings-field-group');
@@ -350,6 +415,7 @@ function renderAccountSection() {
   const infoCard = el('div', 'settings-card');
   const rows = [
     ['Account name', state.meName || '—'],
+    ...(state.meUsername ? [['Username', `@${state.meUsername}`]] : []),
     ['Phone number', state.myNumber ? `+${state.myNumber}` : '—'],
     ['Connection', state.connected ? 'Connected' : (state.botState || 'Connecting…')],
     ['Synced chats', String(state.chats?.length || state.syncInfo?.chatsCount || 0)],
@@ -733,6 +799,7 @@ function showSettingsRoot() {
   if (main) main.hidden = false;
   if (sub) sub.hidden = true;
   syncAboutBubble();
+  syncHeroIdentity();
   syncNotifBanner();
   renderAvatarInto($('settings-hero-avatar'), 96);
 }
@@ -768,6 +835,7 @@ export function openSettings(section = null) {
   if (!panel) return;
   state.settingsOpen = true;
   panel.hidden = false;
+  $('app')?.classList.add('settings-open');
 
   const searchInput = $('settings-search');
   if (searchInput) {
@@ -804,6 +872,7 @@ export function closeSettings() {
   state.settingsOpen = false;
   currentSection = null;
   if (panel) panel.hidden = true;
+  $('app')?.classList.remove('settings-open');
   closeAboutModal();
   const loModal = $('logout-confirm-modal');
   if (loModal) loModal.hidden = true;
@@ -835,9 +904,10 @@ export function initSettings(cbs = {}) {
     syncNotifBanner();
   });
 
-  // Hero About thought-bubble -> Edit About modal; Hero Avatar -> Profile
+  // Hero About thought-bubble -> Edit About modal; Hero Avatar & Identity block -> Profile
   $('settings-about-bubble')?.addEventListener('click', () => openAboutModal());
   $('settings-hero-avatar')?.addEventListener('click', () => openSection('profile'));
+  $('settings-hero-identity')?.addEventListener('click', () => openSection('profile'));
 
   // Settings menu items
   document.querySelectorAll('#settings-menu .settings-item[data-section]').forEach((btn) => {

@@ -39,6 +39,9 @@ async function loadStatus() {
     const phoneEl = $('conn-phone');
     const meName = typeof s.meName === 'string' ? s.meName.trim() : '';
     state.meName = meName;
+    if (typeof s.meUsername === 'string' && s.meUsername.trim()) {
+      state.meUsername = s.meUsername.trim().replace(/^@+/, '');
+    }
     const phoneText = s.number ? '+' + s.number : '';
     if (dot) {
       dot.className = 'conn-dot ' + (loggedOut ? 'offline' : (state.connected ? 'online' : ''));
