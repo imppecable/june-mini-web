@@ -375,6 +375,7 @@ function svRenderFooter(item) {
   const tray = $('sv-react-tray');
   const footer = $('sv-footer');
   const cap = $('sv-caption');
+  const pill = $('sv-reply-pill');
   const input = $('sv-reply-input');
   const likeBtn = $('sv-like-btn');
   const reshareBtn = $('sv-reshare-btn');
@@ -382,14 +383,19 @@ function svRenderFooter(item) {
   if (input) input.value = '';
 
   if (!item || item.fromMe) {
-    if (bar) bar.hidden = true;
+    if (bar) { bar.hidden = true; bar.classList.remove('channel-only'); }
     if (tray) tray.hidden = true;
     if (footer) footer.hidden = !cap?.textContent;
     return;
   }
 
+  const isChStatus = Boolean(item.isChannelStatus);
   if (footer) footer.hidden = false;
-  if (bar) bar.hidden = false;
+  if (bar) {
+    bar.hidden = false;
+    bar.classList.toggle('channel-only', isChStatus);
+  }
+  if (pill) pill.hidden = isChStatus;
   if (likeBtn) {
     likeBtn.hidden = item.canReact === false;
     likeBtn.classList.toggle('liked', Boolean(item.liked));
@@ -826,7 +832,8 @@ function showStatusSlide() {
   };
 
   if (item.media) {
-    const src = `/api/media?jid=status%40broadcast&id=${encodeURIComponent(item.id)}`;
+    const mediaJid = item.mediaJid || 'status@broadcast';
+    const src = `/api/media?jid=${encodeURIComponent(mediaJid)}&id=${encodeURIComponent(item.id)}`;
     if (item.media.kind === 'video') {
       const v = document.createElement('video');
       v.src = src;

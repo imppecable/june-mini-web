@@ -697,7 +697,7 @@ export function renderUpdates(force = false) {
   const sig = JSON.stringify([
     state.currentJid || '',
     (data.statuses || []).map((s) => [s.sender, s.name, s.unread, s.lastTs, s.count]),
-    (data.channels || []).map((c) => [c.jid, c.name, c.lastTs, c.preview, c.unread, c.canPost]),
+    (data.channels || []).map((c) => [c.jid, c.name, c.lastTs, c.preview, c.unread, c.canPost, c.statusCount || 0, c.statusUnread || 0]),
   ]);
   if (!force && sig === lastUpdatesSig && box.childNodes.length > 0) {
     return; // Nothing changed — zero flicker and zero scroll jump!
@@ -742,6 +742,19 @@ export function renderUpdates(force = false) {
         'chat-item' + (ch.jid === state.currentJid ? ' active' : '') + (unread > 0 ? ' has-unread' : '')
       );
       const av = createAvatar(ch.jid, ch.name || ch.jid.split('@')[0]);
+      let avNode = av;
+      if ((Number(ch.statusCount) || 0) > 0) {
+        const ringBtn = el('button', 'ch-av-ring' + ((Number(ch.statusUnread) || 0) > 0 ? ' unread' : ''));
+        ringBtn.type = 'button';
+        ringBtn.title = 'View channel status';
+        ringBtn.setAttribute('aria-label', `View ${ch.name || 'channel'} status`);
+        ringBtn.appendChild(av);
+        ringBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          callbacks.onOpenStatus({ sender: ch.jid, name: ch.name || ch.jid.split('@')[0], isChannelStatus: true });
+        });
+        avNode = ringBtn;
+      }
       const col = el('div', 'chat-col');
       const r1 = el('div', 'chat-row1');
       r1.append(
@@ -766,7 +779,7 @@ export function renderUpdates(force = false) {
         r2.appendChild(badges);
       }
       col.append(r1, r2);
-      row.append(av, col);
+      row.append(avNode, col);
       row.addEventListener('click', () => callbacks.onOpenChat(ch.jid, ch.name, false));
       box.appendChild(row);
     }

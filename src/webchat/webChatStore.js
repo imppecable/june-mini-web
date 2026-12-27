@@ -124,6 +124,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             subscribers INTEGER NOT NULL DEFAULT 0,
             role        TEXT NOT NULL DEFAULT '',
             can_post    INTEGER NOT NULL DEFAULT 0,
+            created_ts  INTEGER NOT NULL DEFAULT 0,
             updated_ts  INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS webchat_meta_ai_threads (
@@ -216,6 +217,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         'ALTER TABLE webchat_flags ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0',
         'ALTER TABLE webchat_flags ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0',
         "ALTER TABLE webchat_pinned_msgs ADD COLUMN sender TEXT NOT NULL DEFAULT ''",
+        'ALTER TABLE webchat_channels ADD COLUMN created_ts INTEGER NOT NULL DEFAULT 0',
     ]) {
         try { db.exec(sql); } catch (_) {}
     }
@@ -528,13 +530,75 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         ).all(Number(sinceTs) || 0).map((r) => ({ id: r.msg_id, text: r.text || '', ts: r.ts, pushName: r.push_name || '' }));
     }
 
-    // Channels (newsletters): one entry per channel, newest first.
+    // Channels (newsletters): include both channels with messages and subscribed/discovered
+    // channels in webchat_channels that haven't posted a regular feed message yet (e.g. newly created channels).
     function channelList(limit = 100) {
         return db.prepare(
-            `SELECT chat_jid, MAX(ts) AS last_ts FROM webchat_messages
-              WHERE chat_jid LIKE '%@newsletter' AND deleted = 0
-              GROUP BY chat_jid ORDER BY last_ts DESC LIMIT ?`
-        ).all(limit).map((r) => ({ jid: r.chat_jid, lastTs: r.last_ts }));
+            `SELECT chat_jid, MAX(last_ts) AS last_ts FROM (
+                SELECT chat_jid, MAX(ts) AS last_ts
+                  FROM webchat_messages
+                 WHERE chat_jid LIKE '%@newsletter' AND deleted = 0
+                 GROUP BY chat_jid
+                UNION ALL
+                SELECT chat_jid,
+                       CASE WHEN created_ts > 0 THEN created_ts ELSE updated_ts END AS last_ts
+                  FROM webchat_channels
+                 WHERE chat_jid LIKE '%@newsletter'
+                   AND chat_jid NOT IN (
+                       SELECT DISTINCT chat_jid FROM webchat_messages
+                        WHERE chat_jid LIKE '%@newsletter' AND deleted = 0
+                   )
+            )
+            GROUP BY chat_jid
+            ORDER BY last_ts DESC
+            LIMIT ?`
+        ).all(limit).map((r) => ({ jid: r.chat_jid, lastTs: Number(r.last_ts) || 0 }));
+    }
+
+    function upsertChannelStatus(channelJid, msgId, tsMs, text, pushName) {
+        if (!channelJid || !msgId) return;
+        try {
+            db.prepare(
+                `INSERT OR REPLACE INTO webchat_messages
+                 (chat_jid, msg_id, from_me, sender, push_name, text, ts, deleted)
+                 VALUES ('channel_status@broadcast', ?, 0, ?, ?, ?, ?, 0)`
+            ).run(String(msgId), String(channelJid), String(pushName || ''), String(text || ''), Number(tsMs) || Date.now());
+        } catch (_) {}
+    }
+
+    function channelStatusItems(channelJid, sinceTs) {
+        if (!channelJid) return [];
+        try {
+            return db.prepare(
+                `SELECT msg_id, sender, push_name, text, ts FROM webchat_messages
+                  WHERE chat_jid = 'channel_status@broadcast' AND sender = ? AND deleted = 0 AND ts > ?
+                  ORDER BY ts ASC LIMIT 50`
+            ).all(String(channelJid), Number(sinceTs) || 0).map((r) => ({
+                id: r.msg_id,
+                sender: r.sender || String(channelJid),
+                pushName: r.push_name || '',
+                text: r.text || '',
+                ts: Number(r.ts) || 0,
+            }));
+        } catch (_) { return []; }
+    }
+
+    function channelStatusSummary(sinceTs) {
+        const out = new Map();
+        try {
+            const rows = db.prepare(
+                `SELECT sender, msg_id, ts FROM webchat_messages
+                  WHERE chat_jid = 'channel_status@broadcast' AND deleted = 0 AND ts > ? AND sender <> ''
+                  ORDER BY ts ASC`
+            ).all(Number(sinceTs) || 0);
+            for (const r of rows) {
+                const jid = String(r.sender);
+                let arr = out.get(jid);
+                if (!arr) { arr = []; out.set(jid, arr); }
+                arr.push({ id: r.msg_id, ts: Number(r.ts) || 0 });
+            }
+        } catch (_) {}
+        return out;
     }
 
     // Raw message JSON (Buffers / Uint8Arrays / protobuf Longs kept), so media
@@ -1580,7 +1644,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         if (!jid) return null;
         try {
             const r = db.prepare(
-                `SELECT chat_jid, name, description, picture_url, subscribers, role, can_post, updated_ts
+                `SELECT chat_jid, name, description, picture_url, subscribers, role, can_post, created_ts, updated_ts
                    FROM webchat_channels WHERE chat_jid = ?`
             ).get(String(jid));
             if (!r) return null;
@@ -1592,6 +1656,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 subscribers: Number(r.subscribers) || 0,
                 role: r.role || '',
                 canPost: !!r.can_post,
+                createdTs: Number(r.created_ts) || 0,
                 ts: Number(r.updated_ts) || 0,
             };
         } catch (_) { return null; }
@@ -1601,8 +1666,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         if (!jid || !meta) return;
         try {
             db.prepare(
-                `INSERT INTO webchat_channels (chat_jid, name, description, picture_url, subscribers, role, can_post, updated_ts)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                `INSERT INTO webchat_channels (chat_jid, name, description, picture_url, subscribers, role, can_post, created_ts, updated_ts)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(chat_jid) DO UPDATE SET
                    name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE name END,
                    description = CASE WHEN excluded.description <> '' THEN excluded.description ELSE description END,
@@ -1610,7 +1675,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                    subscribers = CASE WHEN excluded.subscribers > 0 THEN excluded.subscribers ELSE subscribers END,
                    role = CASE WHEN excluded.role <> '' THEN excluded.role ELSE role END,
                    can_post = CASE WHEN excluded.role <> '' THEN excluded.can_post ELSE can_post END,
-                   updated_ts = excluded.updated_ts`
+                   created_ts = CASE WHEN excluded.created_ts > 0 THEN excluded.created_ts ELSE created_ts END,
+                   updated_ts = CASE WHEN excluded.updated_ts > 0 THEN excluded.updated_ts ELSE updated_ts END`
             ).run(
                 String(jid),
                 String(meta.name || ''),
@@ -1619,7 +1685,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 Math.max(0, Number(meta.subscribers) || 0),
                 String(meta.role || ''),
                 meta.canPost ? 1 : 0,
-                Number(meta.ts) || Date.now()
+                Math.max(0, Number(meta.createdTs) || 0),
+                Math.max(0, Number(meta.ts) || 0)
             );
         } catch (_) {}
     }
@@ -1627,7 +1694,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     function listChannelMetas() {
         try {
             return db.prepare(
-                `SELECT chat_jid, name, description, picture_url, subscribers, role, can_post, updated_ts
+                `SELECT chat_jid, name, description, picture_url, subscribers, role, can_post, created_ts, updated_ts
                    FROM webchat_channels`
             ).all().map((r) => ({
                 jid: r.chat_jid,
@@ -1637,6 +1704,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 subscribers: Number(r.subscribers) || 0,
                 role: r.role || '',
                 canPost: !!r.can_post,
+                createdTs: Number(r.created_ts) || 0,
                 ts: Number(r.updated_ts) || 0,
             }));
         } catch (_) { return []; }
@@ -1905,6 +1973,9 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         statusItems,
         countStatusesSince,
         channelList,
+        upsertChannelStatus,
+        channelStatusItems,
+        channelStatusSummary,
         getChannelMeta,
         setChannelMeta,
         listChannelMetas,

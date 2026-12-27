@@ -3505,6 +3505,194 @@ test('17. Status Viewer: Reply, Like/Emoji Reactions, Phone Reaction Sync & Real
     }
 });
 
+test('18. Subscribed empty Channels (xwa2_newsletter_subscribed) + Channel Statuses (green ring, viewer, view receipt & reaction)', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-ch-status-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        maxSessions: 5,
+        socketFactory: mock.factory,
+        silent: true,
+    });
+
+    try {
+        const base = `http://127.0.0.1:${srv.port}`;
+        const phone = '2348099112233';
+        const test400Jid = '120363400000000400@newsletter';
+        const test401Jid = '120363400000000401@newsletter';
+
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'ch-status-password-123' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Impeccable' };
+        sock.authState.creds.me = sock.user;
+        sock.authState.creds.registered = true;
+
+        const nowS = Math.floor(Date.now() / 1000);
+        const tuesdayS = nowS - 3 * 86400; // newer than Test401's Monday post
+        const mondayS = nowS - 4 * 86400;
+
+        // Mock w:mex xwa2_newsletter_subscribed (query_id 6388546374527196) returning Test 400 (0 feed posts!)
+        sock.query = async (stanza) => {
+            const qNode = Array.isArray(stanza?.content) ? stanza.content[0] : null;
+            if (stanza?.attrs?.xmlns === 'w:mex' && qNode?.attrs?.query_id === '6388546374527196') {
+                return {
+                    tag: 'iq',
+                    attrs: { type: 'result' },
+                    content: [{
+                        tag: 'result',
+                        attrs: {},
+                        content: Buffer.from(JSON.stringify({
+                            data: {
+                                xwa2_newsletter_subscribed: [
+                                    {
+                                        id: test400Jid,
+                                        state: { type: 'ACTIVE' },
+                                        thread_metadata: {
+                                            name: { text: 'Test 400' },
+                                            description: { text: 'Fresh channel' },
+                                            subscribers_count: '1',
+                                            creation_time: String(tuesdayS),
+                                        },
+                                        viewer_metadata: { role: 'OWNER' },
+                                    },
+                                ],
+                            },
+                        }), 'utf8'),
+                    }],
+                };
+            }
+            return { tag: 'iq', attrs: { type: 'result' }, content: [] };
+        };
+
+        // Mock newsletterFetchStatus returning an active 24h Channel Status on Test 400
+        sock.newsletterFetchStatus = async (jid) => {
+            if (jid !== test400Jid) return { statuses: [] };
+            return {
+                statuses: [{
+                    id: 'CH_ST_1',
+                    channelJid: test400Jid,
+                    type: 'text',
+                    serverId: '136',
+                    messageTimestamp: nowS - 1800,
+                    text: 'First channel status!',
+                    backgroundArgb: 0xff005c4b,
+                    message: {
+                        extendedTextMessage: {
+                            text: 'First channel status!',
+                            backgroundArgb: 0xff005c4b,
+                        },
+                    },
+                }],
+            };
+        };
+
+        const chReactCalls = [];
+        sock.newsletterReactStatus = async (jid, serverId, reaction) => {
+            chReactCalls.push({ jid, serverId, reaction });
+        };
+        const chViewCalls = [];
+        sock.newsletterSendStatusViewReceipt = async (jid, id, sortId) => {
+            chViewCalls.push({ jid, id, sortId });
+        };
+
+        sock.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 80));
+
+        // Seed Test401 with an older regular post from Monday
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { id: 'T401_MSG_1', remoteJid: test401Jid, fromMe: false },
+                message: { conversation: '.ping' },
+                messageTimestamp: mondayS,
+            }],
+        });
+
+        // 1) GET /api/updates MUST list Test 400 (even with 0 feed messages!) BEFORE older Test401, with green ring!
+        const upd1 = await reqJson(base, '/api/updates', { cookie });
+        assert.equal(upd1.status, 200);
+        const chans = upd1.json.channels || [];
+        const c400 = chans.find((c) => c.jid === test400Jid);
+        const c401 = chans.find((c) => c.jid === test401Jid);
+        assert.ok(c400, 'Empty subscribed channel Test 400 appears in /api/updates');
+        assert.equal(c400.name, 'Test 400');
+        assert.equal(c400.canPost, true);
+        assert.equal(c400.role, 'OWNER');
+        assert.equal(c400.preview, 'The channel "Test 400" was created.');
+        assert.equal(c400.statusCount, 1, 'Test 400 has 1 active channel status');
+        assert.equal(c400.statusUnread, 1, 'Test 400 has 1 unviewed channel status (green ring!)');
+        assert.ok(chans.indexOf(c400) < chans.indexOf(c401), 'Test 400 (Tuesday) sorts ahead of Test401 (Monday)');
+
+        // 2) Live newsletter.status event adds a second active channel status slide
+        sock.ev.emit('newsletter.status', {
+            id: 'CH_ST_2',
+            channelJid: test400Jid,
+            type: 'text',
+            serverId: '137',
+            messageTimestamp: nowS - 60,
+            text: 'Second live channel status!',
+            backgroundArgb: 0xff111b21,
+            message: {
+                extendedTextMessage: {
+                    text: 'Second live channel status!',
+                    backgroundArgb: 0xff111b21,
+                },
+            },
+        });
+
+        // 3) GET /api/updates/status?sender=test400Jid opens the channel's 2 status slides
+        const stRes = await reqJson(base, `/api/updates/status?sender=${encodeURIComponent(test400Jid)}`, { cookie });
+        assert.equal(stRes.status, 200);
+        assert.equal(stRes.json.isChannelStatus, true);
+        assert.equal(stRes.json.name, 'Test 400');
+        assert.equal(stRes.json.items.length, 2);
+        assert.equal(stRes.json.items[0].text, 'First channel status!');
+        assert.equal(stRes.json.items[0].serverId, '136');
+        assert.equal(stRes.json.items[0].mediaJid, 'channel_status@broadcast');
+        assert.equal(stRes.json.items[1].text, 'Second live channel status!');
+
+        // 4) Reacting to a channel status invokes sock.newsletterReactStatus with serverId
+        const rxRes = await reqJson(base, '/api/updates/react', {
+            method: 'POST',
+            cookie,
+            body: { sender: test400Jid, id: 'CH_ST_2', like: true },
+        });
+        assert.equal(rxRes.status, 200);
+        assert.equal(rxRes.json.liked, true);
+        assert.equal(chReactCalls.length, 1);
+        assert.equal(chReactCalls[0].jid, test400Jid);
+        assert.equal(chReactCalls[0].serverId, '137');
+        assert.equal(chReactCalls[0].reaction, '💚');
+
+        // 5) Viewing clears the green ring (statusUnread -> 0) and sends view receipt
+        const viewRes = await reqJson(base, '/api/updates/viewed', {
+            method: 'POST',
+            cookie,
+            body: { sender: test400Jid, id: 'CH_ST_2' },
+        });
+        assert.equal(viewRes.status, 200);
+        assert.equal(chViewCalls.length, 1);
+        assert.equal(chViewCalls[0].sortId, 137);
+
+        const upd2 = await reqJson(base, '/api/updates', { cookie });
+        const c400After = (upd2.json.channels || []).find((c) => c.jid === test400Jid);
+        assert.equal(c400After.statusCount, 2);
+        assert.equal(c400After.statusUnread, 0, 'Channel status green ring clears after viewing');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

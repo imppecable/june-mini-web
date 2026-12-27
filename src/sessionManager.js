@@ -606,6 +606,11 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             try { sess.webChatHandle?.handleNewsletterView?.(ev); } catch (_) {}
         });
 
+        sock.ev.on('newsletter.status', (cs) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleNewsletterStatus?.(cs); } catch (_) {}
+        });
+
         sock.ws?.on?.('CB:receipt', (node) => {
             if (!isCurrent()) return;
             try { sess.webChatHandle?.handleRawReceipt?.(node); } catch (_) {}
