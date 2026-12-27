@@ -84,6 +84,23 @@
   pointer-events: none;
 }
 
+.rail-dot {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 1.5px solid var(--bg-rail);
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+.rail-dot[hidden] {
+  display: none;
+}
+
 .rail-conn {
   width: 40px;
   height: 32px;
@@ -585,6 +602,13 @@
   .rail-badge {
     top: 2px;
     right: 12px;
+  }
+
+  .rail-dot {
+    top: 4px;
+    right: auto;
+    left: calc(50% + 6px);
+    border-color: var(--bg-header);
   }
 
   #sidebar {

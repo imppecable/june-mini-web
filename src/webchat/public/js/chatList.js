@@ -668,17 +668,85 @@ function prewarmUpdatesAvatars(data) {
   });
 }
 
+const UPDATES_NL_SEEN_KEY = 'june_updates_seen_nl_v1';
+
+function readNewsletterSeen() {
+  try {
+    const raw = localStorage.getItem(UPDATES_NL_SEEN_KEY);
+    if (!raw) return { maxTs: 0, seen: {} };
+    const parsed = JSON.parse(raw);
+    return {
+      maxTs: Number(parsed?.maxTs) || 0,
+      seen: (parsed?.seen && typeof parsed.seen === 'object') ? parsed.seen : {},
+    };
+  } catch (_) {
+    return { maxTs: 0, seen: {} };
+  }
+}
+
+function writeNewsletterSeen(snapshot) {
+  try {
+    localStorage.setItem(UPDATES_NL_SEEN_KEY, JSON.stringify(snapshot));
+  } catch (_) {}
+}
+
+export function markUpdatesTabSeen(updates = state.updates) {
+  const badge = $('updates-badge');
+  if (badge) {
+    badge.hidden = true;
+    badge.textContent = '';
+  }
+  const channels = updates?.channels;
+  if (!Array.isArray(channels)) return;
+  const prev = readNewsletterSeen();
+  let maxTs = prev.maxTs || 0;
+  const seen = {};
+  for (const ch of channels) {
+    if (!ch?.jid) continue;
+    const chTs = Math.max(Number(ch.lastTs) || 0, Number(ch.lastStatusTs) || 0);
+    if (chTs > maxTs) maxTs = chTs;
+    seen[ch.jid] = {
+      ts: chTs,
+      unread: (Number(ch.unread) || 0) + (Number(ch.statusUnread) || 0),
+    };
+  }
+  writeNewsletterSeen({ maxTs, seen });
+}
+
+function syncUpdatesNewsletterDot(updates) {
+  const badge = $('updates-badge');
+  if (!badge) return;
+  badge.textContent = '';
+  if (state.tab === 'updates') {
+    markUpdatesTabSeen(updates);
+    return;
+  }
+  const { maxTs, seen } = readNewsletterSeen();
+  let hasNewNewsletter = false;
+  for (const ch of (updates?.channels || [])) {
+    if (!ch?.jid || ch.jid === state.currentJid) continue;
+    const totalUnread = (Number(ch.unread) || 0) + (Number(ch.statusUnread) || 0);
+    if (totalUnread <= 0) continue;
+    const chTs = Math.max(Number(ch.lastTs) || 0, Number(ch.lastStatusTs) || 0);
+    const prev = seen[ch.jid];
+    if (!prev) {
+      if (maxTs === 0 || chTs > maxTs) {
+        hasNewNewsletter = true;
+        break;
+      }
+    } else if (chTs > (prev.ts || 0) || totalUnread > (prev.unread || 0)) {
+      hasNewNewsletter = true;
+      break;
+    }
+  }
+  badge.hidden = !hasNewNewsletter;
+}
+
 export async function loadUpdates() {
   try {
     const r = await api('/api/updates');
     state.updates = r;
-    // Count contacts with unviewed status updates (never sum raw status slides like 46/48).
-    const unreadStatuses = (r.statuses || []).filter((s) => (s.unread || 0) > 0).length;
-    const badge = $('updates-badge');
-    if (badge) {
-      badge.hidden = unreadStatuses <= 0;
-      if (unreadStatuses > 0) badge.textContent = unreadStatuses > 99 ? '99+' : String(unreadStatuses);
-    }
+    syncUpdatesNewsletterDot(r);
     prewarmUpdatesAvatars(r);
     if (state.tab === 'updates') renderUpdates();
     const huModal = $('hidden-updates-modal');

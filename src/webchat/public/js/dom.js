@@ -140,6 +140,15 @@ export function preloadAvatar(jid) {
   img.src = `/api/avatar?jid=${encodeURIComponent(key)}`;
 }
 
+// Return an avatar URL for OS notifications only when known valid, else fallback to app icon (avoids 404 delays).
+export function getNotifIconUrl(jid) {
+  const key = String(jid || '');
+  if (key && loadedAvatars.has(key) && !failedAvatars.has(key)) {
+    return `/api/avatar?jid=${encodeURIComponent(key)}`;
+  }
+  return '/icon-192.png';
+}
+
 export function createAvatar(jid, name, sizeClass = '') {
   const box = el('div', `avatar${sizeClass ? ' ' + sizeClass : ''}`);
   updateAvatar(box, jid, name);

@@ -839,8 +839,8 @@ function renderNotificationsSection() {
     const bulb = el('span', 'notif-tip-icon');
     bulb.innerHTML = iconHtml('lightbulb');
     const tipBody = el('div', 'notif-tip-body');
-    tipBody.appendChild(el('div', 'notif-tip-title', 'Not seeing a notification?'));
-    tipBody.appendChild(el('div', 'notif-tip-sub', 'Check that notifications are allowed for your browser in your device settings.'));
+    tipBody.appendChild(el('div', 'notif-tip-title', 'Want drop-down banners in the background?'));
+    tipBody.appendChild(el('div', 'notif-tip-sub', 'On Android, long-press any June Chat notification → Settings → turn on "Pop on screen" / "Floating notifications" so alerts drop down over other apps.'));
     const closeBtn = el('button', 'notif-tip-close');
     closeBtn.type = 'button';
     closeBtn.title = 'Dismiss';

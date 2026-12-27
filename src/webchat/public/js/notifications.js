@@ -5,6 +5,8 @@
 
 import { state, getNotifPrefs } from './state.js';
 import { parseMediaPreview } from './format.js';
+import { createAvatar, getNotifIconUrl } from './dom.js';
+import { iconHtml } from './icons.js';
 
 export const MESSAGE_TONES = [
   { id: 'default', label: 'Default' },
@@ -393,25 +395,168 @@ export function initNotifications(cbs = {}) {
   }
 }
 
-async function showSystemNotification({ title, body, tag, icon, jid, name, isGroup, tab, shouldSound, forceSystemSound = false }) {
+/* ── WhatsApp-Style In-App Top Drop-Down Notification Banner ────────────── */
+let bannerEl = null;
+let bannerTimer = null;
+let bannerAction = null;
+let bannerHovering = false;
+let bannerTouchStartY = 0;
+
+export function dismissNotificationBanner() {
+  clearTimeout(bannerTimer);
+  bannerTimer = null;
+  bannerAction = null;
+  if (bannerEl) {
+    bannerEl.classList.remove('visible', 'pulse', 'is-call');
+    bannerEl.style.transform = '';
+  }
+}
+
+function scheduleBannerHide(ms) {
+  clearTimeout(bannerTimer);
+  bannerTimer = setTimeout(() => {
+    if (!bannerHovering) dismissNotificationBanner();
+  }, ms);
+}
+
+function ensureBannerEl() {
+  if (bannerEl && bannerEl.isConnected) return bannerEl;
+  if (typeof document === 'undefined' || !document.body) return null;
+
+  const root = document.createElement('div');
+  root.id = 'june-notif-banner';
+  root.className = 'june-notif-banner';
+  root.setAttribute('role', 'status');
+  root.setAttribute('aria-live', 'polite');
+
+  root.addEventListener('click', (ev) => {
+    if (ev.target?.closest?.('.june-notif-banner-close')) return;
+    const act = bannerAction;
+    dismissNotificationBanner();
+    if (!act) return;
+    if (act.tab) callbacks.onSwitchTab(act.tab);
+    if (act.jid) callbacks.onOpenChat(act.jid, act.name || act.title || '', !!act.isGroup);
+  });
+
+  root.addEventListener('mouseenter', () => {
+    bannerHovering = true;
+    clearTimeout(bannerTimer);
+  });
+  root.addEventListener('mouseleave', () => {
+    bannerHovering = false;
+    if (root.classList.contains('visible')) scheduleBannerHide(2400);
+  });
+
+  // Swipe-up to dismiss on Android/iOS touchscreens (matching native OS heads-up banners)
+  root.addEventListener('touchstart', (ev) => {
+    bannerTouchStartY = ev.touches?.[0]?.clientY || 0;
+  }, { passive: true });
+  root.addEventListener('touchmove', (ev) => {
+    if (!bannerTouchStartY || !root.classList.contains('visible')) return;
+    const dy = (ev.touches?.[0]?.clientY || 0) - bannerTouchStartY;
+    if (dy < 0) {
+      root.style.transition = 'none';
+      root.style.transform = `translate(-50%, ${Math.max(-120, dy)}px)`;
+    }
+  }, { passive: true });
+  root.addEventListener('touchend', (ev) => {
+    if (!bannerTouchStartY) return;
+    const dy = (ev.changedTouches?.[0]?.clientY || 0) - bannerTouchStartY;
+    bannerTouchStartY = 0;
+    root.style.transition = '';
+    if (dy < -26) {
+      dismissNotificationBanner();
+    } else if (root.classList.contains('visible')) {
+      root.style.transform = '';
+    }
+  }, { passive: true });
+
+  document.body.appendChild(root);
+  bannerEl = root;
+  return root;
+}
+
+export function showBannerNotification({ title, body, jid = '', name = '', isGroup = false, tab = '', isCall = false, durationMs } = {}) {
+  const root = ensureBannerEl();
+  if (!root) return;
+
+  const wasVisible = root.classList.contains('visible');
+  root.textContent = '';
+  root.classList.toggle('is-call', !!isCall);
+  root.style.transform = '';
+
+  const avWrap = document.createElement('div');
+  avWrap.className = 'june-notif-banner-av';
+  avWrap.appendChild(createAvatar(jid || '', title || 'June Chat'));
+  const appBadge = document.createElement('span');
+  appBadge.className = 'june-notif-banner-av-app';
+  appBadge.textContent = 'J';
+  avWrap.appendChild(appBadge);
+
+  const bodyWrap = document.createElement('div');
+  bodyWrap.className = 'june-notif-banner-body';
+
+  const topRow = document.createElement('div');
+  topRow.className = 'june-notif-banner-top';
+  const titleEl = document.createElement('div');
+  titleEl.className = 'june-notif-banner-title';
+  titleEl.textContent = title || 'June Chat';
+  const timeEl = document.createElement('span');
+  timeEl.className = 'june-notif-banner-time';
+  timeEl.textContent = isCall ? 'Incoming call' : 'now';
+  topRow.append(titleEl, timeEl);
+
+  const textEl = document.createElement('div');
+  textEl.className = 'june-notif-banner-text';
+  textEl.textContent = body || 'New message';
+  bodyWrap.append(topRow, textEl);
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'june-notif-banner-close';
+  closeBtn.setAttribute('aria-label', 'Dismiss notification');
+  closeBtn.innerHTML = iconHtml('close');
+  closeBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    dismissNotificationBanner();
+  });
+
+  root.append(avWrap, bodyWrap, closeBtn);
+  bannerAction = { jid, name: name || title || '', isGroup: !!isGroup, tab: tab || '' };
+
+  if (wasVisible) {
+    root.classList.remove('pulse');
+    void root.offsetWidth;
+    root.classList.add('pulse');
+  } else {
+    requestAnimationFrame(() => root.classList.add('visible'));
+  }
+  scheduleBannerHide(durationMs || (isCall ? 7500 : 4800));
+}
+
+async function showSystemNotification({ title, body, tag, icon, jid, name, isGroup, tab, shouldSound, isCall = false, forceSystemSound = false }) {
   if (typeof Notification === 'undefined') {
     return { ok: false, error: 'Notifications API unsupported' };
   }
   if (Notification.permission !== 'granted') {
     return { ok: false, error: `Permission is ${Notification.permission}` };
   }
-  // CRITICAL: When the browser tab is hidden/backgrounded (especially on Android!), Web Audio is
-  // suspended by the OS. Never set `silent: true` when sound is enabled or the OS notification will
-  // arrive completely silently! Let Android/Desktop play its real OS notification sound + vibration.
+  // CRITICAL: Never set `silent: true` when sound is enabled on backgrounded or forced alerts —
+  // Android suppresses heads-up banners and sound for silent notifications.
   const silent = !shouldSound || (!document.hidden && !forceSystemSound);
   const data = { jid: jid || '', name: name || title || '', isGroup: !!isGroup, tab: tab || '' };
   const opts = {
     body: body || 'New message',
     icon: icon || '/icon-192.png',
-    badge: '/icon-192.png',
+    // Crisp transparent monochrome speech-bubble "J" silhouette (avoids Android's solid blank white dot).
+    badge: '/badge-96.png',
+    timestamp: Date.now(),
     silent,
     data,
   };
+  if (isCall) {
+    opts.requireInteraction = true;
+  }
   if (tag) {
     opts.tag = String(tag);
     if (!silent) opts.renotify = true;
@@ -419,7 +564,7 @@ async function showSystemNotification({ title, body, tag, icon, jid, name, isGro
   // Chromium throws `TypeError: Silent notifications must not specify vibration patterns`
   // if `vibrate` (even an empty array `[]`) is present when `silent: true`!
   if (!silent) {
-    opts.vibrate = [180, 80, 180];
+    opts.vibrate = isCall ? [300, 120, 300, 120, 300] : [200, 80, 200];
   }
 
   let lastError = null;
@@ -429,15 +574,19 @@ async function showSystemNotification({ title, body, tag, icon, jid, name, isGro
   const { reg, error: swRegErr } = await ensureServiceWorker();
   if (reg && typeof reg.showNotification === 'function') {
     try {
-      await reg.showNotification(title || 'June Chat', opts);
+      const swOpts = isCall
+        ? { ...opts, actions: [{ action: 'open', title: 'Open call' }] }
+        : opts;
+      await reg.showNotification(title || 'June Chat', swOpts);
       return { ok: true };
     } catch (swErr) {
       lastError = swErr?.message || String(swErr);
-      // Retry with minimal spec-safe options if a mobile Chromium fork rejects vibrate/renotify/badge
+      // Retry without actions/vibrate/renotify if a mobile Chromium fork rejects optional fields
       try {
         await reg.showNotification(title || 'June Chat', {
           body: opts.body,
           icon: opts.icon,
+          badge: opts.badge,
           silent: opts.silent,
           data,
         });
@@ -455,11 +604,12 @@ async function showSystemNotification({ title, body, tag, icon, jid, name, isGro
     const nOpts = {
       body: opts.body,
       icon: opts.icon,
+      badge: opts.badge,
       silent: opts.silent,
     };
     if (tag) {
       nOpts.tag = String(tag);
-      nOpts.renotify = true;
+      if (!silent) nOpts.renotify = true;
     }
     const n = new Notification(title || 'June Chat', nOpts);
     n.onclick = () => {
@@ -474,8 +624,20 @@ async function showSystemNotification({ title, body, tag, icon, jid, name, isGro
   }
 }
 
-/** Fires a real test notification (plays sound + system OS banner on Android & Desktop). */
+/** Fires a real test notification (plays sound + in-app drop-down banner + system OS notification). */
 export async function sendTestNotification() {
+  const prefs = getNotifPrefs();
+  const tone = prefs.messageTone || 'default';
+  const wantSound = tone !== 'none';
+  if (wantSound) {
+    playIncomingSound({ force: true, tone });
+  }
+  // Always preview the WhatsApp-style top drop-down banner inside June Web immediately.
+  showBannerNotification({
+    title: 'June Chat',
+    body: 'This is a test notification.',
+  });
+
   if (typeof Notification === 'undefined') {
     return { ok: false, reason: 'unsupported' };
   }
@@ -483,19 +645,13 @@ export async function sendTestNotification() {
   if (perm === 'default') {
     try { perm = await Notification.requestPermission(); } catch (_) {}
   }
-  const prefs = getNotifPrefs();
-  const tone = prefs.messageTone || 'default';
-  const wantSound = tone !== 'none';
-  if (wantSound) {
-    playIncomingSound({ force: true, tone });
-  }
   if (perm !== 'granted') {
     return { ok: false, reason: perm };
   }
   const res = await showSystemNotification({
     title: 'June Chat',
     body: 'This is a test notification.',
-    tag: 'june-test',
+    tag: `june-test-${Date.now()}`,
     shouldSound: wantSound,
     forceSystemSound: true,
   });
@@ -527,26 +683,39 @@ export function handleIncomingMessageNotification(notify) {
     else playIncomingSound({ tone });
   }
 
-  // Show native OS notification when tab is backgrounded OR another chat is open
-  if (!isViewingThisChat) {
-    const title = notify.name || String(notify.jid).split('@')[0];
-    let body = notify.isReaction ? 'New reaction' : 'New message';
-    if (prefs.preview) {
-      const cleaned = parseMediaPreview(notify.preview || '').text;
-      const text = cleaned || body;
-      body = (isGroup && notify.sender) ? `${notify.sender}: ${text}` : text;
-    }
-    showSystemNotification({
+  if (isViewingThisChat) return;
+
+  const title = notify.name || String(notify.jid).split('@')[0];
+  let body = notify.isReaction ? 'New reaction' : 'New message';
+  if (prefs.preview) {
+    const cleaned = parseMediaPreview(notify.preview || '').text;
+    const text = cleaned || body;
+    body = (isGroup && notify.sender) ? `${notify.sender}: ${text}` : text;
+  }
+
+  if (!document.hidden) {
+    // Foregrounded on another chat/tab -> drop sleek WhatsApp-style top banner (no silent tray clutter!)
+    showBannerNotification({
       title,
       body,
-      tag: `june-msg-${notify.jid}`,
-      icon: `/api/avatar?jid=${encodeURIComponent(notify.jid)}`,
       jid: notify.jid,
       name: title,
       isGroup,
-      shouldSound,
-    }).catch(() => {});
+    });
+    return;
   }
+
+  // Backgrounded -> fire full non-silent native OS notification with crisp June badge & heads-up vibration
+  showSystemNotification({
+    title,
+    body,
+    tag: `june-msg-${notify.jid}`,
+    icon: getNotifIconUrl(notify.jid),
+    jid: notify.jid,
+    name: title,
+    isGroup,
+    shouldSound,
+  }).catch(() => {});
 }
 
 /** Live incoming Status update alert from SSE (respects hidden/muted statuses!). */
@@ -558,21 +727,29 @@ export function handleIncomingStatusNotification(notify) {
 
   const tone = prefs.statusTone || 'default';
   const shouldSound = tone !== 'none';
-  if (!document.hidden && shouldSound && state.tab !== 'updates') {
-    playIncomingSound({ tone });
-  }
-  if (document.hidden) {
-    const title = notify.name || String(notify.sender).split('@')[0];
-    const body = prefs.preview ? (notify.preview || 'Posted a new status update') : 'New status update';
-    showSystemNotification({
+  const title = notify.name || String(notify.sender).split('@')[0];
+  const body = prefs.preview ? (notify.preview || 'Posted a new status update') : 'New status update';
+
+  if (!document.hidden) {
+    if (state.tab === 'updates') return;
+    if (shouldSound) playIncomingSound({ tone });
+    showBannerNotification({
       title: `${title} · Status`,
       body,
-      tag: `june-status-${notify.sender}`,
-      icon: `/api/avatar?jid=${encodeURIComponent(notify.sender)}`,
+      jid: notify.sender,
       tab: 'updates',
-      shouldSound,
-    }).catch(() => {});
+    });
+    return;
   }
+
+  showSystemNotification({
+    title: `${title} · Status`,
+    body,
+    tag: `june-status-${notify.sender}`,
+    icon: getNotifIconUrl(notify.sender),
+    tab: 'updates',
+    shouldSound,
+  }).catch(() => {});
 }
 
 /** Live incoming ringing call alert from SSE. */
@@ -584,21 +761,36 @@ export function handleIncomingCallNotification(notify) {
 
   const tone = prefs.callTone || 'default';
   const shouldSound = tone !== 'none';
-  if (!document.hidden && shouldSound) {
-    playCallAlertSound();
+  const title = notify.name || String(notify.jid).split('@')[0];
+  const body = notify.isVideo ? 'Incoming video call' : 'Incoming voice call';
+
+  if (!document.hidden) {
+    if (shouldSound) playCallAlertSound();
+    const voipPopup = document.getElementById('voip-incoming-popup');
+    const voipVisible = voipPopup && !voipPopup.hidden;
+    if (!voipVisible) {
+      showBannerNotification({
+        title,
+        body,
+        jid: notify.jid,
+        name: title,
+        isGroup: false,
+        isCall: true,
+      });
+    }
+    return;
   }
-  if (document.hidden || state.currentJid !== notify.jid) {
-    const title = notify.name || String(notify.jid).split('@')[0];
-    showSystemNotification({
-      title,
-      body: notify.isVideo ? 'Incoming video call' : 'Incoming voice call',
-      tag: `june-call-${notify.id || notify.jid}`,
-      icon: `/api/avatar?jid=${encodeURIComponent(notify.jid)}`,
-      jid: notify.jid,
-      name: title,
-      isGroup: false,
-      shouldSound,
-      forceSystemSound: true,
-    }).catch(() => {});
-  }
+
+  showSystemNotification({
+    title,
+    body,
+    tag: `june-call-${notify.id || notify.jid}`,
+    icon: getNotifIconUrl(notify.jid),
+    jid: notify.jid,
+    name: title,
+    isGroup: false,
+    shouldSound,
+    isCall: true,
+    forceSystemSound: true,
+  }).catch(() => {});
 }

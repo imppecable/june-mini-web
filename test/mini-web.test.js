@@ -4297,12 +4297,20 @@ test('21. Notifications & Presence: /sw.js served at root, visibility-driven ava
     let ac = null;
 
     try {
-        // 1) Root /sw.js served with Service-Worker-Allowed: / for Android Chrome notifications
+        // 1) Root /sw.js and monochrome Android /badge-96.png served at root
         const swRes = await fetch(`${base}/sw.js`);
         assert.equal(swRes.status, 200);
         assert.equal(swRes.headers.get('service-worker-allowed'), '/');
         const swBody = await swRes.text();
         assert.ok(swBody.includes('notificationclick'), '/sw.js includes notificationclick handler');
+        const badgeRes = await fetch(`${base}/badge-96.png`);
+        assert.equal(badgeRes.status, 200);
+        assert.ok(String(badgeRes.headers.get('content-type') || '').includes('image/png'), '/badge-96.png serves PNG');
+        const notifJs = await (await fetch(`${base}/webchat-assets/js/notifications.js`)).text();
+        assert.ok(notifJs.includes("badge: '/badge-96.png'"), 'notifications.js uses monochrome /badge-96.png status badge');
+        assert.ok(notifJs.includes('showBannerNotification'), 'notifications.js includes top drop-down banner');
+        const chatListJs = await (await fetch(`${base}/webchat-assets/js/chatList.js`)).text();
+        assert.ok(chatListJs.includes('markUpdatesTabSeen') && chatListJs.includes('syncUpdatesNewsletterDot'), 'chatList.js drives Updates dot from newsletters and clears on tab open');
 
         const phone = '2348095556666';
         const pair = await reqJson(base, '/api/hub/pair', {

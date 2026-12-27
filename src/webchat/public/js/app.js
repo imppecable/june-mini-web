@@ -4,14 +4,14 @@ import { api, postJson, createEventStream } from './api.js';
 import { $, createAvatar, toast } from './dom.js';
 import { hydrateIcons, iconHtml } from './icons.js';
 import { state, getTheme, setTheme, isTouchDevice, getNotifPrefs } from './state.js';
-import { initChatList, loadChats, renderChats, highlightActiveChat, loadUpdates, renderUpdates, loadCalls, renderCalls, applyLiveChatStatus } from './chatList.js';
+import { initChatList, loadChats, renderChats, highlightActiveChat, loadUpdates, renderUpdates, markUpdatesTabSeen, loadCalls, renderCalls, applyLiveChatStatus } from './chatList.js';
 import { initMessages, loadMessages, renderMessages, renderPresence, renderHeaderAbout, applyLivePresence, triggerBusinessIntro, resetBusinessIntro, resetThreadDom, hydrateCachedThread, renderThreadSkeleton, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup, applyLiveStatusUpdate } from './messages.js';
 import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
 import { initModals, openForwardModal, openInfoModal, openStatusViewer, closeNewChat, closeStatusViewer } from './modals.js';
 import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
 import { initSettings, openSettings, handleSettingsBack, isSettingsOpen } from './settings.js';
 import { initMetaAi, closeMetaAi, isMetaAiOpen, handleMetaAiProgress, handleMetaAiDone, handleMetaAiError, handleMetaAiSync } from './metaAi.js';
-import { initNotifications, handleIncomingMessageNotification, handleIncomingStatusNotification, handleIncomingCallNotification, playOutgoingSound } from './notifications.js';
+import { initNotifications, handleIncomingMessageNotification, handleIncomingStatusNotification, handleIncomingCallNotification, playOutgoingSound, dismissNotificationBanner } from './notifications.js';
 import { initVoip, applyVoipState, syncChatHeaderCallButtons, placeCall } from './voip.js';
 
 hydrateIcons(document);
@@ -117,6 +117,7 @@ function syncHeadStatusRing() {
 /* ── Open / Close Conversation ──────────────────────────────────────────── */
 function openChat(jid, name, isGroup, jumpMsgId = null) {
   if (!jid) return;
+  dismissNotificationBanner();
   const switching = state.currentJid !== jid;
   if (switching) {
     stopTyping();
@@ -335,7 +336,7 @@ function setTab(tab) {
   $('calls-list').hidden = tab !== 'calls';
 
   if (tab === 'chats') renderChats();
-  else if (tab === 'updates') { renderUpdates(); loadUpdates(); }
+  else if (tab === 'updates') { markUpdatesTabSeen(); renderUpdates(); loadUpdates(); }
   else if (tab === 'calls') { renderCalls(); loadCalls(); }
 }
 
