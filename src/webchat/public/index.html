@@ -173,6 +173,40 @@
       <!-- Popovers anchored above composer -->
       <div id="mention-list" class="popover-panel" hidden></div>
       <div id="emoji-panel" class="popover-panel emoji-panel" hidden></div>
+      <div id="attach-menu" class="attach-menu" role="menu" aria-label="Attach" hidden>
+        <button class="attach-item" type="button" role="menuitem" data-attach="document">
+          <span class="attach-ico att-doc" data-icon="attDocument"></span>
+          <span class="attach-lbl">Document</span>
+        </button>
+        <button class="attach-item" type="button" role="menuitem" data-attach="media">
+          <span class="attach-ico att-media" data-icon="attGallery"></span>
+          <span class="attach-lbl">Photos &amp; videos</span>
+        </button>
+        <button class="attach-item" type="button" role="menuitem" data-attach="camera">
+          <span class="attach-ico att-cam" data-icon="attCamera"></span>
+          <span class="attach-lbl">Camera</span>
+        </button>
+        <button class="attach-item" type="button" role="menuitem" data-attach="audio">
+          <span class="attach-ico att-aud" data-icon="attAudio"></span>
+          <span class="attach-lbl">Audio</span>
+        </button>
+        <button class="attach-item" type="button" role="menuitem" data-attach="contact">
+          <span class="attach-ico att-con" data-icon="attContact"></span>
+          <span class="attach-lbl">Contact</span>
+        </button>
+        <button class="attach-item" type="button" role="menuitem" data-attach="poll">
+          <span class="attach-ico att-poll" data-icon="attPoll"></span>
+          <span class="attach-lbl">Poll</span>
+        </button>
+        <button class="attach-item" type="button" role="menuitem" data-attach="event">
+          <span class="attach-ico att-ev" data-icon="attEvent"></span>
+          <span class="attach-lbl">Event</span>
+        </button>
+        <button class="attach-item" type="button" role="menuitem" data-attach="sticker">
+          <span class="attach-ico att-stk" data-icon="attSticker"></span>
+          <span class="attach-lbl">New sticker</span>
+        </button>
+      </div>
 
       <!-- Reply / Edit banner -->
       <div id="reply-bar" class="reply-bar" hidden>
@@ -199,8 +233,11 @@
       <form id="send-form" class="composer" novalidate>
         <div class="composer-pill">
           <button id="emoji-btn" class="icon-btn comp-btn" type="button" title="Emoji" aria-label="Emoji" disabled data-icon="emoji"></button>
-          <button id="attach-btn" class="icon-btn comp-btn" type="button" title="Attach file" aria-label="Attach file" disabled data-icon="attach"></button>
-          <input id="attach-input" type="file" hidden>
+          <button id="attach-btn" class="icon-btn comp-btn" type="button" title="Attach" aria-label="Attach" aria-haspopup="menu" aria-expanded="false" disabled data-icon="attach"></button>
+          <input id="attach-doc-input" type="file" hidden>
+          <input id="attach-media-input" type="file" accept="image/*,video/*" hidden>
+          <input id="attach-audio-input" type="file" accept="audio/*" hidden>
+          <input id="attach-sticker-input" type="file" accept="image/*" hidden>
           <div id="compose-input-wrap" class="compose-input-wrap">
             <div id="send-preview" class="send-preview" aria-hidden="true"></div>
             <textarea id="send-text" rows="1" placeholder="Type a message" maxlength="4000" disabled></textarea>
@@ -480,6 +517,119 @@
     <div class="modal-actions">
       <button id="poll-cancel" class="btn-secondary" type="button">Cancel</button>
       <button id="poll-create" class="btn-primary" type="button">Send poll</button>
+    </div>
+  </div>
+</div>
+
+<!-- Document / Audio Preview Modal -->
+<div id="file-preview-modal" class="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3 id="fp-title">Send document</h3>
+      <button id="fp-close" class="icon-btn sm" type="button" aria-label="Close" data-icon="close"></button>
+    </div>
+    <div class="fp-box">
+      <div id="fp-icon" class="fp-icon"></div>
+      <div class="fp-meta">
+        <div id="fp-name" class="fp-name"></div>
+        <div id="fp-size" class="fp-size"></div>
+      </div>
+    </div>
+    <audio id="fp-audio" class="fp-audio" controls hidden></audio>
+    <input id="fp-caption" class="modal-input" placeholder="Add a caption…" maxlength="1000" autocomplete="off">
+    <div class="modal-actions">
+      <button id="fp-cancel" class="btn-secondary" type="button">Cancel</button>
+      <button id="fp-send" class="btn-primary" type="button">Send</button>
+    </div>
+  </div>
+</div>
+
+<!-- Send Contact Modal -->
+<div id="contact-modal" class="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3>Send contact</h3>
+      <button id="con-close" class="icon-btn sm" type="button" aria-label="Close" data-icon="close"></button>
+    </div>
+    <div class="con-tabs">
+      <button id="con-tab-list" class="con-tab on" type="button">Contacts</button>
+      <button id="con-tab-custom" class="con-tab" type="button">Custom number</button>
+    </div>
+    <div id="con-pane-list">
+      <input id="con-search" class="modal-input" placeholder="Search contacts or phone…" autocomplete="off">
+      <div id="con-list" class="modal-list"></div>
+    </div>
+    <div id="con-pane-custom" hidden>
+      <input id="con-custom-name" class="modal-input" placeholder="Contact name" maxlength="100" autocomplete="off">
+      <input id="con-custom-phone" class="modal-input" placeholder="Phone number with country code (e.g. 2348012345678)" maxlength="20" inputmode="tel" autocomplete="off">
+    </div>
+    <div class="modal-actions">
+      <button id="con-cancel" class="btn-secondary" type="button">Cancel</button>
+      <button id="con-send" class="btn-primary" type="button">Send contact</button>
+    </div>
+  </div>
+</div>
+
+<!-- Create Event Modal -->
+<div id="event-modal" class="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3>Create event</h3>
+      <button id="ev-close" class="icon-btn sm" type="button" aria-label="Close" data-icon="close"></button>
+    </div>
+    <input id="ev-name" class="modal-input" placeholder="Event name" maxlength="100" autocomplete="off">
+    <textarea id="ev-desc" class="modal-input modal-textarea" rows="2" placeholder="Description (optional)" maxlength="500"></textarea>
+    <div class="ev-grid">
+      <label class="ev-field">
+        <span>Start date &amp; time</span>
+        <input id="ev-start" class="modal-input" type="datetime-local">
+      </label>
+      <label class="ev-field">
+        <span>End date &amp; time (optional)</span>
+        <input id="ev-end" class="modal-input" type="datetime-local">
+      </label>
+    </div>
+    <input id="ev-location" class="modal-input" placeholder="Location (optional)" maxlength="140" autocomplete="off">
+    <label class="ev-field">
+      <span>WhatsApp call link</span>
+      <select id="ev-call" class="modal-input">
+        <option value="">None</option>
+        <option value="video">Video call</option>
+        <option value="audio">Voice call</option>
+      </select>
+    </label>
+    <label class="check-row"><input type="checkbox" id="ev-guests"><span>Allow guests</span></label>
+    <div class="modal-actions">
+      <button id="ev-cancel" class="btn-secondary" type="button">Cancel</button>
+      <button id="ev-create" class="btn-primary" type="button">Send event</button>
+    </div>
+  </div>
+</div>
+
+<!-- New Sticker Studio Modal -->
+<div id="sticker-modal" class="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3>Create sticker</h3>
+      <button id="stk-close" class="icon-btn sm" type="button" aria-label="Close" data-icon="close"></button>
+    </div>
+    <div class="stk-stage">
+      <canvas id="stk-canvas" width="512" height="512"></canvas>
+    </div>
+    <div class="stk-shapes" role="group" aria-label="Sticker shape">
+      <button class="stk-shape on" type="button" data-stk-shape="contain">Full</button>
+      <button class="stk-shape" type="button" data-stk-shape="square">Square</button>
+      <button class="stk-shape" type="button" data-stk-shape="rounded">Rounded</button>
+      <button class="stk-shape" type="button" data-stk-shape="circle">Circle</button>
+    </div>
+    <div class="stk-text-row">
+      <input id="stk-text" class="modal-input" placeholder="Add sticker text (optional)…" maxlength="40" autocomplete="off">
+      <input id="stk-color" class="stk-color" type="color" value="#ffffff" title="Text color" aria-label="Text color">
+    </div>
+    <div class="modal-actions">
+      <button id="stk-pick-another" class="btn-ghost" type="button">Change image</button>
+      <button id="stk-cancel" class="btn-secondary" type="button">Cancel</button>
+      <button id="stk-send" class="btn-primary" type="button">Send sticker</button>
     </div>
   </div>
 </div>

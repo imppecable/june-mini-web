@@ -738,6 +738,126 @@ test('4. Persistent LID<->PN seeding, live incoming/outgoing call cards, no stal
         assert.equal(ptvRow.media.seconds, 6);
         assert.ok(vidRow && vidRow.media, 'regular video row returned');
         assert.equal(vidRow.media.ptv, false, 'regular videoMessage carries media.ptv === false');
+
+        // 6. WhatsApp Web 8-function attachment menu backend APIs:
+        //    Document (asDocument), Audio, New Sticker (WebP), Contact (vCard), and Event
+        const sentBefore = sock.sent.length;
+        const fakeB64 = Buffer.from('RIFF....WEBP').toString('base64');
+
+        // 6a. Document forced as document even when mime is image/png
+        const docRes = await reqJson(base, '/api/send', {
+            method: 'POST',
+            cookie,
+            body: {
+                jid: peerPn,
+                text: 'Uncompressed HD file',
+                media: { mime: 'image/png', fileName: 'diagram.png', data: fakeB64, kind: 'document', asDocument: true },
+            },
+        });
+        assert.equal(docRes.status, 200);
+        const docCall = sock.sent[sentBefore];
+        assert.ok(Buffer.isBuffer(docCall.content.document), 'asDocument sends as document buffer');
+        assert.equal(docCall.content.fileName, 'diagram.png');
+        assert.equal(docCall.content.caption, 'Uncompressed HD file');
+
+        // 6b. Audio attachment (non-PTT)
+        const audRes = await reqJson(base, '/api/send', {
+            method: 'POST',
+            cookie,
+            body: {
+                jid: peerPn,
+                media: { mime: 'audio/mpeg', fileName: 'track.mp3', data: fakeB64, kind: 'audio' },
+            },
+        });
+        assert.equal(audRes.status, 200);
+        const audCall = sock.sent[sentBefore + 1];
+        assert.ok(Buffer.isBuffer(audCall.content.audio));
+        assert.equal(audCall.content.ptt, false);
+
+        // 6c. New sticker (WebP)
+        const stkRes = await reqJson(base, '/api/send', {
+            method: 'POST',
+            cookie,
+            body: {
+                jid: peerPn,
+                media: { mime: 'image/webp', fileName: 'sticker.webp', data: fakeB64, kind: 'sticker' },
+            },
+        });
+        assert.equal(stkRes.status, 200);
+        const stkCall = sock.sent[sentBefore + 2];
+        assert.ok(Buffer.isBuffer(stkCall.content.sticker), 'sticker kind sends sticker buffer');
+
+        // 6d. Contact sharing (vCard 3.0)
+        const conRes = await reqJson(base, '/api/contact', {
+            method: 'POST',
+            cookie,
+            body: {
+                jid: peerPn,
+                contacts: [{ name: 'Israel Boss', phone: '+2349127747465' }],
+            },
+        });
+        assert.equal(conRes.status, 200);
+        const conCall = sock.sent[sentBefore + 3];
+        assert.equal(conCall.content.contacts.displayName, 'Israel Boss');
+        assert.match(conCall.content.contacts.contacts[0].vcard, /waid=2349127747465/);
+
+        // 6e. Event creation
+        const evStart = new Date(Date.now() + 3600 * 1000).toISOString();
+        const evRes = await reqJson(base, '/api/event', {
+            method: 'POST',
+            cookie,
+            body: {
+                jid: peerPn,
+                name: 'Team Standup',
+                description: 'Weekly sync',
+                startTime: evStart,
+                location: 'Lagos HQ',
+                call: 'video',
+                extraGuestsAllowed: true,
+            },
+        });
+        assert.equal(evRes.status, 200);
+        const evCall = sock.sent[sentBefore + 4];
+        assert.equal(evCall.content.event.name, 'Team Standup');
+        assert.equal(evCall.content.event.location.name, 'Lagos HQ');
+        assert.equal(evCall.content.event.call, 'video');
+        assert.equal(evCall.content.event.extraGuestsAllowed, true);
+
+        // 6f. Incoming eventMessage & contactMessage expose structured event / contacts DTOs
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [
+                {
+                    key: { id: 'M_EV_1', remoteJid: peerPn, fromMe: false },
+                    message: {
+                        eventMessage: {
+                            name: 'Launch Party',
+                            description: 'Bring snacks',
+                            startTime: Math.floor(Date.now() / 1000) + 7200,
+                            location: { name: 'Victoria Island' },
+                        },
+                    },
+                    messageTimestamp: t7 + 10,
+                },
+                {
+                    key: { id: 'M_CON_1', remoteJid: peerPn, fromMe: false },
+                    message: {
+                        contactMessage: {
+                            displayName: 'Efe',
+                            vcard: 'BEGIN:VCARD\nVERSION:3.0\nFN:Efe\nTEL;type=CELL;waid=2348011122233:+2348011122233\nEND:VCARD',
+                        },
+                    },
+                    messageTimestamp: t7 + 11,
+                },
+            ],
+        });
+        const msgsAfterCards = await reqJson(base, `/api/messages?jid=${encodeURIComponent(peerPn)}`, { cookie });
+        const evRow = (msgsAfterCards.json.messages || []).find((m) => m.id === 'M_EV_1');
+        const conRow = (msgsAfterCards.json.messages || []).find((m) => m.id === 'M_CON_1');
+        assert.equal(evRow?.event?.name, 'Launch Party');
+        assert.equal(evRow?.event?.location, 'Victoria Island');
+        assert.equal(conRow?.contacts?.[0]?.name, 'Efe');
+        assert.equal(conRow?.contacts?.[0]?.phone, '2348011122233');
     } finally {
         await srv.stop();
         fs.rmSync(tmpDir, { recursive: true, force: true });

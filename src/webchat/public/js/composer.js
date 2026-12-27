@@ -1,8 +1,10 @@
 // Composer: auto-grow textarea, Mic/Send toggle, Reply/Edit, Mentions, Emoji, Attachments, Voice & Polls
 
 import { api, postJson } from './api.js';
-import { $, el, fmtDuration, toast } from './dom.js';
+import { $, el, fmtDuration, fmtBytes, createAvatar, toast } from './dom.js';
 import { setFormattedSingleLine, renderComposerPreview } from './format.js';
+import { iconHtml } from './icons.js';
+import { openChatCamera, openChatMediaPreview } from './modals.js';
 import { state, MEDIA_LABELS, isTouchDevice } from './state.js';
 
 let callbacks = {
@@ -21,6 +23,10 @@ export function initComposer(cbs) {
   buildEmojiPanel();
   bindComposerInput();
   bindAttachments();
+  bindFilePreviewModal();
+  bindContactModal();
+  bindEventModal();
+  bindStickerModal();
   bindVoiceRecorder();
   bindPollModal();
 }
@@ -270,6 +276,7 @@ function buildEmojiPanel() {
   btn.addEventListener('click', (ev) => {
     ev.stopPropagation();
     $('mention-list').hidden = true;
+    setAttachMenuOpen(false);
     panel.hidden = !panel.hidden;
   });
 
@@ -294,6 +301,7 @@ export function closePopovers() {
   const ml = $('mention-list');
   if (ep) ep.hidden = true;
   if (ml) ml.hidden = true;
+  setAttachMenuOpen(false);
 }
 
 /* ── Group @Mentions ────────────────────────────────────────────────────── */
@@ -375,7 +383,7 @@ function collectMentions(text) {
   return out;
 }
 
-/* ── Attachments ────────────────────────────────────────────────────────── */
+/* ── Attachments (WhatsApp Web 8-item menu) ─────────────────────────────── */
 function readAsDataUrl(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -385,34 +393,595 @@ function readAsDataUrl(blob) {
   });
 }
 
+function setAttachMenuOpen(open) {
+  const menu = $('attach-menu');
+  const btn = $('attach-btn');
+  if (!menu) return;
+  const shouldOpen = !!open && !!state.currentJid && !!state.connected;
+  menu.hidden = !shouldOpen;
+  if (btn) {
+    btn.classList.toggle('is-open', shouldOpen);
+    btn.setAttribute('aria-expanded', shouldOpen ? 'true' : 'false');
+  }
+}
+
+function onAttachmentSent() {
+  setReply(null);
+  callbacks.onAfterSend();
+}
+
 function bindAttachments() {
   const btn = $('attach-btn');
-  const inp = $('attach-input');
-  btn?.addEventListener('click', () => {
-    if (state.currentJid && state.connected) inp.click();
+  const menu = $('attach-menu');
+  const docInp = $('attach-doc-input');
+  const mediaInp = $('attach-media-input');
+  const audioInp = $('attach-audio-input');
+  const stickerInp = $('attach-sticker-input');
+
+  btn?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (!state.currentJid || !state.connected) return;
+    const ep = $('emoji-panel');
+    const ml = $('mention-list');
+    if (ep) ep.hidden = true;
+    if (ml) ml.hidden = true;
+    setAttachMenuOpen(menu?.hidden);
   });
-  inp?.addEventListener('change', async (ev) => {
+
+  document.addEventListener('click', (ev) => {
+    if (!menu || menu.hidden) return;
+    if (!ev.target.closest('#attach-menu, #attach-btn')) setAttachMenuOpen(false);
+  });
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && menu && !menu.hidden) setAttachMenuOpen(false);
+  });
+
+  menu?.querySelectorAll('[data-attach]').forEach((item) => {
+    item.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const action = item.dataset.attach;
+      setAttachMenuOpen(false);
+      if (!state.currentJid || !state.connected) return;
+      if (action === 'document') {
+        docInp?.click();
+      } else if (action === 'media') {
+        mediaInp?.click();
+      } else if (action === 'camera') {
+        openChatCamera(state.currentJid, { onSent: onAttachmentSent });
+      } else if (action === 'audio') {
+        audioInp?.click();
+      } else if (action === 'contact') {
+        if (state.currentIsChannel) { toast('Contacts cannot be shared in channels'); return; }
+        openContactModal();
+      } else if (action === 'poll') {
+        openPollModal();
+      } else if (action === 'event') {
+        if (state.currentIsChannel) { toast('Events cannot be created in channels'); return; }
+        openEventModal();
+      } else if (action === 'sticker') {
+        stickerInp?.click();
+      }
+    });
+  });
+
+  docInp?.addEventListener('change', (ev) => {
     const file = ev.target.files?.[0];
     ev.target.value = '';
     if (!file || !state.currentJid) return;
     if (file.size > 15 * 1024 * 1024) { toast('File is too large (max 15 MB)'); return; }
-    toast(`Sending ${file.name}…`);
-    btn.disabled = true;
+    openFilePreviewModal(file, 'document');
+  });
+
+  mediaInp?.addEventListener('change', (ev) => {
+    const file = ev.target.files?.[0];
+    ev.target.value = '';
+    if (!file || !state.currentJid) return;
+    if (file.size > 15 * 1024 * 1024) { toast('File is too large (max 15 MB)'); return; }
+    openChatMediaPreview(file, state.currentJid, { onSent: onAttachmentSent });
+  });
+
+  audioInp?.addEventListener('change', (ev) => {
+    const file = ev.target.files?.[0];
+    ev.target.value = '';
+    if (!file || !state.currentJid) return;
+    if (file.size > 15 * 1024 * 1024) { toast('Audio is too large (max 15 MB)'); return; }
+    openFilePreviewModal(file, 'audio');
+  });
+
+  stickerInp?.addEventListener('change', (ev) => {
+    const file = ev.target.files?.[0];
+    ev.target.value = '';
+    if (!file || !state.currentJid) return;
+    if (file.size > 15 * 1024 * 1024) { toast('Image is too large (max 15 MB)'); return; }
+    openStickerModal(file);
+  });
+}
+
+/* ── Document & Audio Preview Modal ─────────────────────────────────────── */
+let pendingPreviewFile = null;
+let pendingPreviewMode = 'document';
+let pendingAudioUrl = null;
+
+function closeFilePreviewModal() {
+  const modal = $('file-preview-modal');
+  if (modal) modal.hidden = true;
+  const audioEl = $('fp-audio');
+  if (audioEl) {
+    audioEl.pause();
+    audioEl.removeAttribute('src');
+    audioEl.hidden = true;
+  }
+  if (pendingAudioUrl) {
+    URL.revokeObjectURL(pendingAudioUrl);
+    pendingAudioUrl = null;
+  }
+  pendingPreviewFile = null;
+}
+
+function openFilePreviewModal(file, mode) {
+  closeFilePreviewModal();
+  pendingPreviewFile = file;
+  pendingPreviewMode = mode === 'audio' ? 'audio' : 'document';
+  const isAudio = pendingPreviewMode === 'audio';
+  $('fp-title').textContent = isAudio ? 'Send audio' : 'Send document';
+  const icoEl = $('fp-icon');
+  if (icoEl) {
+    icoEl.className = 'fp-icon ' + (isAudio ? 'att-aud' : 'att-doc');
+    icoEl.innerHTML = iconHtml(isAudio ? 'attAudio' : 'attDocument');
+  }
+  $('fp-name').textContent = file.name || (isAudio ? 'Audio file' : 'Document');
+  $('fp-size').textContent = `${fmtBytes(file.size)}${file.type ? ` · ${file.type}` : ''}`;
+  const audioEl = $('fp-audio');
+  if (audioEl) {
+    if (isAudio) {
+      pendingAudioUrl = URL.createObjectURL(file);
+      audioEl.src = pendingAudioUrl;
+      audioEl.hidden = false;
+    } else {
+      audioEl.hidden = true;
+    }
+  }
+  const cap = $('fp-caption');
+  if (cap) {
+    cap.value = '';
+    cap.hidden = isAudio;
+  }
+  $('file-preview-modal').hidden = false;
+  if (!isAudio && cap) cap.focus();
+}
+
+function bindFilePreviewModal() {
+  $('fp-close')?.addEventListener('click', closeFilePreviewModal);
+  $('fp-cancel')?.addEventListener('click', closeFilePreviewModal);
+  $('file-preview-modal')?.addEventListener('click', (ev) => {
+    if (ev.target === $('file-preview-modal')) closeFilePreviewModal();
+  });
+  $('fp-caption')?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      $('fp-send')?.click();
+    }
+  });
+  $('fp-send')?.addEventListener('click', async () => {
+    if (!pendingPreviewFile || !state.currentJid) return;
+    const file = pendingPreviewFile;
+    const mode = pendingPreviewMode;
+    const caption = mode === 'document' ? ($('fp-caption')?.value || '').trim() : '';
+    const sendBtn = $('fp-send');
+    sendBtn.disabled = true;
+    toast(`Sending ${file.name || mode}…`);
     try {
       const dataUrl = await readAsDataUrl(file);
       const base64 = String(dataUrl).split(',')[1];
       const body = {
         jid: state.currentJid,
-        media: { mime: file.type || 'application/octet-stream', fileName: file.name, data: base64 },
+        ...(caption ? { text: caption } : {}),
+        media: {
+          mime: file.type || (mode === 'audio' ? 'audio/mpeg' : 'application/octet-stream'),
+          fileName: file.name || (mode === 'audio' ? 'audio.mp3' : 'file'),
+          data: base64,
+          kind: mode,
+          asDocument: mode === 'document',
+        },
       };
       if (state.replyTo) body.quotedMsgId = state.replyTo.id;
       await postJson('/api/send', body);
-      setReply(null);
-      callbacks.onAfterSend();
+      closeFilePreviewModal();
+      onAttachmentSent();
     } catch (err) {
       toast(err.message || 'Upload failed');
     } finally {
-      updateComposerState();
+      sendBtn.disabled = false;
+    }
+  });
+}
+
+/* ── Contact Picker Modal ───────────────────────────────────────────────── */
+let contactTab = 'list';
+const selectedContacts = new Map();
+
+function closeContactModal() {
+  const modal = $('contact-modal');
+  if (modal) modal.hidden = true;
+  selectedContacts.clear();
+}
+
+function setContactTab(tab) {
+  contactTab = tab === 'custom' ? 'custom' : 'list';
+  $('con-tab-list')?.classList.toggle('on', contactTab === 'list');
+  $('con-tab-custom')?.classList.toggle('on', contactTab === 'custom');
+  if ($('con-pane-list')) $('con-pane-list').hidden = contactTab !== 'list';
+  if ($('con-pane-custom')) $('con-pane-custom').hidden = contactTab !== 'custom';
+  updateContactSendBtn();
+  if (contactTab === 'custom') $('con-custom-name')?.focus();
+  else $('con-search')?.focus();
+}
+
+function updateContactSendBtn() {
+  const btn = $('con-send');
+  if (!btn) return;
+  if (contactTab === 'custom') {
+    btn.textContent = 'Send contact';
+    return;
+  }
+  const n = selectedContacts.size;
+  btn.textContent = n > 1 ? `Send ${n} contacts` : 'Send contact';
+}
+
+function collectShareableContacts() {
+  const byPhone = new Map();
+  const add = (name, rawPhone, jid) => {
+    const phone = String(rawPhone || jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+    if (phone.length < 6 || phone.length > 16) return;
+    if (byPhone.has(phone)) {
+      const prev = byPhone.get(phone);
+      if ((!prev.name || prev.name.startsWith('+')) && name) prev.name = name;
+      return;
+    }
+    byPhone.set(phone, {
+      jid: jid || `${phone}@s.whatsapp.net`,
+      name: String(name || '').trim() || `+${phone}`,
+      phone,
+    });
+  };
+  for (const c of state.chats || []) {
+    if (!c.isGroup && !c.jid.endsWith('@newsletter') && !c.jid.endsWith('@lid')) {
+      add(c.name || c.pushName, c.number || c.jid, c.jid);
+    }
+  }
+  for (const c of state.people?.frequent || []) add(c.name, c.number || c.jid, c.jid);
+  for (const c of state.people?.saved || []) add(c.name, c.number || c.jid, c.jid);
+  return [...byPhone.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function renderContactList() {
+  const box = $('con-list');
+  if (!box) return;
+  box.textContent = '';
+  const q = ($('con-search')?.value || '').trim().toLowerCase();
+  const qDigits = q.replace(/\D/g, '');
+  const list = collectShareableContacts().filter((c) => {
+    if (!q) return true;
+    return c.name.toLowerCase().includes(q) || (qDigits && c.phone.includes(qDigits)) || c.phone.includes(q);
+  });
+
+  if (!list.length) {
+    box.appendChild(el('div', 'list-empty', 'No matching contacts. Use the "Custom number" tab to enter any phone number.'));
+    return;
+  }
+
+  for (const c of list.slice(0, 120)) {
+    const row = el('div', 'nc-row con-row' + (selectedContacts.has(c.phone) ? ' on' : ''));
+    row.appendChild(createAvatar(c.jid, c.name, 'xs'));
+    const col = el('div', 'nc-text');
+    col.append(el('div', 'nc-name', c.name), el('div', 'nc-sub', '+' + c.phone));
+    const chk = el('span', 'nc-radio' + (selectedContacts.has(c.phone) ? ' on' : ''));
+    row.append(col, chk);
+    row.addEventListener('click', () => {
+      if (selectedContacts.has(c.phone)) {
+        selectedContacts.delete(c.phone);
+      } else {
+        if (selectedContacts.size >= 20) { toast('Max 20 contacts at once'); return; }
+        selectedContacts.set(c.phone, { name: c.name, phone: c.phone });
+      }
+      const on = selectedContacts.has(c.phone);
+      row.classList.toggle('on', on);
+      chk.classList.toggle('on', on);
+      updateContactSendBtn();
+    });
+    box.appendChild(row);
+  }
+}
+
+async function openContactModal() {
+  selectedContacts.clear();
+  if ($('con-search')) $('con-search').value = '';
+  if ($('con-custom-name')) $('con-custom-name').value = '';
+  if ($('con-custom-phone')) $('con-custom-phone').value = '';
+  setContactTab('list');
+  $('contact-modal').hidden = false;
+  renderContactList();
+  try {
+    state.people = await api('/api/people');
+    renderContactList();
+  } catch (_) {}
+}
+
+function bindContactModal() {
+  $('con-close')?.addEventListener('click', closeContactModal);
+  $('con-cancel')?.addEventListener('click', closeContactModal);
+  $('contact-modal')?.addEventListener('click', (ev) => {
+    if (ev.target === $('contact-modal')) closeContactModal();
+  });
+  $('con-tab-list')?.addEventListener('click', () => setContactTab('list'));
+  $('con-tab-custom')?.addEventListener('click', () => setContactTab('custom'));
+  $('con-search')?.addEventListener('input', renderContactList);
+  $('con-send')?.addEventListener('click', async () => {
+    if (!state.currentJid) return;
+    let payloadContacts = [];
+    if (contactTab === 'custom') {
+      const name = ($('con-custom-name')?.value || '').trim();
+      const phone = ($('con-custom-phone')?.value || '').replace(/\D/g, '');
+      if (phone.length < 7 || phone.length > 16) {
+        toast('Enter a valid phone number with country code');
+        return;
+      }
+      payloadContacts = [{ name: name || `+${phone}`, phone }];
+    } else {
+      payloadContacts = [...selectedContacts.values()];
+      if (!payloadContacts.length) {
+        toast('Select at least one contact');
+        return;
+      }
+    }
+    const sendBtn = $('con-send');
+    sendBtn.disabled = true;
+    try {
+      const body = { jid: state.currentJid, contacts: payloadContacts };
+      if (state.replyTo) body.quotedMsgId = state.replyTo.id;
+      await postJson('/api/contact', body);
+      closeContactModal();
+      onAttachmentSent();
+    } catch (err) {
+      toast(err.message || 'Could not send contact');
+    } finally {
+      sendBtn.disabled = false;
+    }
+  });
+}
+
+/* ── Event Modal ────────────────────────────────────────────────────────── */
+function toLocalDatetimeValue(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function openEventModal() {
+  const next = new Date(Date.now() + 60 * 60 * 1000);
+  next.setMinutes(0, 0, 0);
+  $('ev-name').value = '';
+  $('ev-desc').value = '';
+  $('ev-start').value = toLocalDatetimeValue(next);
+  $('ev-end').value = '';
+  $('ev-location').value = '';
+  $('ev-call').value = '';
+  $('ev-guests').checked = false;
+  $('event-modal').hidden = false;
+  $('ev-name').focus();
+}
+
+function bindEventModal() {
+  const close = () => { $('event-modal').hidden = true; };
+  $('ev-close')?.addEventListener('click', close);
+  $('ev-cancel')?.addEventListener('click', close);
+  $('event-modal')?.addEventListener('click', (ev) => {
+    if (ev.target === $('event-modal')) close();
+  });
+  $('ev-create')?.addEventListener('click', async () => {
+    if (!state.currentJid) return;
+    const name = ($('ev-name')?.value || '').trim();
+    const startRaw = $('ev-start')?.value || '';
+    const endRaw = $('ev-end')?.value || '';
+    if (!name) { toast('Add an event name'); return; }
+    if (!startRaw) { toast('Choose a start date and time'); return; }
+    const startDate = new Date(startRaw);
+    if (!Number.isFinite(startDate.getTime())) { toast('Invalid start date'); return; }
+    let endIso = null;
+    if (endRaw) {
+      const endDate = new Date(endRaw);
+      if (!Number.isFinite(endDate.getTime()) || endDate.getTime() <= startDate.getTime()) {
+        toast('End time must be after start time');
+        return;
+      }
+      endIso = endDate.toISOString();
+    }
+    const sendBtn = $('ev-create');
+    sendBtn.disabled = true;
+    try {
+      const body = {
+        jid: state.currentJid,
+        name,
+        description: ($('ev-desc')?.value || '').trim(),
+        startTime: startDate.toISOString(),
+        ...(endIso ? { endTime: endIso } : {}),
+        location: ($('ev-location')?.value || '').trim(),
+        call: $('ev-call')?.value || '',
+        extraGuestsAllowed: !!$('ev-guests')?.checked,
+      };
+      if (state.replyTo) body.quotedMsgId = state.replyTo.id;
+      await postJson('/api/event', body);
+      close();
+      onAttachmentSent();
+    } catch (err) {
+      toast(err.message || 'Could not create event');
+    } finally {
+      sendBtn.disabled = false;
+    }
+  });
+}
+
+/* ── New Sticker Studio Modal ───────────────────────────────────────────── */
+let stickerImg = null;
+let stickerShape = 'contain';
+let stickerObjectUrl = null;
+
+function closeStickerModal() {
+  const modal = $('sticker-modal');
+  if (modal) modal.hidden = true;
+  if (stickerObjectUrl) {
+    URL.revokeObjectURL(stickerObjectUrl);
+    stickerObjectUrl = null;
+  }
+  stickerImg = null;
+}
+
+function roundRectPath(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function renderStickerCanvas() {
+  const c = $('stk-canvas');
+  if (!c || !stickerImg) return;
+  const ctx = c.getContext('2d');
+  const S = 512;
+  ctx.clearRect(0, 0, S, S);
+  ctx.save();
+
+  if (stickerShape === 'circle') {
+    ctx.beginPath();
+    ctx.arc(S / 2, S / 2, S / 2 - 6, 0, Math.PI * 2);
+    ctx.closePath();
+    ctx.clip();
+  } else if (stickerShape === 'rounded') {
+    roundRectPath(ctx, 8, 8, S - 16, S - 16, 76);
+    ctx.clip();
+  }
+
+  const iw = stickerImg.naturalWidth || stickerImg.width || S;
+  const ih = stickerImg.naturalHeight || stickerImg.height || S;
+  if (stickerShape === 'contain') {
+    const scale = Math.min(S / iw, S / ih);
+    const dw = iw * scale;
+    const dh = ih * scale;
+    ctx.drawImage(stickerImg, (S - dw) / 2, (S - dh) / 2, dw, dh);
+  } else {
+    const scale = Math.max(S / iw, S / ih);
+    const dw = iw * scale;
+    const dh = ih * scale;
+    ctx.drawImage(stickerImg, (S - dw) / 2, (S - dh) / 2, dw, dh);
+  }
+  ctx.restore();
+
+  // Optional bottom caption overlay (crisp outlined sticker lettering)
+  const label = ($('stk-text')?.value || '').trim();
+  if (label) {
+    ctx.save();
+    const fontSize = label.length > 20 ? 40 : label.length > 12 ? 50 : 60;
+    ctx.font = `800 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = Math.max(8, Math.round(fontSize * 0.18));
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.82)';
+    ctx.fillStyle = $('stk-color')?.value || '#ffffff';
+    ctx.strokeText(label, S / 2, S - 26, S - 48);
+    ctx.fillText(label, S / 2, S - 26, S - 48);
+    ctx.restore();
+  }
+}
+
+function openStickerModal(file) {
+  closeStickerModal();
+  stickerShape = 'contain';
+  if ($('stk-text')) $('stk-text').value = '';
+  if ($('stk-color')) $('stk-color').value = '#ffffff';
+  document.querySelectorAll('[data-stk-shape]').forEach((b) => {
+    b.classList.toggle('on', b.dataset.stkShape === stickerShape);
+  });
+  stickerObjectUrl = URL.createObjectURL(file);
+  const img = new Image();
+  img.onload = () => {
+    stickerImg = img;
+    $('sticker-modal').hidden = false;
+    renderStickerCanvas();
+  };
+  img.onerror = () => {
+    closeStickerModal();
+    toast('Could not load that image');
+  };
+  img.src = stickerObjectUrl;
+}
+
+function canvasToStickerBlob(canvas) {
+  return new Promise((resolve) => {
+    canvas.toBlob((blob) => {
+      if (blob && blob.type === 'image/webp') {
+        resolve({ blob, mime: 'image/webp' });
+        return;
+      }
+      // Fallback for browsers without WebP canvas encoding (server converts via ffmpeg)
+      canvas.toBlob((pngBlob) => {
+        resolve({ blob: pngBlob, mime: 'image/png' });
+      }, 'image/png');
+    }, 'image/webp', 0.9);
+  });
+}
+
+function bindStickerModal() {
+  $('stk-close')?.addEventListener('click', closeStickerModal);
+  $('stk-cancel')?.addEventListener('click', closeStickerModal);
+  $('sticker-modal')?.addEventListener('click', (ev) => {
+    if (ev.target === $('sticker-modal')) closeStickerModal();
+  });
+  $('stk-pick-another')?.addEventListener('click', () => {
+    $('attach-sticker-input')?.click();
+  });
+  document.querySelectorAll('[data-stk-shape]').forEach((b) => {
+    b.addEventListener('click', () => {
+      stickerShape = b.dataset.stkShape || 'contain';
+      document.querySelectorAll('[data-stk-shape]').forEach((btn) => {
+        btn.classList.toggle('on', btn.dataset.stkShape === stickerShape);
+      });
+      renderStickerCanvas();
+    });
+  });
+  $('stk-text')?.addEventListener('input', renderStickerCanvas);
+  $('stk-color')?.addEventListener('input', renderStickerCanvas);
+  $('stk-send')?.addEventListener('click', async () => {
+    if (!stickerImg || !state.currentJid) return;
+    const c = $('stk-canvas');
+    const sendBtn = $('stk-send');
+    sendBtn.disabled = true;
+    toast('Sending sticker…');
+    try {
+      const { blob, mime } = await canvasToStickerBlob(c);
+      if (!blob) throw new Error('Could not encode sticker');
+      const dataUrl = await readAsDataUrl(blob);
+      const base64 = String(dataUrl).split(',')[1];
+      const body = {
+        jid: state.currentJid,
+        media: {
+          mime,
+          fileName: mime === 'image/webp' ? 'sticker.webp' : 'sticker.png',
+          data: base64,
+          kind: 'sticker',
+        },
+      };
+      if (state.replyTo) body.quotedMsgId = state.replyTo.id;
+      await postJson('/api/send', body);
+      closeStickerModal();
+      onAttachmentSent();
+    } catch (err) {
+      toast(err.message || 'Could not send sticker');
+    } finally {
+      sendBtn.disabled = false;
     }
   });
 }
@@ -501,6 +1070,15 @@ function renderPollInputs(count) {
     inp.maxLength = 100;
     box.appendChild(inp);
   }
+}
+
+export function openPollModal() {
+  if (!state.currentJid || !state.connected) return;
+  $('poll-q').value = '';
+  $('poll-multi').checked = false;
+  renderPollInputs(2);
+  $('poll-modal').hidden = false;
+  $('poll-q').focus();
 }
 
 function bindPollModal() {

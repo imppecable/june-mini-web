@@ -398,24 +398,62 @@ let capRecorder = null;
 let capChunks = [];
 let capBlob = null;
 let capKind = 'image';
+let capFileName = '';
+let capDirectChatJid = null;
+let capDirectOnSent = null;
 let shareTargets = new Set();
 
+export function openChatCamera(jid, { onSent } = {}) {
+  capDirectChatJid = jid || null;
+  capDirectOnSent = typeof onSent === 'function' ? onSent : null;
+  capFileName = '';
+  openCapture();
+}
+
+export function openChatMediaPreview(file, jid, { onSent } = {}) {
+  if (!file) return;
+  capDirectChatJid = jid || null;
+  capDirectOnSent = typeof onSent === 'function' ? onSent : null;
+  capFileName = file.name || '';
+  showPreview(file, file.type?.startsWith('video/') ? 'video' : 'image');
+}
+
 function bindStatusCamera() {
-  $('status-camera')?.addEventListener('click', openCamDialog);
+  $('status-camera')?.addEventListener('click', () => {
+    capDirectChatJid = null;
+    capDirectOnSent = null;
+    capFileName = '';
+    openCamDialog();
+  });
   $('cam-close')?.addEventListener('click', closeCamDialog);
   $('cam-dialog')?.addEventListener('click', (ev) => { if (ev.target === $('cam-dialog')) closeCamDialog(); });
   $('cam-search')?.addEventListener('input', renderCamList);
   $('share-send')?.addEventListener('click', sendSharedMedia);
 
-  $('cap-close')?.addEventListener('click', closeCapture);
+  $('cap-close')?.addEventListener('click', () => {
+    closeCapture();
+    capDirectChatJid = null;
+    capDirectOnSent = null;
+  });
   $('cap-gallery')?.addEventListener('click', () => $('cap-file-gallery').click());
   $('cap-flip')?.addEventListener('click', () => { capFacing = capFacing === 'environment' ? 'user' : 'environment'; startCapStream(); });
   $('mode-photo')?.addEventListener('click', () => setCapMode('photo'));
   $('mode-video')?.addEventListener('click', () => setCapMode('video'));
   $('cap-shutter')?.addEventListener('click', () => { if (capMode === 'photo') takePhoto(); else toggleRecord(); });
 
-  $('cap-retake')?.addEventListener('click', () => { $('cap-preview').hidden = true; capBlob = null; });
-  $('cap-send')?.addEventListener('click', () => {
+  $('cap-retake')?.addEventListener('click', () => {
+    $('cap-preview').hidden = true;
+    capBlob = null;
+    capFileName = '';
+    capDirectChatJid = null;
+    capDirectOnSent = null;
+    $('cap-caption').value = '';
+  });
+  $('cap-send')?.addEventListener('click', async () => {
+    if (capDirectChatJid && capBlob) {
+      await sendDirectChatMedia();
+      return;
+    }
     $('cap-preview').hidden = true;
     openCamDialog();
   });
@@ -425,6 +463,7 @@ function bindStatusCamera() {
     ev.target.value = '';
     if (!file) return;
     closeCapture();
+    capFileName = file.name || '';
     showPreview(file, file.type.startsWith('video/') ? 'video' : 'image');
   };
   $('cap-file-camera')?.addEventListener('change', handleFile);
@@ -565,6 +604,44 @@ async function sendSharedMedia() {
     toast(err.message || 'Failed to send');
   } finally {
     $('share-send').disabled = false;
+  }
+}
+
+async function sendDirectChatMedia() {
+  if (!capBlob || !capDirectChatJid) return;
+  if (capBlob.size > 15 * 1024 * 1024) {
+    toast('File is too large (max 15 MB)');
+    return;
+  }
+  const jid = capDirectChatJid;
+  const onSent = capDirectOnSent;
+  const caption = ($('cap-caption').value || '').trim();
+  const mime = capBlob.type || (capKind === 'video' ? 'video/mp4' : 'image/jpeg');
+  const fallbackName = capKind === 'video' ? 'video.mp4' : 'photo.jpg';
+  const fileName = capFileName || fallbackName;
+  const sendBtn = $('cap-send');
+  if (sendBtn) sendBtn.disabled = true;
+  toast(capKind === 'video' ? 'Sending video…' : 'Sending photo…');
+  try {
+    const data = await readAsBase64(capBlob);
+    const body = {
+      jid,
+      text: caption,
+      media: { mime, data, fileName },
+    };
+    if (state.replyTo) body.quotedMsgId = state.replyTo.id;
+    await postJson('/api/send', body);
+    capBlob = null;
+    capFileName = '';
+    capDirectChatJid = null;
+    capDirectOnSent = null;
+    $('cap-caption').value = '';
+    $('cap-preview').hidden = true;
+    onSent?.();
+  } catch (err) {
+    toast(err.message || 'Failed to send media');
+  } finally {
+    if (sendBtn) sendBtn.disabled = false;
   }
 }
 

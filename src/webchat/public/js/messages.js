@@ -612,8 +612,10 @@ function rowSignature(m, cont) {
     m.reactions || null, m.poll || null, m.quoted?.id || '', m.quoted?.pushName || '',
     m.quoted?.mediaSeconds || 0, m.quoted?.mediaFileName || '',
     !!m.quoted?.viewOnce, cont, !!m.system, m.viewOnce || null,
-    m.media?.kind || '', !!m.media?.ptv, m.media?.size || 0, m.media?.pageCount || 0,
+    m.media?.kind || '', !!m.media?.ptv, !!m.media?.thumbnail, m.media?.size || 0, m.media?.pageCount || 0,
     !!m.forwarded, m.channel?.jid || '',
+    m.event ? [m.event.name, m.event.startTime, m.event.location, !!m.event.isCanceled] : null,
+    m.contacts ? m.contacts.map((c) => `${c.name}:${c.phone}`) : null,
     m.linkPreview ? [m.linkPreview.url, m.linkPreview.title, m.linkPreview.domain, !!m.linkPreview.thumbnail] : null,
     m.question ? [m.question.kind, m.question.questionText || '', m.question.responseText || '', m.question.targetMsgId || ''] : null,
     m.channelViews || 0,
@@ -964,6 +966,10 @@ function buildMessageRow(m, cont) {
 
   if (m.poll) {
     bubble.appendChild(renderPoll(m));
+  } else if (m.event && !m.deleted) {
+    bubble.appendChild(renderEventCard(m));
+  } else if (m.contacts && m.contacts.length && !m.deleted) {
+    bubble.appendChild(renderContactCard(m));
   } else if (m.callLog && !m.deleted) {
     bubble.classList.add('call-bubble');
     bubble.appendChild(renderCallLogCard(m));
@@ -1712,7 +1718,8 @@ function renderVideoNote(m) {
 
   const clip = el('div', 'ptv-clip');
   const v = el('video', 'ptv-video');
-  v.src = mediaUrl(m);
+  if (m.media?.thumbnail) v.poster = m.media.thumbnail;
+  v.src = `${mediaUrl(m)}#t=0.001`;
   v.playsInline = true;
   v.preload = 'metadata';
   v.setAttribute('webkit-playsinline', '');
@@ -2149,6 +2156,81 @@ function renderPoll(m) {
   const meta = `${totalVoters} vote${totalVoters === 1 ? '' : 's'}${m.poll.multi ? ' · multiple choices' : ''}`;
   box.appendChild(el('div', 'poll-meta', meta));
   return box;
+}
+
+function fmtEventRange(startMs, endMs) {
+  if (!startMs) return '';
+  try {
+    const s = new Date(startMs);
+    const datePart = s.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+    const startTimePart = s.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    if (!endMs) return `${datePart}, ${startTimePart}`;
+    const e = new Date(endMs);
+    const sameDay = s.toDateString() === e.toDateString();
+    const endTimePart = e.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return sameDay
+      ? `${datePart}, ${startTimePart} – ${endTimePart}`
+      : `${datePart}, ${startTimePart} – ${e.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${endTimePart}`;
+  } catch (_) {
+    return '';
+  }
+}
+
+function renderEventCard(m) {
+  const ev = m.event || {};
+  const card = el('div', 'event-card' + (ev.isCanceled ? ' is-canceled' : ''));
+  const head = el('div', 'event-card-head');
+  const badge = el('span', 'event-card-ico');
+  badge.innerHTML = iconHtml('attEvent');
+  const info = el('div', 'event-card-info');
+  info.appendChild(el('div', 'event-card-title', ev.name || 'Event'));
+  const when = fmtEventRange(ev.startTime, ev.endTime);
+  if (when) info.appendChild(el('div', 'event-card-when', ev.isCanceled ? `Canceled · ${when}` : when));
+  if (ev.location) info.appendChild(el('div', 'event-card-loc', `📍 ${ev.location}`));
+  head.append(badge, info);
+  card.appendChild(head);
+  if (ev.description) card.appendChild(el('div', 'event-card-desc', ev.description));
+  if (ev.joinLink) {
+    const link = document.createElement('a');
+    link.className = 'event-card-link';
+    link.href = ev.joinLink;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = 'Join WhatsApp call';
+    card.appendChild(link);
+  }
+  return card;
+}
+
+function renderContactCard(m) {
+  const list = Array.isArray(m.contacts) ? m.contacts : [];
+  const wrap = el('div', 'contact-card');
+  const primary = list[0] || { name: 'Contact', phone: '' };
+  const head = el('div', 'contact-card-head');
+  const jid = primary.phone ? `${primary.phone}@s.whatsapp.net` : 'contact';
+  head.appendChild(createAvatar(jid, primary.name || primary.phone, 'sm'));
+  const info = el('div', 'contact-card-info');
+  const title = list.length > 1
+    ? `${primary.name || '+' + primary.phone} and ${list.length - 1} other${list.length - 1 === 1 ? '' : 's'}`
+    : (primary.name || (primary.phone ? `+${primary.phone}` : 'Contact'));
+  info.appendChild(el('div', 'contact-card-name', title));
+  if (list.length === 1 && primary.phone) {
+    info.appendChild(el('div', 'contact-card-phone', `+${primary.phone}`));
+  } else if (list.length > 1) {
+    info.appendChild(el('div', 'contact-card-phone', list.map((c) => c.name || `+${c.phone}`).slice(0, 3).join(', ')));
+  }
+  head.appendChild(info);
+  wrap.appendChild(head);
+  if (list.length === 1 && primary.phone) {
+    const btn = el('button', 'contact-card-btn', 'Message');
+    btn.type = 'button';
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      callbacks.onOpenChat(`${primary.phone}@s.whatsapp.net`, primary.name || `+${primary.phone}`, false);
+    });
+    wrap.appendChild(btn);
+  }
+  return wrap;
 }
 
 /* ── Swipe-to-Reply & Long-Press / Context Menu ─────────────────────────── */

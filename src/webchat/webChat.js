@@ -359,6 +359,35 @@ async function defaultConvertAudio(buf) {
     return { opus, pcm };
 }
 
+// Convert PNG/JPEG/GIF/etc. image into a 512x512 transparent WebP sticker for WhatsApp.
+async function convertToWebpSticker(buf) {
+    return runFfmpeg([
+        '-hide_banner', '-loglevel', 'error',
+        '-i', 'pipe:0',
+        '-vframes', '1',
+        '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
+        '-c:v', 'libwebp',
+        '-lossless', '0',
+        '-q:v', '85',
+        '-f', 'webp',
+        'pipe:1',
+    ], buf);
+}
+
+function buildVcard(name, phone) {
+    const safeName = String(name || '').replace(/[\r\n;]/g, ' ').trim().slice(0, 100) || `+${phone}`;
+    const digitsOnly = String(phone || '').replace(/\D/g, '').slice(0, 16);
+    const lines = [
+        'BEGIN:VCARD',
+        'VERSION:3.0',
+        `N:;${safeName};;;`,
+        `FN:${safeName}`,
+        digitsOnly ? `TEL;type=CELL;type=VOICE;waid=${digitsOnly}:+${digitsOnly}` : '',
+        'END:VCARD',
+    ].filter(Boolean);
+    return lines.join('\n');
+}
+
 // 64 bars, each the peak amplitude of its slice, scaled to WhatsApp's 0–99.
 function waveformFromPcm(pcm, bars = 64) {
     const out = new Uint8Array(bars);
@@ -6381,17 +6410,136 @@ function attachChatUI(app, deps) {
             const sock = getSock();
             if (!sock) return res.status(503).json({ ok: false, error: 'bot is not connected' });
             const sent = await sock.sendMessage(jid, { poll: { name: name.trim(), values: opts, selectableCount: sel } });
-            store?.storeMessage?.(jid, sent);
-            logMessage(sent);
             const secret = sent?.message?.messageContextInfo?.messageSecret;
             const chat = canonicalChat(jid);
             chatStore.setMsgMeta(chat, String(sent?.key?.id || ''), {
                 poll: { name: name.trim(), selectableCount: sel, options: opts, votes: {} },
                 pollSecret: secret ? toB64(secret) : null,
             });
+            afterOutgoing(jid, sent);
             res.json({ ok: true, id: sent?.key?.id || null, voteable: !!secret });
         } catch (e) {
             res.status(500).json({ ok: false, error: e.message });
+        }
+    });
+
+    // Send one or more vCard contacts into a chat (matches WhatsApp Web Attachment -> Contact).
+    app.post('/api/contact', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { jid, contacts, quotedMsgId } = req.body || {};
+            if (typeof jid !== 'string' || !JID_RE.test(jid)) {
+                return res.status(400).json({ ok: false, error: 'invalid jid' });
+            }
+            if (jid.endsWith('@newsletter')) {
+                return res.status(400).json({ ok: false, error: 'Contacts cannot be shared in channels.' });
+            }
+            if (!jid.endsWith('@g.us') && isBlockedChat(jid)) {
+                return res.status(403).json({ ok: false, error: 'You blocked this contact. Unblock to send a message.' });
+            }
+            if (jid.endsWith('@g.us') && isSuspendedGroup(jid)) {
+                return res.status(403).json({ ok: false, error: 'This group is suspended' });
+            }
+            if (await blockedByAdminOnly(jid)) return res.status(403).json({ ok: false, error: ADMIN_ONLY_MSG });
+            if (!Array.isArray(contacts) || contacts.length < 1 || contacts.length > 20) {
+                return res.status(400).json({ ok: false, error: 'select between 1 and 20 contacts' });
+            }
+            let quoted = null;
+            if (quotedMsgId != null) {
+                if (typeof quotedMsgId !== 'string' || !MSG_ID_RE.test(quotedMsgId)) {
+                    return res.status(400).json({ ok: false, error: 'invalid quotedMsgId' });
+                }
+                const found = findStored(jid, quotedMsgId);
+                quoted = found ? found.msg : null;
+            }
+            const clean = [];
+            for (const c of contacts) {
+                const phone = String(c?.phone || '').replace(/\D/g, '').slice(0, 16);
+                const name = String(c?.name || '').trim().slice(0, 100);
+                if (!phone || phone.length < 6) continue;
+                const displayName = name || `+${phone}`;
+                clean.push({ displayName, vcard: buildVcard(displayName, phone) });
+            }
+            if (!clean.length) {
+                return res.status(400).json({ ok: false, error: 'each contact needs a valid phone number' });
+            }
+            const sock = getSock();
+            if (!sock || typeof sock.sendMessage !== 'function') {
+                return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            }
+            const displayName = clean.length === 1
+                ? clean[0].displayName
+                : `${clean[0].displayName} and ${clean.length - 1} other${clean.length - 1 === 1 ? '' : 's'}`;
+            const sent = await sock.sendMessage(
+                jid,
+                { contacts: { displayName, contacts: clean } },
+                quoted ? { quoted } : undefined
+            );
+            afterOutgoing(jid, sent);
+            res.json({ ok: true, id: sent?.key?.id || null, count: clean.length });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message || 'could not send contact' });
+        }
+    });
+
+    // Create & send a WhatsApp Event (matches WhatsApp Web Attachment -> Event).
+    app.post('/api/event', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { jid, name, description, startTime, endTime, location, call, extraGuestsAllowed, quotedMsgId } = req.body || {};
+            if (typeof jid !== 'string' || !JID_RE.test(jid)) {
+                return res.status(400).json({ ok: false, error: 'invalid jid' });
+            }
+            if (jid.endsWith('@newsletter')) {
+                return res.status(400).json({ ok: false, error: 'Events cannot be created in channels.' });
+            }
+            if (!jid.endsWith('@g.us') && isBlockedChat(jid)) {
+                return res.status(403).json({ ok: false, error: 'You blocked this contact. Unblock to send a message.' });
+            }
+            if (jid.endsWith('@g.us') && isSuspendedGroup(jid)) {
+                return res.status(403).json({ ok: false, error: 'This group is suspended' });
+            }
+            if (await blockedByAdminOnly(jid)) return res.status(403).json({ ok: false, error: ADMIN_ONLY_MSG });
+
+            const evName = String(name || '').trim();
+            if (!evName || evName.length > 100) {
+                return res.status(400).json({ ok: false, error: 'event name is required (max 100 chars)' });
+            }
+            const startDate = new Date(startTime);
+            if (!Number.isFinite(startDate.getTime())) {
+                return res.status(400).json({ ok: false, error: 'valid start date & time is required' });
+            }
+            let endDate = null;
+            if (endTime) {
+                endDate = new Date(endTime);
+                if (!Number.isFinite(endDate.getTime()) || endDate.getTime() <= startDate.getTime()) {
+                    return res.status(400).json({ ok: false, error: 'end time must be after start time' });
+                }
+            }
+            let quoted = null;
+            if (quotedMsgId != null) {
+                if (typeof quotedMsgId !== 'string' || !MSG_ID_RE.test(quotedMsgId)) {
+                    return res.status(400).json({ ok: false, error: 'invalid quotedMsgId' });
+                }
+                const found = findStored(jid, quotedMsgId);
+                quoted = found ? found.msg : null;
+            }
+            const sock = getSock();
+            if (!sock || typeof sock.sendMessage !== 'function') {
+                return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            }
+            const evPayload = {
+                name: evName,
+                description: String(description || '').trim().slice(0, 500),
+                startDate,
+                ...(endDate ? { endDate } : {}),
+                ...(String(location || '').trim() ? { location: { name: String(location).trim().slice(0, 140) } } : {}),
+                ...(call === 'audio' || call === 'video' ? { call, isScheduleCall: true } : {}),
+                extraGuestsAllowed: Boolean(extraGuestsAllowed),
+            };
+            const sent = await sock.sendMessage(jid, { event: evPayload }, quoted ? { quoted } : undefined);
+            afterOutgoing(jid, sent);
+            res.json({ ok: true, id: sent?.key?.id || null });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message || 'could not create event' });
         }
     });
 
@@ -6399,7 +6547,8 @@ function attachChatUI(app, deps) {
     // expects (see utils/webChatPoll.js) and relays it as pollUpdateMessage.
     app.post('/api/pollvote', requireAuth, jsonParser, async (req, res) => {
         try {
-            const { jid, pollId, options } = req.body || {};
+            const { jid, pollId } = req.body || {};
+            const options = Array.isArray(req.body?.options) ? req.body.options : req.body?.selected;
             if (typeof jid !== 'string' || !JID_RE.test(jid)) return res.status(400).json({ ok: false, error: 'invalid jid' });
             if (typeof pollId !== 'string' || !MSG_ID_RE.test(pollId)) return res.status(400).json({ ok: false, error: 'invalid pollId' });
             if (!Array.isArray(options) || options.length > 12 || !options.every((o) => typeof o === 'string')) {
@@ -6751,7 +6900,7 @@ function attachChatUI(app, deps) {
             let payload;
             let outgoingLinkPreview = null;
             if (media && typeof media === 'object') {
-                const { mime, data, fileName } = media;
+                const { mime, data, fileName, kind, asDocument } = media;
                 if (typeof mime !== 'string' || typeof data !== 'string') {
                     return res.status(400).json({ ok: false, error: 'invalid media' });
                 }
@@ -6760,15 +6909,39 @@ function attachChatUI(app, deps) {
                     return res.status(400).json({ ok: false, error: `media too large (max ${MAX_MEDIA_BYTES / 1024 / 1024}MB)` });
                 }
                 const safeName = typeof fileName === 'string' && fileName ? fileName.slice(0, 120) : null;
-                if (mime.startsWith('image/')) payload = { image: buf, ...(caption ? { caption } : {}) };
-                else if (mime.startsWith('video/')) payload = { video: buf, ...(caption ? { caption } : {}) };
-                else if (mime.startsWith('audio/')) payload = { audio: buf, mimetype: mime };
-                else payload = {
-                    document: buf,
-                    mimetype: mime || 'application/octet-stream',
-                    fileName: safeName || 'file',
-                    ...(caption ? { caption } : {}),
-                };
+                if (asDocument === true || kind === 'document') {
+                    payload = {
+                        document: buf,
+                        mimetype: mime || 'application/octet-stream',
+                        fileName: safeName || 'file',
+                        ...(caption ? { caption } : {}),
+                    };
+                } else if (kind === 'sticker') {
+                    let webpBuf = buf;
+                    if (!/^image\/webp\b/i.test(mime)) {
+                        try {
+                            webpBuf = await convertToWebpSticker(buf);
+                        } catch (convErr) {
+                            return res.status(400).json({ ok: false, error: 'could not convert image to WebP sticker' });
+                        }
+                    }
+                    payload = { sticker: webpBuf };
+                } else if (kind === 'audio') {
+                    payload = { audio: buf, mimetype: mime || 'audio/mpeg', ptt: false };
+                } else if (mime.startsWith('image/')) {
+                    payload = { image: buf, ...(caption ? { caption } : {}) };
+                } else if (mime.startsWith('video/')) {
+                    payload = { video: buf, ...(caption ? { caption } : {}) };
+                } else if (mime.startsWith('audio/')) {
+                    payload = { audio: buf, mimetype: mime };
+                } else {
+                    payload = {
+                        document: buf,
+                        mimetype: mime || 'application/octet-stream',
+                        fileName: safeName || 'file',
+                        ...(caption ? { caption } : {}),
+                    };
+                }
             } else {
                 if (!caption.trim()) {
                     return res.status(400).json({ ok: false, error: 'empty message' });

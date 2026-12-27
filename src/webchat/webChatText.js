@@ -1259,6 +1259,62 @@ function questionInfoOf(msg, innerOpt) {
     return null;
 }
 
+// Parse WhatsApp eventMessage into a clean UI descriptor.
+function eventInfoOf(inner) {
+    const ev = inner?.eventMessage;
+    if (!ev || typeof ev !== 'object') return null;
+    const rawStart = toLongNumber(ev.startTime);
+    const rawEnd = toLongNumber(ev.endTime);
+    const startTime = rawStart > 0 ? (rawStart > 1e12 ? rawStart : rawStart * 1000) : null;
+    const endTime = rawEnd > 0 ? (rawEnd > 1e12 ? rawEnd : rawEnd * 1000) : null;
+    const loc = ev.location && typeof ev.location === 'object'
+        ? String(ev.location.name || ev.location.address || '').trim().slice(0, 180)
+        : '';
+    return {
+        name: String(ev.name || 'Event').trim().slice(0, 140),
+        description: String(ev.description || '').trim().slice(0, 500),
+        startTime,
+        endTime,
+        location: loc || null,
+        joinLink: typeof ev.joinLink === 'string' && /^https?:\/\//i.test(ev.joinLink) ? ev.joinLink.trim() : null,
+        isCanceled: Boolean(ev.isCanceled),
+        extraGuestsAllowed: Boolean(ev.extraGuestsAllowed),
+    };
+}
+
+// Parse WhatsApp contactMessage / contactsArrayMessage vCards into clean contact cards.
+function parseVcardPhone(vcard) {
+    const raw = String(vcard || '');
+    const waid = raw.match(/waid=(\d{6,16})/i);
+    if (waid) return waid[1];
+    const tel = raw.match(/^TEL[^:]*:([^\r\n]+)/im);
+    if (tel) return tel[1].replace(/\D/g, '').slice(0, 16);
+    return '';
+}
+
+function parseVcardName(vcard) {
+    const raw = String(vcard || '');
+    const fn = raw.match(/^FN[^:]*:([^\r\n]+)/im);
+    return fn ? fn[1].trim().slice(0, 100) : '';
+}
+
+function contactsInfoOf(inner) {
+    if (inner?.contactMessage) {
+        const cm = inner.contactMessage;
+        const phone = parseVcardPhone(cm.vcard);
+        const name = String(cm.displayName || parseVcardName(cm.vcard) || (phone ? `+${phone}` : 'Contact')).trim().slice(0, 100);
+        return [{ name, phone }];
+    }
+    if (inner?.contactsArrayMessage && Array.isArray(inner.contactsArrayMessage.contacts) && inner.contactsArrayMessage.contacts.length) {
+        return inner.contactsArrayMessage.contacts.slice(0, 20).map((cm) => {
+            const phone = parseVcardPhone(cm?.vcard);
+            const name = String(cm?.displayName || parseVcardName(cm?.vcard) || (phone ? `+${phone}` : 'Contact')).trim().slice(0, 100);
+            return { name, phone };
+        });
+    }
+    return null;
+}
+
 // Format reactions for the UI: supports both per-sender DM/group reactions (`meta.reactions`)
 // and aggregated WhatsApp Channel reaction counts (`meta.channelReactions`).
 function formatMetaReactions(meta) {
@@ -1299,6 +1355,8 @@ function slimMessage(m, meta, meJids, opts) {
     const callLog = callLogInfoOf(m, inner, text);
     const linkPreview = (!media && !groupInvite) ? (linkPreviewOf(inner) || meta?.linkPreview || null) : null;
     const question = questionInfoOf(m, inner) || meta?.question || null;
+    const event = eventInfoOf(inner);
+    const contacts = contactsInfoOf(inner);
     const rawSrvId = m?.key?.server_id || (m?.newsletterServerId ? toLongNumber(m.newsletterServerId) : null) || meta?.serverId || null;
     return {
         id: m?.key?.id || '',
@@ -1317,12 +1375,15 @@ function slimMessage(m, meta, meJids, opts) {
             pageCount: Number(media.content?.pageCount) || null,
             seconds: typeof media.content?.seconds === 'number' ? media.content.seconds : null,
             waveform: media.content?.waveform ? Array.from(media.content.waveform) : null,
+            thumbnail: media.ptv ? tinyThumbDataUri(media.content?.jpegThumbnail, 48 * 1024) : null,
         } : null,
         viewOnce: vo,
         system,
         statusMention,
         groupInvite,
         callLog,
+        event,
+        contacts,
         linkPreview,
         question,
         channelViews: typeof meta?.channelViews === 'number' && meta.channelViews > 0 ? meta.channelViews : null,
@@ -1377,6 +1438,8 @@ module.exports = {
     statusMentionOf,
     groupInviteOf,
     callLogInfoOf,
+    eventInfoOf,
+    contactsInfoOf,
     extractFirstLinkUrl,
     linkPreviewOf,
     questionInfoOf,
