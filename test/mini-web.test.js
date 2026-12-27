@@ -5576,6 +5576,30 @@ test('26) WhatsApp Web Live VoIP Calling (/ws/call, accept/hangup duration, Answ
         assert.equal(elsewhereBubble.callLog.outcome, 'answered_elsewhere', 'Maps ACCEPTED_ELSEWHERE to answered_elsewhere');
         assert.match(elsewhereBubble.text, /Answered on another device/i, 'Renders official WhatsApp Web "Answered on another device"');
 
+        // 6) Verify createJuneVoipHost coerces WASM Uint8Array -> Node Buffer for libsignal decrypt/encrypt
+        const { createJuneVoipHost } = require('../src/webchat/voipBridge');
+        let seenDecryptBuf = false;
+        let seenEncryptBuf = false;
+        const hostCheck = createJuneVoipHost({
+            authState: { creds: { me: { id: `${phone}:1@s.whatsapp.net` } } },
+            ws: { isOpen: true },
+            assertSessions: async () => {},
+            signalRepository: {
+                decryptMessage: async ({ ciphertext }) => {
+                    seenDecryptBuf = Buffer.isBuffer(ciphertext);
+                    return Buffer.from('ok-key');
+                },
+                encryptMessage: async ({ data }) => {
+                    seenEncryptBuf = Buffer.isBuffer(data);
+                    return { type: 'msg', ciphertext: Buffer.from('enc-key') };
+                },
+            },
+        }, { assertMeId: () => {} }, async () => {});
+        await hostCheck.decrypt(PEER, 'msg', new Uint8Array([1, 2, 3, 4]));
+        await hostCheck.encryptForDevices([PEER], new Uint8Array([5, 6, 7, 8]));
+        assert.equal(seenDecryptBuf, true, 'createJuneVoipHost.decrypt coerces Uint8Array to Buffer for libsignal');
+        assert.equal(seenEncryptBuf, true, 'createJuneVoipHost.encryptForDevices coerces Uint8Array to Buffer for libsignal');
+
         clientWs.close();
     } finally {
         await srv.stop().catch(() => {});

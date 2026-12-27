@@ -224,12 +224,13 @@ function createJuneVoipHost(sock, baileysMod, dialRelay) {
         if (!ringDevices.length) throw new Error('No devices to key');
         await sock.assertSessions(ringDevices);
         const account = authState.creds?.account;
+        const dataBuf = Buffer.isBuffer(plaintext) ? plaintext : Buffer.from(plaintext);
         const deviceKeys = [];
         let requiresIdentity = false;
 
         for (const jid of ringDevices) {
             try {
-                const { type, ciphertext } = await signalRepository.encryptMessage({ jid, data: plaintext });
+                const { type, ciphertext } = await signalRepository.encryptMessage({ jid, data: dataBuf });
                 if (type === 'pkmsg') {
                     requiresIdentity = true;
                     if (!account) throw new Error('Missing call device identity');
@@ -319,7 +320,11 @@ function createJuneVoipHost(sock, baileysMod, dialRelay) {
             return [...new Set((participants || []).map(({ id }) => jidNormalizedUser(id)))];
         },
         encryptForDevices,
-        decrypt: (jid, type, ciphertext) => signalRepository.decryptMessage({ jid, type, ciphertext }),
+        decrypt: (jid, type, ciphertext) => signalRepository.decryptMessage({
+            jid,
+            type,
+            ciphertext: Buffer.isBuffer(ciphertext) ? ciphertext : Buffer.from(ciphertext),
+        }),
         readToken: async (jid) => {
             if (typeof readTcToken === 'function') {
                 return readTcToken(sock, jid);
