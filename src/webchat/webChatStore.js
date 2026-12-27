@@ -1851,16 +1851,19 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         if (!msgId) return null;
         try {
             const row = db.prepare(
-                `SELECT msg_id, chat_jid, from_me, text, ts FROM webchat_messages WHERE msg_id = ? LIMIT 1`
+                `SELECT msg_id, chat_jid, from_me, sender, text, ts FROM webchat_messages WHERE msg_id = ? LIMIT 1`
             ).get(String(msgId));
             if (!row) return null;
             const rawTs = Number(row.ts) || 0;
+            const tsMs = rawTs > 1e12 ? rawTs : (rawTs > 0 ? rawTs * 1000 : 0);
             return {
                 id: String(row.msg_id),
                 chatJid: String(row.chat_jid || ''),
                 fromMe: !!row.from_me,
+                sender: String(row.sender || ''),
                 text: String(row.text || ''),
                 ts: rawTs > 1e12 ? Math.floor(rawTs / 1000) : rawTs,
+                tsMs,
             };
         } catch (_) { return null; }
     }

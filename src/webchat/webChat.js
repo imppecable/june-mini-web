@@ -811,11 +811,9 @@ function attachChatUI(app, deps) {
     // shows blue ticks. Keys are deduped for the lifetime of this session.
     function markChatRead(jid, msgs) {
         try {
-            // Read state is keyed by the canonical chat so LID/PN twins share it.
+            // Read state is keyed across all LID/PN aliases so twins stay 100% in sync.
             const canon = getJidMap().canonical(jid);
-            chatStore.setRead(canon, Date.now());
-            chatStore.clearSyncedUnread?.(getJidMap().related(canon));
-            chatStore.setFlag(canon, 'manual_unread', false);
+            markChatReadAllAliases(canon, Date.now(), { emit: false });
             const sock = getSock();
             if (!sock || typeof sock.readMessages !== 'function') return;
             if (readMarked.size > 5000) readMarked.clear();
@@ -1089,6 +1087,131 @@ function attachChatUI(app, deps) {
         }
     }
 
+    function getMaxReadTs(rawJid) {
+        if (!rawJid) return 0;
+        const canon = canonicalChat(rawJid) || String(rawJid);
+        const related = Array.from(new Set([canon, String(rawJid), ...getJidMap().related(canon)].filter(Boolean)));
+        let best = 0;
+        for (const j of related) {
+            const r = chatStore.getRead(j) || 0;
+            if (r > best) best = r;
+        }
+        return best;
+    }
+
+    function markChatReadAllAliases(rawJid, readTsMs, { emit = true } = {}) {
+        if (!rawJid) return false;
+        const cleanRaw = stripDeviceJid(String(rawJid));
+        if (!cleanRaw || cleanRaw === 'status@broadcast' || cleanRaw.endsWith('@broadcast') || cleanRaw.endsWith('@newsletter')) {
+            return false;
+        }
+        const canon = canonicalChat(cleanRaw) || cleanRaw;
+        const related = Array.from(new Set([canon, cleanRaw, ...getJidMap().related(canon)].filter(Boolean)));
+        const prevMax = getMaxReadTs(canon);
+        const tsNum = Number(readTsMs) || 0;
+        const nextTs = Math.max(prevMax, tsNum);
+        if (nextTs <= 0) return false;
+        for (const alias of related) {
+            chatStore.setRead(alias, nextTs);
+            chatStore.setFlag(alias, 'manual_unread', false);
+        }
+        chatStore.clearSyncedUnread?.(related);
+        if (emit) emitEvent('chats', { jid: canon, action: 'read' });
+        return true;
+    }
+
+    function markChatReadByIds(rawJid, msgIds = [], fallbackTs = 0) {
+        const ids = (Array.isArray(msgIds) ? msgIds : [msgIds]).filter(Boolean).map(String);
+        let targetJid = rawJid ? stripDeviceJid(String(rawJid)) : '';
+        if (targetJid && isOwnCallJid(canonicalChat(targetJid) || targetJid)) {
+            targetJid = '';
+        }
+        let maxFoundTs = 0;
+        const canonHint = targetJid ? (canonicalChat(targetJid) || targetJid) : '';
+        const aliasList = canonHint
+            ? Array.from(new Set([canonHint, targetJid, ...getJidMap().related(canonHint)].filter(Boolean)))
+            : [];
+
+        for (const id of ids) {
+            let foundTs = 0;
+            for (const a of aliasList) {
+                const memMsg = store?.messages?.get(a)?.get(id);
+                if (memMsg) {
+                    const t = msgTs(memMsg);
+                    if (t > foundTs) foundTs = t;
+                }
+            }
+            if (!foundTs || !targetJid) {
+                const dbRow = chatStore.findWebChatMessageById?.(id);
+                if (dbRow && dbRow.chatJid && dbRow.chatJid !== 'status@broadcast') {
+                    if (!targetJid) targetJid = dbRow.chatJid;
+                    if (dbRow.tsMs > foundTs) foundTs = dbRow.tsMs;
+                }
+            }
+            if (foundTs > maxFoundTs) maxFoundTs = foundTs;
+        }
+        if (!targetJid) return false;
+        const fallbackMs = toTsMs(fallbackTs) || Date.now();
+        const readTsMs = maxFoundTs > 0 ? maxFoundTs : fallbackMs;
+        return markChatReadAllAliases(targetJid, readTsMs, { emit: true });
+    }
+
+    function markStatusesViewedFromPhone(msgIds = [], fallbackPosterJid = '', fallbackTs = 0) {
+        const ids = (Array.isArray(msgIds) ? msgIds : [msgIds]).filter(Boolean).map(String);
+        const since = Date.now() - STATUS_WINDOW_MS;
+        const posterMaxTs = new Map(); // posterCanon -> maxTsMs
+        const statusMem = store?.messages?.get('status@broadcast');
+
+        for (const id of ids) {
+            let poster = '';
+            let tsMs = 0;
+            const mem = statusMem?.get(id);
+            if (mem) {
+                poster = mem.key?.participant || mem.participant || '';
+                tsMs = msgTs(mem) || 0;
+            }
+            if (!poster || !tsMs) {
+                const dbRow = chatStore.findWebChatMessageById?.(id);
+                if (dbRow && dbRow.chatJid === 'status@broadcast') {
+                    if (!poster && dbRow.sender) poster = dbRow.sender;
+                    if (!tsMs && dbRow.tsMs) tsMs = dbRow.tsMs;
+                }
+            }
+            if (poster) {
+                const cleanP = stripDeviceJid(String(poster));
+                const canonP = canonicalChat(cleanP) || cleanP;
+                if (canonP && !isOwnCallJid(canonP)) {
+                    const effectiveTs = tsMs || toTsMs(fallbackTs) || Date.now();
+                    posterMaxTs.set(canonP, Math.max(posterMaxTs.get(canonP) || 0, effectiveTs));
+                }
+            }
+        }
+
+        if (posterMaxTs.size === 0 && fallbackPosterJid) {
+            const cleanFb = stripDeviceJid(String(fallbackPosterJid));
+            const canonFb = canonicalChat(cleanFb) || cleanFb;
+            if (canonFb && !isOwnCallJid(canonFb)) {
+                posterMaxTs.set(canonFb, toTsMs(fallbackTs) || Date.now());
+            }
+        }
+
+        let updated = 0;
+        for (const [posterCanon, viewedTs] of posterMaxTs) {
+            const related = relatedStatusJids(posterCanon, since);
+            const prevMax = maxStatusReadTs(related);
+            const nextTs = Math.max(prevMax, viewedTs);
+            if (nextTs > prevMax) {
+                for (const j of related) {
+                    chatStore.setRead('status:' + j, nextTs);
+                }
+                updated++;
+                emitEvent('updates', { sender: posterCanon });
+                emitEvent('chats', { statusViewed: posterCanon });
+            }
+        }
+        return updated;
+    }
+
     function handleMessageUpdate(updates) {
         try {
             for (const { key, update } of updates || []) {
@@ -1098,6 +1221,18 @@ function attachChatUI(app, deps) {
                 const { chatJid, targets } = resolveReceiptTargets(key.remoteJid, msgId);
                 const st = normalizeStatus(update?.status);
                 const hasReactions = Array.isArray(update?.reactions) || (update?.reaction && typeof update.reaction === 'object');
+                // Baileys decodes 1:1 DM <receipt type="read-self"> (read on primary phone) as
+                // messages.update with key.fromMe === false and status === READ / PLAYED.
+                if (!key.fromMe && st != null && st >= STATUS.READ) {
+                    if (key.remoteJid === 'status@broadcast') {
+                        markStatusesViewedFromPhone([msgId], key.participant || '', update?.messageTimestamp);
+                    } else {
+                        markChatReadByIds(key.remoteJid, [msgId], update?.messageTimestamp);
+                    }
+                    if (st === STATUS.PLAYED) {
+                        for (const t of targets) markViewOnceOpened(t, msgId);
+                    }
+                }
                 let statusChanged = false;
                 if (st != null) {
                     let anyBlocked = false;
@@ -1195,6 +1330,18 @@ function attachChatUI(app, deps) {
                     for (const t of targets) markViewOnceOpened(t, msgId);
                 }
                 if (!key.fromMe) {
+                    if (isRead || isPlayed) {
+                        if (key.remoteJid === 'status@broadcast') {
+                            markStatusesViewedFromPhone([msgId], receipt?.userJid || key.participant || '', readTs || playedTs);
+                        } else if (
+                            type === 'read-self' ||
+                            type === 'played-self' ||
+                            key.remoteJid.endsWith('@g.us') ||
+                            isOwnCallJid(canonicalChat(receipt?.userJid || key.participant || ''))
+                        ) {
+                            markChatReadByIds(key.remoteJid, [msgId], readTs || playedTs);
+                        }
+                    }
                     if (isPlayed) {
                         for (const t of targets) {
                             emitEvent('message', { jid: t });
@@ -1217,7 +1364,8 @@ function attachChatUI(app, deps) {
     }
 
     // Raw WhatsApp <receipt> stanza handler (ws 'CB:receipt').
-    // Covers delivery/read receipts that Baileys' handleReceipt drops:
+    // Covers delivery/read receipts that Baileys' handleReceipt drops or misroutes:
+    //  - type="read-self" / "played-self" from primary phone (1:1 DMs, groups, AND status@broadcast)
     //  - type="inactive" (delivered to recipient's backgrounded/secondary device)
     //  - type="delivery"
     //  - batched <item id="..."/> nodes inside <list> at content[1+] or directly under <receipt>
@@ -1226,8 +1374,22 @@ function attachChatUI(app, deps) {
             const attrs = node?.attrs;
             if (!attrs || !attrs.from) return 0;
             const rawFrom = String(attrs.from);
-            if (rawFrom === 'status@broadcast' || rawFrom.endsWith('@broadcast') || rawFrom.endsWith('@newsletter')) return 0;
+            const rawRecipient = attrs.recipient ? String(attrs.recipient) : '';
+            if (rawFrom.endsWith('@newsletter')) return 0;
             const type = attrs.type;
+            const isSelfReadType = type === 'read-self' || type === 'played-self';
+            const isStatusReceipt = rawFrom === 'status@broadcast' || rawRecipient === 'status@broadcast';
+            if (isStatusReceipt && !isSelfReadType) return 0;
+            if (!isStatusReceipt && rawFrom.endsWith('@broadcast')) return 0;
+
+            // Learn LID <-> PN mappings carried on receipt attributes.
+            if (attrs.recipient && attrs.recipient_pn) getJidMap().link(attrs.recipient, attrs.recipient_pn);
+            if (attrs.recipient && attrs.recipient_lid) getJidMap().link(attrs.recipient, attrs.recipient_lid);
+            if (attrs.participant && attrs.participant_pn) getJidMap().link(attrs.participant, attrs.participant_pn);
+            if (attrs.participant && attrs.participant_lid) getJidMap().link(attrs.participant, attrs.participant_lid);
+            if (attrs.from && attrs.sender_pn) getJidMap().link(attrs.from, attrs.sender_pn);
+            if (attrs.from && attrs.sender_lid) getJidMap().link(attrs.from, attrs.sender_lid);
+
             let status = null;
             if (type === undefined || type === '' || type === 'delivery' || type === 'inactive') {
                 status = STATUS.DELIVERY_ACK;
@@ -1239,10 +1401,6 @@ function attachChatUI(app, deps) {
                 // Ignore retry, sender, hist_sync, peer_msg, server-error, enc_rekey_retry, etc.
                 return 0;
             }
-
-            const actorJid = String(attrs.participant || rawFrom);
-            const actorDigits = digits(actorJid);
-            const isNodeFromMe = Boolean(actorDigits && myDigits().has(actorDigits));
 
             // Collect attrs.id plus every nested <item id="..."/> (handles both <list><item/></list>
             // at any child index and direct <item/> children).
@@ -1259,13 +1417,42 @@ function attachChatUI(app, deps) {
             collectIds(node.content, 0);
             if (!idSet.size) return 0;
 
+            const receiptTsMs = toTsMs(attrs.t) || Date.now();
+
+            // Primary phone read a chat or viewed a status (`type="read-self"` / `"played-self"`).
+            // Never treat this as an outgoing blue-tick receipt; instead advance local read/viewed cursors!
+            if (isSelfReadType) {
+                const idList = Array.from(idSet);
+                if (isStatusReceipt) {
+                    return markStatusesViewedFromPhone(idList, attrs.participant || '', receiptTsMs);
+                }
+                const targetJid = rawFrom.endsWith('@g.us')
+                    ? stripDeviceJid(rawFrom)
+                    : stripDeviceJid(rawRecipient || rawFrom);
+                markChatReadByIds(targetJid, idList, receiptTsMs);
+                if (status === STATUS.PLAYED && targetJid) {
+                    for (const msgId of idList) {
+                        const { targets } = resolveReceiptTargets(targetJid, msgId);
+                        for (const t of targets) {
+                            markViewOnceOpened(t, msgId);
+                            emitEvent('message', { jid: t });
+                            emitEvent('chats', { jid: t });
+                        }
+                    }
+                }
+                return idList.length;
+            }
+
+            const actorJid = String(attrs.participant || rawFrom);
+            const actorDigits = digits(actorJid);
+            const isNodeFromMe = Boolean(actorDigits && myDigits().has(actorDigits));
+
             const isGroup = rawFrom.endsWith('@g.us');
-            const remoteJid = stripDeviceJid(!isNodeFromMe || isGroup ? rawFrom : String(attrs.recipient || ''));
+            const remoteJid = stripDeviceJid(!isNodeFromMe || isGroup ? rawFrom : rawRecipient);
             if (!remoteJid) return 0;
 
             if (isNodeFromMe) {
-                // Receipts from our own devices (e.g. read-self / inactive on another device)
-                // must never mark someone else's delivery/read ticks; only mark View-Once opened.
+                // Other own-device receipts (e.g. inactive/played) must never advance peer ticks.
                 if (status === STATUS.PLAYED) {
                     for (const msgId of idSet) {
                         const { targets } = resolveReceiptTargets(remoteJid, msgId);
@@ -4628,7 +4815,7 @@ function attachChatUI(app, deps) {
                 if (!jid || jid === 'status@broadcast' || jid.endsWith('@newsletter') || jid.endsWith('@broadcast') || isIsolatedBotJid(jid) || !msgs || msgs.size === 0) continue;
                 const canon = canonicalChat(jid);
                 const isGroup = jid.endsWith('@g.us');
-                const lastRead = chatStore.getRead(canon);
+                const lastRead = getMaxReadTs(canon);
                 let seenIds = seenIdsByCanon.get(canon);
                 if (!seenIds) {
                     seenIds = new Set();
@@ -4710,7 +4897,7 @@ function attachChatUI(app, deps) {
             const canon = canonicalChat(row.chatJid);
             if (!canon || canon === 'status@broadcast' || canon.endsWith('@newsletter') || canon.endsWith('@broadcast') || isIsolatedBotJid(canon) || merged.has(canon)) continue;
             const isGroup = canon.endsWith('@g.us');
-            const lastRead = chatStore.getRead(canon);
+            const lastRead = getMaxReadTs(canon);
             const jids = getJidMap().related(canon);
             const name = chatDisplayName(canon, { pushName: chatStore.lastIncomingName(jids) }) || canon.split('@')[0];
             const lastFromMe = !!row.fromMe;
@@ -4828,7 +5015,7 @@ function attachChatUI(app, deps) {
         }
         const activeStatusMap = buildActiveStatusMap(Date.now() - STATUS_WINDOW_MS);
         const chats = Array.from(merged.values()).map((c) => {
-            const manual = chatStore.getFlag(c.jid, 'manual_unread');
+            const manual = getJidMap().related(c.jid).some((j) => chatStore.getFlag(j, 'manual_unread'));
             const syncedUnread = syncedUnreadByCanon.get(c.jid) || 0;
             const totalUnread = (c.unread || 0) + syncedUnread;
             const rx = lastReactionByCanon.get(c.jid);
@@ -8275,9 +8462,7 @@ function attachChatUI(app, deps) {
                 let upsertUnread = -1;
                 if (typeof c.unreadCount === 'number' && Number.isFinite(c.unreadCount)) {
                     if (c.unreadCount === 0) {
-                        chatStore.setRead(canon, Date.now());
-                        chatStore.clearSyncedUnread?.(getJidMap().related(canon));
-                        chatStore.setFlag(canon, 'manual_unread', false);
+                        markChatReadAllAliases(canon, Date.now(), { emit: false });
                     } else if (c.unreadCount < 0) {
                         // Baileys app-state markChatAsReadAction(read: false) emits unreadCount: -1.
                         chatStore.setFlag(canon, 'manual_unread', true);
@@ -8918,6 +9103,11 @@ function attachChatUI(app, deps) {
                         unreadCount: -1,
                         muteEnd: -1,
                     });
+                }
+                // Sending a live reply from your primary phone (or any device) means you read all
+                // messages in this chat up to your reply timestamp!
+                if (!silent && fromMe && !isStub && !callInfo) {
+                    markChatReadAllAliases(canon, msgTs(msg) || Date.now(), { emit: false });
                 }
                 // Track live @mentions of the owner in groups for the green @ badge.
                 if (!silent && !msg.key?.fromMe && canon.endsWith('@g.us')) {

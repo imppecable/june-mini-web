@@ -3067,6 +3067,184 @@ test('15. Web-Only Canonical Meta AI: mute forever + auto-deleteChat on WhatsApp
     }
 });
 
+test('16. Primary-phone read/view sync: 1:1 DM read-self (full & partial), Group read-self, Status read-self, live phone reply & LID/PN aliases', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-readsync-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        maxSessions: 5,
+        socketFactory: mock.factory,
+        silent: true,
+    });
+
+    try {
+        const base = `http://127.0.0.1:${srv.port}`;
+        const phone = '2348158109977';
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'read-sync-password' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+
+        const sock = mock.sockets.get(phone);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, lid: '554433221100:1@lid', name: 'Impeccable' };
+        sock.authState.creds.registered = true;
+        sock.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 60));
+
+        const nowS = Math.floor(Date.now() / 1000) - 60;
+        const lordJid = '2348011112222@s.whatsapp.net';
+        const lordLid = '777788889999@lid';
+        const wifeyJid = '2348033334444@s.whatsapp.net';
+        const graceJid = '2348055556666@s.whatsapp.net';
+        const tosinJid = '2348077778888@s.whatsapp.net';
+        const groupJid = '120363009988776655@g.us';
+        const memberJid = '2348099990000@s.whatsapp.net';
+
+        // Link LID <-> PN for supreme Lord
+        sock.ev.emit('lid-mapping.update', { pn: lordJid, lid: lordLid });
+
+        // Seed unread messages across DMs, Group, and Statuses
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [
+                // supreme Lord: 3 incoming messages
+                { key: { id: 'LORD_1', remoteJid: lordJid, fromMe: false }, message: { conversation: 'hi' }, messageTimestamp: nowS + 1, pushName: 'supreme Lord' },
+                { key: { id: 'LORD_2', remoteJid: lordJid, fromMe: false }, message: { conversation: 'bro' }, messageTimestamp: nowS + 2, pushName: 'supreme Lord' },
+                { key: { id: 'LORD_3', remoteJid: lordJid, fromMe: false }, message: { conversation: 'ok' }, messageTimestamp: nowS + 3, pushName: 'supreme Lord' },
+                // Wifey: 4 older messages + 2 newer messages
+                { key: { id: 'WIFEY_1', remoteJid: wifeyJid, fromMe: false }, message: { conversation: 'one' }, messageTimestamp: nowS + 10, pushName: 'Wifey' },
+                { key: { id: 'WIFEY_2', remoteJid: wifeyJid, fromMe: false }, message: { conversation: 'two' }, messageTimestamp: nowS + 11, pushName: 'Wifey' },
+                { key: { id: 'WIFEY_3', remoteJid: wifeyJid, fromMe: false }, message: { conversation: 'three' }, messageTimestamp: nowS + 12, pushName: 'Wifey' },
+                { key: { id: 'WIFEY_4', remoteJid: wifeyJid, fromMe: false }, message: { conversation: 'four' }, messageTimestamp: nowS + 13, pushName: 'Wifey' },
+                { key: { id: 'WIFEY_5', remoteJid: wifeyJid, fromMe: false }, message: { conversation: 'five' }, messageTimestamp: nowS + 20, pushName: 'Wifey' },
+                { key: { id: 'WIFEY_6', remoteJid: wifeyJid, fromMe: false }, message: { conversation: 'six' }, messageTimestamp: nowS + 21, pushName: 'Wifey' },
+                // Grace: 2 incoming messages (will be cleared by live phone reply)
+                { key: { id: 'GRACE_1', remoteJid: graceJid, fromMe: false }, message: { conversation: 'Hey' }, messageTimestamp: nowS + 5, pushName: 'Grace Talli' },
+                { key: { id: 'GRACE_2', remoteJid: graceJid, fromMe: false }, message: { conversation: 'You there?' }, messageTimestamp: nowS + 6, pushName: 'Grace Talli' },
+                // Group J.X.O: 2 incoming messages (one mentioning us!)
+                {
+                    key: { id: 'GRP_1', remoteJid: groupJid, fromMe: false, participant: memberJid },
+                    message: { extendedTextMessage: { text: `@${phone} check this`, contextInfo: { mentionedJid: [`${phone}@s.whatsapp.net`] } } },
+                    messageTimestamp: nowS + 15,
+                    pushName: 'Ndungu Eliud',
+                },
+                {
+                    key: { id: 'GRP_2', remoteJid: groupJid, fromMe: false, participant: memberJid },
+                    message: { conversation: 'Latest group msg' },
+                    messageTimestamp: nowS + 16,
+                    pushName: 'Ndungu Eliud',
+                },
+                // Brother Tosin: 2 statuses on status@broadcast
+                { key: { id: 'ST_TOSIN_1', remoteJid: 'status@broadcast', fromMe: false, participant: tosinJid }, message: { conversation: 'Status slide 1' }, messageTimestamp: nowS + 30, pushName: 'Brother Tosin' },
+                { key: { id: 'ST_TOSIN_2', remoteJid: 'status@broadcast', fromMe: false, participant: tosinJid }, message: { conversation: 'Status slide 2' }, messageTimestamp: nowS + 35, pushName: 'Brother Tosin' },
+            ],
+        });
+
+        // Confirm initial unread counts before phone actions
+        const beforeChats = (await reqJson(base, '/api/chats', { cookie })).json.chats || [];
+        assert.equal(beforeChats.find((c) => c.jid === lordJid)?.unread, 3);
+        assert.equal(beforeChats.find((c) => c.jid === wifeyJid)?.unread, 6);
+        assert.equal(beforeChats.find((c) => c.jid === graceJid)?.unread, 2);
+        assert.equal(beforeChats.find((c) => c.jid === groupJid)?.unread, 2);
+        assert.equal(beforeChats.find((c) => c.jid === groupJid)?.unreadMentions, 1);
+
+        const beforeUpd = (await reqJson(base, '/api/updates', { cookie })).json;
+        const tosinBefore = (beforeUpd.statuses || []).find((s) => s.sender === tosinJid);
+        assert.equal(tosinBefore?.unread, 2, 'Brother Tosin starts with 2 unviewed statuses');
+
+        // 1) Phone reads ALL of supreme Lord via LID-addressed <receipt type="read-self">
+        sock.ws.emit('CB:receipt', {
+            tag: 'receipt',
+            attrs: {
+                type: 'read-self',
+                from: `${phone}@s.whatsapp.net`,
+                recipient: lordLid,
+                recipient_pn: lordJid,
+                id: 'LORD_3',
+                t: String(nowS + 40),
+            },
+            content: [{ tag: 'list', attrs: {}, content: [{ tag: 'item', attrs: { id: 'LORD_1' } }, { tag: 'item', attrs: { id: 'LORD_2' } }] }],
+        });
+
+        // 2) Phone reads ONLY WIFEY_1..WIFEY_4 (leaving WIFEY_5 & WIFEY_6 unread!) via messages.update (Baileys 1:1 DM decode)
+        sock.ev.emit('messages.update', [
+            { key: { remoteJid: wifeyJid, id: 'WIFEY_4', fromMe: false }, update: { status: 4, messageTimestamp: nowS + 41 } },
+        ]);
+
+        // 3) Phone reads Group J.X.O via <receipt type="read-self" from="GROUP@g.us" participant="MEMBER"> (participant is original sender, NOT me!)
+        sock.ws.emit('CB:receipt', {
+            tag: 'receipt',
+            attrs: {
+                type: 'read-self',
+                from: groupJid,
+                participant: memberJid,
+                id: 'GRP_2',
+                t: String(nowS + 42),
+            },
+            content: [{ tag: 'list', attrs: {}, content: [{ tag: 'item', attrs: { id: 'GRP_1' } }] }],
+        });
+
+        // 4) Phone sends live reply to Grace Talli -> clears Grace's unread count automatically
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { id: 'GRACE_MY_REPLY', remoteJid: graceJid, fromMe: true },
+                message: { conversation: 'Yes I am here!' },
+                messageTimestamp: nowS + 43,
+            }],
+        });
+
+        // 5a) Phone views ONLY slide 1 of Brother Tosin's 2 statuses -> unread drops 2 -> 1!
+        sock.ws.emit('CB:receipt', {
+            tag: 'receipt',
+            attrs: {
+                type: 'read-self',
+                from: 'status@broadcast',
+                participant: tosinJid,
+                id: 'ST_TOSIN_1',
+                t: String(nowS + 44),
+            },
+            content: [],
+        });
+
+        const midUpd = (await reqJson(base, '/api/updates', { cookie })).json;
+        assert.equal((midUpd.statuses || []).find((s) => s.sender === tosinJid)?.unread, 1,
+            'Viewing slide 1 on phone leaves exactly 1 unviewed status');
+
+        // 5b) Phone views slide 2 of Brother Tosin's status -> unread drops 1 -> 0!
+        sock.ws.emit('CB:receipt', {
+            tag: 'receipt',
+            attrs: {
+                type: 'read-self',
+                from: 'status@broadcast',
+                participant: tosinJid,
+                id: 'ST_TOSIN_2',
+                t: String(nowS + 45),
+            },
+            content: [],
+        });
+
+        const afterUpd = (await reqJson(base, '/api/updates', { cookie })).json;
+        assert.equal((afterUpd.statuses || []).find((s) => s.sender === tosinJid)?.unread, 0,
+            'Viewing slide 2 on phone marks all Brother Tosin statuses viewed (0 unread)');
+
+        // Verify ALL chat unread counts now match Main WhatsApp 1-to-1!
+        const afterChats = (await reqJson(base, '/api/chats', { cookie })).json.chats || [];
+        assert.equal(afterChats.find((c) => c.jid === lordJid)?.unread, 0, 'supreme Lord (LID read-self) cleared to 0');
+        assert.equal(afterChats.find((c) => c.jid === wifeyJid)?.unread, 2, 'Wifey partial read keeps exactly 2 newer unread');
+        assert.equal(afterChats.find((c) => c.jid === graceJid)?.unread, 0, 'Grace Talli cleared by live phone reply');
+        assert.equal(afterChats.find((c) => c.jid === groupJid)?.unread, 0, 'Group J.X.O (read-self) cleared to 0');
+        assert.equal(afterChats.find((c) => c.jid === groupJid)?.unreadMentions, 0, 'Group J.X.O @mention badge cleared to 0');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 
