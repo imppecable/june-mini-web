@@ -2,6 +2,7 @@
 
 import { api, postJson } from './api.js';
 import { $, el, fmtTime, fmtLastSeen, createAvatar, toast } from './dom.js';
+import { ICONS } from './icons.js';
 import { state, MEDIA_LABELS, isTouchDevice } from './state.js';
 
 let callbacks = {
@@ -212,9 +213,15 @@ function bindInfoModal() {
 /* ── Status Story Viewer ────────────────────────────────────────────────── */
 let svItems = [];
 let svIdx = 0;
-let svTimer = null;
+let svRaf = 0;
+let svLastTick = 0;
+let svElapsedMs = 0;
+let svDurationMs = 6000;
+let svActiveFill = null;
+let svMedia = null;
 let svSender = null;
 let svDidView = false;
+const svPausedReasons = new Set();
 
 function svAvatarFallbackDataUri(name) {
   const letters = String(name || '?').trim().replace(/[^a-zA-Z0-9]/g, '').slice(0, 2).toUpperCase() || '?';
@@ -222,16 +229,528 @@ function svAvatarFallbackDataUri(name) {
   return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
 }
 
+function svFormatSec(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${r < 10 ? '0' : ''}${r}`;
+}
+
+function svCurrentPct() {
+  if (svMedia && Number.isFinite(svMedia.duration) && svMedia.duration > 0) {
+    return Math.min(1, Math.max(0, svMedia.currentTime / svMedia.duration));
+  }
+  return svDurationMs > 0 ? Math.min(1, Math.max(0, svElapsedMs / svDurationMs)) : 0;
+}
+
+function svPaintProgress(pct) {
+  if (svActiveFill) {
+    svActiveFill.style.width = `${(Math.min(1, Math.max(0, pct)) * 100).toFixed(2)}%`;
+  }
+}
+
+function svShowSeekHud(text) {
+  const hud = $('sv-seek-hud');
+  if (!hud) return;
+  if (!text) {
+    hud.hidden = true;
+    hud.textContent = '';
+  } else {
+    hud.textContent = text;
+    hud.hidden = false;
+  }
+}
+
+function svSeekToPct(pct, showTimeHud = true) {
+  const clamped = Math.min(0.998, Math.max(0, Number(pct) || 0));
+  if (svMedia && Number.isFinite(svMedia.duration) && svMedia.duration > 0) {
+    const targetSec = clamped * svMedia.duration;
+    try { svMedia.currentTime = targetSec; } catch (_) {}
+    svElapsedMs = targetSec * 1000;
+    svDurationMs = svMedia.duration * 1000;
+    svPaintProgress(clamped);
+    if (showTimeHud) {
+      svShowSeekHud(`${svFormatSec(targetSec)} / ${svFormatSec(svMedia.duration)}`);
+    }
+  } else {
+    svElapsedMs = clamped * svDurationMs;
+    svPaintProgress(clamped);
+    if (showTimeHud) {
+      svShowSeekHud(`${svFormatSec(svElapsedMs / 1000)} / ${svFormatSec(svDurationMs / 1000)}`);
+    }
+  }
+}
+
+function svSyncMediaPlayback() {
+  const paused = svPausedReasons.size > 0;
+  if (svMedia) {
+    if (paused) {
+      try { svMedia.pause(); } catch (_) {}
+    } else if (svMedia.paused && !svMedia.ended) {
+      const p = svMedia.play();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    }
+  }
+  if (!paused) svLastTick = performance.now();
+}
+
+function svAddPause(reason) {
+  svPausedReasons.add(reason);
+  svSyncMediaPlayback();
+}
+
+function svRemovePause(reason) {
+  svPausedReasons.delete(reason);
+  svSyncMediaPlayback();
+}
+
+function svStopClock() {
+  if (svRaf) {
+    cancelAnimationFrame(svRaf);
+    svRaf = 0;
+  }
+}
+
+function svTick(now) {
+  const viewer = $('status-viewer');
+  if (!viewer || viewer.hidden) { svRaf = 0; return; }
+  const dt = svLastTick ? Math.max(0, Math.min(now - svLastTick, 250)) : 0;
+  svLastTick = now;
+
+  if (svPausedReasons.size === 0) {
+    if (svMedia && Number.isFinite(svMedia.duration) && svMedia.duration > 0) {
+      svDurationMs = svMedia.duration * 1000;
+      svElapsedMs = svMedia.currentTime * 1000;
+      svPaintProgress(svMedia.currentTime / svMedia.duration);
+      if (svMedia.ended) {
+        svRaf = 0;
+        stepStatus(1);
+        return;
+      }
+    } else {
+      svElapsedMs += dt;
+      svPaintProgress(svElapsedMs / svDurationMs);
+      if (svElapsedMs >= svDurationMs) {
+        svRaf = 0;
+        stepStatus(1);
+        return;
+      }
+    }
+  }
+  svRaf = requestAnimationFrame(svTick);
+}
+
+function svStartClock() {
+  svStopClock();
+  svLastTick = performance.now();
+  svRaf = requestAnimationFrame(svTick);
+}
+
+function svSpawnBurst(emoji) {
+  const box = $('sv-burst');
+  if (!box || !emoji) return;
+  const node = el('span', 'sv-burst-emoji', emoji);
+  box.appendChild(node);
+  setTimeout(() => node.remove(), 950);
+}
+
+function svSetTrayOpen(open) {
+  const tray = $('sv-react-tray');
+  const toggle = $('sv-react-toggle');
+  if (!tray) return;
+  tray.hidden = !open;
+  toggle?.classList.toggle('active', open);
+  if (open) svAddPause('tray');
+  else svRemovePause('tray');
+}
+
+function svSyncReplyInputUi() {
+  const input = $('sv-reply-input');
+  const quick = $('sv-quick-inline');
+  const send = $('sv-reply-send');
+  const item = svItems[svIdx];
+  const hasText = Boolean(input && input.value.trim());
+  if (send) send.hidden = !hasText;
+  if (quick) quick.hidden = hasText || item?.canReact === false;
+}
+
+function svRenderFooter(item) {
+  const bar = $('sv-bar');
+  const tray = $('sv-react-tray');
+  const footer = $('sv-footer');
+  const cap = $('sv-caption');
+  const input = $('sv-reply-input');
+  const likeBtn = $('sv-like-btn');
+  const reshareBtn = $('sv-reshare-btn');
+  svSetTrayOpen(false);
+  if (input) input.value = '';
+
+  if (!item || item.fromMe) {
+    if (bar) bar.hidden = true;
+    if (tray) tray.hidden = true;
+    if (footer) footer.hidden = !cap?.textContent;
+    return;
+  }
+
+  if (footer) footer.hidden = false;
+  if (bar) bar.hidden = false;
+  if (likeBtn) {
+    likeBtn.hidden = item.canReact === false;
+    likeBtn.classList.toggle('liked', Boolean(item.liked));
+    likeBtn.innerHTML = item.liked ? ICONS.heartFilled : ICONS.heart;
+    likeBtn.title = item.liked ? 'Unlike status' : 'Like status';
+    likeBtn.setAttribute('aria-pressed', item.liked ? 'true' : 'false');
+  }
+  if (reshareBtn) {
+    const canReshare = Boolean(item.canReshare);
+    reshareBtn.hidden = !canReshare;
+    reshareBtn.disabled = false;
+    reshareBtn.classList.toggle('reshared', Boolean(item._reshared));
+    const tip = item.reshareReason === 'mentioned'
+      ? 'You were mentioned · Reshare to your status'
+      : 'Reshare to your status';
+    reshareBtn.title = tip;
+    reshareBtn.setAttribute('aria-label', tip);
+  }
+  document.querySelectorAll('#sv-react-tray .sv-rx-btn').forEach((btn) => {
+    btn.classList.toggle('picked', Boolean(item.myReaction && btn.dataset.emoji === item.myReaction));
+  });
+  svSyncReplyInputUi();
+}
+
+async function svSendReply() {
+  const item = svItems[svIdx];
+  const input = $('sv-reply-input');
+  const sendBtn = $('sv-reply-send');
+  if (!item || !svSender || !input) return;
+  const text = input.value.trim();
+  if (!text) return;
+  if (sendBtn) sendBtn.disabled = true;
+  svAddPause('reply');
+  try {
+    await postJson('/api/updates/reply', {
+      sender: svSender,
+      id: item.id,
+      text,
+    });
+    input.value = '';
+    input.blur();
+    svSyncReplyInputUi();
+    svSetTrayOpen(false);
+    toast('Reply sent');
+  } catch (err) {
+    toast(err?.message || 'Failed to send reply');
+  } finally {
+    if (sendBtn) sendBtn.disabled = false;
+    svRemovePause('reply');
+  }
+}
+
+async function svSendReaction(emoji) {
+  const item = svItems[svIdx];
+  if (!item || !svSender || !emoji || item.canReact === false) return;
+  svSpawnBurst(emoji);
+  svSetTrayOpen(false);
+  const prevReaction = item.myReaction || '';
+  item.myReaction = emoji;
+  document.querySelectorAll('#sv-react-tray .sv-rx-btn').forEach((btn) => {
+    btn.classList.toggle('picked', btn.dataset.emoji === emoji);
+  });
+  try {
+    const r = await postJson('/api/updates/react', {
+      sender: svSender,
+      id: item.id,
+      emoji,
+    });
+    if (typeof r?.liked === 'boolean') {
+      item.liked = r.liked;
+      const likeBtn = $('sv-like-btn');
+      if (likeBtn) {
+        likeBtn.classList.toggle('liked', item.liked);
+        likeBtn.innerHTML = item.liked ? ICONS.heartFilled : ICONS.heart;
+      }
+    }
+    toast(`Reacted ${emoji}`);
+  } catch (err) {
+    item.myReaction = prevReaction;
+    toast(err?.message || 'Failed to send reaction');
+  }
+}
+
+async function svToggleLike() {
+  const item = svItems[svIdx];
+  const likeBtn = $('sv-like-btn');
+  if (!item || !svSender || !likeBtn || item.canReact === false) return;
+  const prevLiked = Boolean(item.liked);
+  const nextLiked = !prevLiked;
+  item.liked = nextLiked;
+  likeBtn.classList.toggle('liked', nextLiked);
+  likeBtn.innerHTML = nextLiked ? ICONS.heartFilled : ICONS.heart;
+  likeBtn.setAttribute('aria-pressed', nextLiked ? 'true' : 'false');
+  likeBtn.classList.remove('pop');
+  void likeBtn.offsetWidth;
+  likeBtn.classList.add('pop');
+  if (nextLiked) svSpawnBurst('💚');
+  try {
+    await postJson('/api/updates/react', {
+      sender: svSender,
+      id: item.id,
+      like: nextLiked,
+    });
+  } catch (err) {
+    item.liked = prevLiked;
+    likeBtn.classList.toggle('liked', prevLiked);
+    likeBtn.innerHTML = prevLiked ? ICONS.heartFilled : ICONS.heart;
+    likeBtn.setAttribute('aria-pressed', prevLiked ? 'true' : 'false');
+    toast(err?.message || 'Failed to update like');
+  }
+}
+
+async function svReshareStatus() {
+  const item = svItems[svIdx];
+  const btn = $('sv-reshare-btn');
+  if (!item || !svSender || !btn || !item.canReshare || btn.disabled) return;
+  btn.disabled = true;
+  svAddPause('reshare');
+  try {
+    await postJson('/api/updates/reshare', {
+      sender: svSender,
+      id: item.id,
+    });
+    item._reshared = true;
+    btn.classList.add('reshared');
+    toast('Reshared to your status');
+    callbacks.onStatusPosted?.();
+  } catch (err) {
+    toast(err?.message || 'Could not reshare status');
+  } finally {
+    btn.disabled = false;
+    svRemovePause('reshare');
+  }
+}
+
 function bindStatusViewer() {
   $('sv-close')?.addEventListener('click', closeStatusViewer);
-  document.querySelector('.sv-prev')?.addEventListener('click', () => stepStatus(-1));
-  document.querySelector('.sv-next')?.addEventListener('click', () => stepStatus(1));
+
+  // Unified pointer gestures on stage: quick tap left/right, press-and-hold to pause, drag to seek
+  const stage = $('sv-stage');
+  if (stage) {
+    let ptrId = null;
+    let downX = 0;
+    let downY = 0;
+    let startPct = 0;
+    let holdTimer = null;
+    let didHold = false;
+    let didSeek = false;
+
+    const endGesture = (ev, cancelled = false) => {
+      if (ptrId === null || (ev && ev.pointerId !== ptrId)) return;
+      const wasHold = didHold;
+      const wasSeek = didSeek;
+      const tapX = ev ? ev.clientX : downX;
+      clearTimeout(holdTimer);
+      holdTimer = null;
+      try { stage.releasePointerCapture(ptrId); } catch (_) {}
+      ptrId = null;
+      didHold = false;
+      didSeek = false;
+
+      const viewer = $('status-viewer');
+      viewer?.classList.remove('holding', 'seeking');
+      svShowSeekHud('');
+      svRemovePause('hold');
+      svRemovePause('seek');
+
+      if (cancelled || wasHold || wasSeek) return;
+
+      // If reply input is focused or reaction tray is open, tapping stage dismisses them first
+      const input = $('sv-reply-input');
+      const tray = $('sv-react-tray');
+      if (document.activeElement === input) {
+        input.blur();
+        return;
+      }
+      if (tray && !tray.hidden) {
+        svSetTrayOpen(false);
+        return;
+      }
+      const rect = stage.getBoundingClientRect();
+      const relX = rect.width > 0 ? (tapX - rect.left) / rect.width : 0.5;
+      stepStatus(relX < 0.32 ? -1 : 1);
+    };
+
+    stage.addEventListener('contextmenu', (ev) => ev.preventDefault());
+    stage.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+      if (ev.target?.closest?.('audio, video[controls], button, input')) return;
+      ptrId = ev.pointerId;
+      downX = ev.clientX;
+      downY = ev.clientY;
+      startPct = svCurrentPct();
+      didHold = false;
+      didSeek = false;
+      try { stage.setPointerCapture(ptrId); } catch (_) {}
+      clearTimeout(holdTimer);
+      holdTimer = setTimeout(() => {
+        if (ptrId === null) return;
+        didHold = true;
+        $('status-viewer')?.classList.add('holding');
+        svAddPause('hold');
+        svShowSeekHud(svMedia ? 'Paused · Slide to seek' : 'Paused');
+      }, 180);
+    });
+
+    stage.addEventListener('pointermove', (ev) => {
+      if (ptrId === null || ev.pointerId !== ptrId) return;
+      const dx = ev.clientX - downX;
+      const dy = ev.clientY - downY;
+      if (!didSeek && Math.abs(dx) >= 14 && (didHold || Math.abs(dx) > Math.abs(dy))) {
+        clearTimeout(holdTimer);
+        holdTimer = null;
+        didSeek = true;
+        didHold = true;
+        const viewer = $('status-viewer');
+        viewer?.classList.add('holding', 'seeking');
+        svAddPause('seek');
+      }
+      if (didSeek) {
+        const rect = stage.getBoundingClientRect();
+        const span = Math.max(rect.width * 0.8, 160);
+        svSeekToPct(startPct + dx / span, true);
+      }
+    });
+
+    stage.addEventListener('pointerup', (ev) => endGesture(ev, false));
+    stage.addEventListener('pointercancel', (ev) => endGesture(ev, true));
+  }
+
+  // Direct tap/drag scrubbing on the top progress bars
+  const prog = $('sv-progress');
+  if (prog) {
+    let scrubPtr = null;
+    let activeSegRect = null;
+    const scrubAt = (clientX) => {
+      if (!activeSegRect || activeSegRect.width <= 0) return;
+      const pct = (clientX - activeSegRect.left) / activeSegRect.width;
+      svSeekToPct(pct, true);
+    };
+    prog.addEventListener('pointerdown', (ev) => {
+      const seg = ev.target?.closest?.('.sv-seg');
+      if (!seg) return;
+      const idx = Number(seg.dataset.idx);
+      if (Number.isInteger(idx) && idx !== svIdx && idx >= 0 && idx < svItems.length) {
+        svIdx = idx;
+        showStatusSlide();
+        return;
+      }
+      scrubPtr = ev.pointerId;
+      activeSegRect = seg.getBoundingClientRect();
+      try { prog.setPointerCapture(scrubPtr); } catch (_) {}
+      $('status-viewer')?.classList.add('seeking');
+      svAddPause('seek');
+      scrubAt(ev.clientX);
+    });
+    prog.addEventListener('pointermove', (ev) => {
+      if (scrubPtr === null || ev.pointerId !== scrubPtr) return;
+      scrubAt(ev.clientX);
+    });
+    const endScrub = (ev) => {
+      if (scrubPtr === null || (ev && ev.pointerId !== scrubPtr)) return;
+      try { prog.releasePointerCapture(scrubPtr); } catch (_) {}
+      scrubPtr = null;
+      activeSegRect = null;
+      $('status-viewer')?.classList.remove('seeking');
+      svShowSeekHud('');
+      svRemovePause('seek');
+    };
+    prog.addEventListener('pointerup', endScrub);
+    prog.addEventListener('pointercancel', endScrub);
+  }
+
+  // Bottom bar: Reply input, inline quick reactions, full reaction tray, Reshare, Heart Like
+  const replyInput = $('sv-reply-input');
+  replyInput?.addEventListener('focus', () => {
+    svAddPause('reply');
+    const item = svItems[svIdx];
+    if (item && item.canReact !== false && !replyInput.value.trim()) {
+      svSetTrayOpen(true);
+    }
+  });
+  replyInput?.addEventListener('blur', () => {
+    svRemovePause('reply');
+  });
+  replyInput?.addEventListener('input', () => {
+    svSyncReplyInputUi();
+    if (replyInput.value.trim()) svSetTrayOpen(false);
+  });
+  replyInput?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.shiftKey) {
+      ev.preventDefault();
+      svSendReply();
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      replyInput.blur();
+      svSetTrayOpen(false);
+    }
+  });
+  const sendBtn = $('sv-reply-send');
+  sendBtn?.addEventListener('pointerdown', (ev) => ev.preventDefault());
+  sendBtn?.addEventListener('click', svSendReply);
+
+  const reactToggle = $('sv-react-toggle');
+  reactToggle?.addEventListener('pointerdown', (ev) => ev.preventDefault());
+  reactToggle?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const tray = $('sv-react-tray');
+    svSetTrayOpen(Boolean(tray?.hidden));
+  });
+  document.querySelectorAll('.sv-inline-rx, #sv-react-tray .sv-rx-btn').forEach((btn) => {
+    btn.addEventListener('pointerdown', (ev) => ev.preventDefault());
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const emoji = btn.dataset.emoji;
+      if (emoji) svSendReaction(emoji);
+    });
+  });
+  const likeBtn = $('sv-like-btn');
+  likeBtn?.addEventListener('pointerdown', (ev) => ev.preventDefault());
+  likeBtn?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    svToggleLike();
+  });
+  const reshareBtn = $('sv-reshare-btn');
+  reshareBtn?.addEventListener('pointerdown', (ev) => ev.preventDefault());
+  reshareBtn?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    svReshareStatus();
+  });
+
   document.addEventListener('keydown', (ev) => {
     const viewer = $('status-viewer');
     if (!viewer || viewer.hidden) return;
-    if (ev.key === 'Escape') { ev.preventDefault(); closeStatusViewer(); }
-    else if (ev.key === 'ArrowRight' || ev.key === ' ') { ev.preventDefault(); stepStatus(1); }
+    const replyFocused = document.activeElement === $('sv-reply-input');
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      if (replyFocused) { $('sv-reply-input').blur(); svSetTrayOpen(false); return; }
+      const tray = $('sv-react-tray');
+      if (tray && !tray.hidden) { svSetTrayOpen(false); return; }
+      closeStatusViewer();
+      return;
+    }
+    if (replyFocused) return;
+    if (ev.key === 'ArrowRight') { ev.preventDefault(); stepStatus(1); }
     else if (ev.key === 'ArrowLeft') { ev.preventDefault(); stepStatus(-1); }
+    else if (ev.key === ' ') {
+      ev.preventDefault();
+      if (svPausedReasons.has('manual')) {
+        svRemovePause('manual');
+        svShowSeekHud('');
+      } else {
+        svAddPause('manual');
+        svShowSeekHud('Paused');
+      }
+    }
   });
 }
 
@@ -265,32 +784,30 @@ export async function openStatusViewer(poster) {
 }
 
 function showStatusSlide() {
-  clearTimeout(svTimer);
+  svStopClock();
+  svPausedReasons.clear();
+  svMedia = null;
+  svActiveFill = null;
+  svElapsedMs = 0;
+  svShowSeekHud('');
+  const viewer = $('status-viewer');
+  viewer?.classList.remove('holding', 'seeking');
+
   const item = svItems[svIdx];
   if (!item) { closeStatusViewer(); return; }
 
   const prog = $('sv-progress');
   prog.textContent = '';
-  const defaultMs = item.media?.kind === 'video' ? 15000 : (item.media?.kind === 'audio' ? 30000 : 6000);
-  let activeSeg = null;
+  svDurationMs = item.media?.kind === 'video' ? 15000 : (item.media?.kind === 'audio' ? 30000 : 6000);
   svItems.forEach((_, i) => {
     const seg = el('div', 'sv-seg' + (i < svIdx ? ' done' : i === svIdx ? ' active' : ''));
-    seg.style.setProperty('--sv-ms', defaultMs + 'ms');
-    seg.appendChild(document.createElement('i'));
-    if (i === svIdx) activeSeg = seg;
+    seg.dataset.idx = String(i);
+    const fill = document.createElement('i');
+    if (i < svIdx) fill.style.width = '100%';
+    seg.appendChild(fill);
+    if (i === svIdx) svActiveFill = fill;
     prog.appendChild(seg);
   });
-
-  const scheduleAdvance = (ms) => {
-    clearTimeout(svTimer);
-    if (activeSeg) {
-      activeSeg.classList.remove('active');
-      void activeSeg.offsetWidth;
-      activeSeg.style.setProperty('--sv-ms', ms + 'ms');
-      activeSeg.classList.add('active');
-    }
-    svTimer = setTimeout(() => stepStatus(1), ms);
-  };
 
   $('sv-time').textContent = item.ts ? fmtLastSeen(item.ts) : '';
   const stage = $('sv-content');
@@ -299,6 +816,7 @@ function showStatusSlide() {
   cap.textContent = '';
 
   const showUnavailable = () => {
+    svMedia = null;
     stage.textContent = '';
     const box = el('div', 'sv-text', item.text || 'Media unavailable');
     if (item.bgColor) box.style.background = item.bgColor;
@@ -313,13 +831,15 @@ function showStatusSlide() {
       v.autoplay = true;
       v.playsInline = true;
       v.controls = false;
+      svMedia = v;
       v.onloadedmetadata = () => {
         if (Number.isFinite(v.duration) && v.duration > 0) {
-          const durMs = Math.min(Math.max(Math.ceil(v.duration * 1000) + 400, 3000), 65000);
-          scheduleAdvance(durMs);
+          svDurationMs = Math.min(Math.max(Math.ceil(v.duration * 1000), 1000), 120000);
         }
       };
-      v.onended = () => stepStatus(1);
+      v.onended = () => {
+        if (svPausedReasons.size === 0) stepStatus(1);
+      };
       v.onerror = showUnavailable;
       stage.appendChild(v);
       const p = v.play();
@@ -338,13 +858,15 @@ function showStatusSlide() {
       a.src = src;
       a.controls = true;
       a.autoplay = true;
+      svMedia = a;
       a.onloadedmetadata = () => {
         if (Number.isFinite(a.duration) && a.duration > 0) {
-          const durMs = Math.min(Math.max(Math.ceil(a.duration * 1000) + 500, 4000), 65000);
-          scheduleAdvance(durMs);
+          svDurationMs = Math.min(Math.max(Math.ceil(a.duration * 1000), 1000), 120000);
         }
       };
-      a.onended = () => stepStatus(1);
+      a.onended = () => {
+        if (svPausedReasons.size === 0) stepStatus(1);
+      };
       a.onerror = showUnavailable;
       card.append(badge, a);
       stage.appendChild(card);
@@ -363,11 +885,13 @@ function showStatusSlide() {
     stage.appendChild(box);
   }
 
+  svRenderFooter(item);
+
   if (svSender) {
     svDidView = true;
     postJson('/api/updates/viewed', { sender: svSender, id: item.id, ts: item.ts }).catch(() => {});
   }
-  svTimer = setTimeout(() => stepStatus(1), defaultMs);
+  svStartClock();
 }
 
 function stepStatus(delta) {
@@ -378,12 +902,25 @@ function stepStatus(delta) {
 }
 
 export function closeStatusViewer() {
-  clearTimeout(svTimer);
+  svStopClock();
+  svPausedReasons.clear();
+  if (svMedia) {
+    try { svMedia.pause(); } catch (_) {}
+    svMedia = null;
+  }
+  svActiveFill = null;
+  svShowSeekHud('');
+  svSetTrayOpen(false);
   const viewer = $('status-viewer');
   const wasOpen = viewer && !viewer.hidden;
-  if (viewer) viewer.hidden = true;
+  if (viewer) {
+    viewer.classList.remove('holding', 'seeking');
+    viewer.hidden = true;
+  }
   const stage = $('sv-content');
   if (stage) stage.textContent = '';
+  const burst = $('sv-burst');
+  if (burst) burst.textContent = '';
   if (wasOpen && svDidView) {
     svDidView = false;
     callbacks.onStatusViewed?.();

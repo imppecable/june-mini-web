@@ -585,7 +585,8 @@
 
 <!-- Status Story Viewer -->
 <div id="status-viewer" hidden>
-  <div id="sv-progress"></div>
+  <div id="sv-progress" aria-label="Status progress"></div>
+  <div id="sv-seek-hud" hidden></div>
   <div class="sv-head">
     <button id="sv-close" class="icon-btn lb-btn" type="button" aria-label="Close" data-icon="back"></button>
     <img id="sv-avatar" class="sv-av" alt="">
@@ -594,10 +595,36 @@
       <div id="sv-time"></div>
     </div>
   </div>
-  <div id="sv-stage"><div id="sv-content"></div></div>
-  <div id="sv-caption"></div>
-  <div class="sv-tap sv-prev"></div>
-  <div class="sv-tap sv-next"></div>
+  <div id="sv-stage">
+    <div id="sv-content"></div>
+    <div id="sv-burst" aria-hidden="true"></div>
+  </div>
+  <div id="sv-footer">
+    <div id="sv-caption"></div>
+    <div id="sv-react-tray" hidden role="toolbar" aria-label="Quick reactions">
+      <button type="button" class="sv-rx-btn" data-emoji="😂" aria-label="Laugh">😂</button>
+      <button type="button" class="sv-rx-btn" data-emoji="😮" aria-label="Surprised">😮</button>
+      <button type="button" class="sv-rx-btn" data-emoji="😍" aria-label="Love">😍</button>
+      <button type="button" class="sv-rx-btn" data-emoji="😢" aria-label="Sad">😢</button>
+      <button type="button" class="sv-rx-btn" data-emoji="🙏" aria-label="Thanks">🙏</button>
+      <button type="button" class="sv-rx-btn" data-emoji="👏" aria-label="Clap">👏</button>
+      <button type="button" class="sv-rx-btn" data-emoji="🎉" aria-label="Celebrate">🎉</button>
+      <button type="button" class="sv-rx-btn" data-emoji="💯" aria-label="100">💯</button>
+    </div>
+    <div id="sv-bar" hidden>
+      <div id="sv-reply-pill">
+        <input id="sv-reply-input" type="text" placeholder="Reply" autocomplete="off" maxlength="4096" aria-label="Reply to status">
+        <div id="sv-quick-inline">
+          <button type="button" class="sv-inline-rx" data-emoji="🥹" title="React" aria-label="React 🥹">🥹</button>
+          <button type="button" class="sv-inline-rx" data-emoji="😢" title="React" aria-label="React 😢">😢</button>
+          <button type="button" id="sv-react-toggle" class="sv-pill-icon" title="More reactions" aria-label="More reactions" data-icon="emoji"></button>
+        </div>
+        <button type="button" id="sv-reply-send" class="sv-send-btn" hidden title="Send reply" aria-label="Send reply" data-icon="send"></button>
+      </div>
+      <button type="button" id="sv-reshare-btn" class="sv-circle-btn" hidden title="Reshare to your status" aria-label="Reshare to your status" data-icon="reshare"></button>
+      <button type="button" id="sv-like-btn" class="sv-circle-btn" title="Like status" aria-label="Like status" data-icon="heart"></button>
+    </div>
+  </div>
 </div>
 
 <!-- New Chat Sheet -->

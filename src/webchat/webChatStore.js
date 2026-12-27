@@ -943,6 +943,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             channelReactions: Array.isArray(extra.channelReactions) ? extra.channelReactions : null,
             myChannelReaction: typeof extra.myChannelReaction === 'string' ? extra.myChannelReaction : '',
             starred: !!extra.starred,
+            statusLiked: !!extra.statusLiked,
+            statusReaction: typeof extra.statusReaction === 'string' ? extra.statusReaction : '',
         };
     }
 
@@ -980,7 +982,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 statusMention: null, groupInvite: null,
                 linkPreview: null, question: null, serverId: null,
                 channelViews: null, channelResponses: null, channelReactions: null, myChannelReaction: '',
-                starred: false,
+                starred: false, statusLiked: false, statusReaction: '',
             };
             let status = existing.status;
             if (typeof patch.status === 'number') {
@@ -1011,6 +1013,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 channelReactions: pick('channelReactions'),
                 myChannelReaction: pick('myChannelReaction'),
                 starred: !!pick('starred'),
+                statusLiked: !!pick('statusLiked'),
+                statusReaction: String(pick('statusReaction') || ''),
             };
             upsertMetaStmt.run(
                 chatJid,

@@ -1291,6 +1291,25 @@ function attachChatUI(app, deps) {
                 if (!reactedTo?.id || !reactedTo?.remoteJid) continue;
                 linkKey(reactedTo);
                 linkKey(reaction?.key);
+                if (reactedTo.remoteJid === 'status@broadcast') {
+                    const rxText = typeof reaction.text === 'string' ? reaction.text.trim() : '';
+                    const rxSender = reactionSender(reaction.key);
+                    if (isReactionFromMe(reaction.key, rxSender)) {
+                        const prevMeta = chatStore.getMsgMeta('status@broadcast', String(reactedTo.id)) || {};
+                        const isHeart = rxText === '💚' || rxText === '❤️';
+                        const patch = { statusReaction: rxText };
+                        if (!rxText) {
+                            patch.statusLiked = false;
+                        } else if (isHeart) {
+                            patch.statusLiked = true;
+                        } else if (prevMeta.statusLiked == null) {
+                            patch.statusLiked = false;
+                        }
+                        chatStore.setMsgMeta('status@broadcast', String(reactedTo.id), patch);
+                        emitEvent('updates', { statusReacted: String(reactedTo.id) });
+                    }
+                    continue;
+                }
                 // Same canonical chat address as the message rows (a contact may be addressed by LID).
                 const chatJid = canonicalChat(reactedTo.remoteJid);
                 applyReactionUpdate(
@@ -4619,15 +4638,122 @@ function attachChatUI(app, deps) {
         return byCanon;
     }
 
+    function extractStatusContextInfo(raw) {
+        if (!raw?.message) return null;
+        const m = raw.message;
+        const inner = unwrapMessage(m) || m;
+        const mentionInner = m?.statusMentionMessage?.message
+            ? (unwrapMessage(m.statusMentionMessage.message) || m.statusMentionMessage.message)
+            : null;
+        const candidates = [
+            inner?.imageMessage?.contextInfo,
+            inner?.videoMessage?.contextInfo,
+            inner?.audioMessage?.contextInfo,
+            inner?.extendedTextMessage?.contextInfo,
+            inner?.documentMessage?.contextInfo,
+            inner?.stickerMessage?.contextInfo,
+            inner?.ptvMessage?.contextInfo,
+            mentionInner?.imageMessage?.contextInfo,
+            mentionInner?.videoMessage?.contextInfo,
+            mentionInner?.audioMessage?.contextInfo,
+            mentionInner?.extendedTextMessage?.contextInfo,
+            inner?.contextInfo,
+            m?.contextInfo,
+        ];
+        for (const c of candidates) {
+            if (c && typeof c === 'object') return c;
+        }
+        return null;
+    }
+
+    function extractStatusCapabilities(raw, fallbackSender = '') {
+        const posterJid = stripDeviceJid(String(raw?.key?.participant || raw?.participant || fallbackSender || ''));
+        const canonPoster = posterJid ? (canonicalChat(posterJid) || posterJid) : '';
+        const fromMe = Boolean(raw?.key?.fromMe || (canonPoster && isOwnCallJid(canonPoster)));
+        const ctx = extractStatusContextInfo(raw);
+        const elig = ctx?.featureEligibilities
+            || raw?.message?.messageContextInfo?.featureEligibilities
+            || null;
+
+        const explicitCanReshare = elig?.canBeReshared === true;
+        const mentionedJids = Array.isArray(ctx?.mentionedJid) ? ctx.mentionedJid : [];
+        const isMentionedMe = Boolean(
+            raw?.message?.statusMentionMessage
+            || mentionedJids.some((mj) => {
+                const clean = stripDeviceJid(String(mj || ''));
+                const canon = clean ? (canonicalChat(clean) || clean) : '';
+                return Boolean((clean && isOwnCallJid(clean)) || (canon && isOwnCallJid(canon)));
+            })
+        );
+
+        const canReshare = !fromMe && (explicitCanReshare || isMentionedMe);
+        const canReact = !fromMe && elig?.cannotBeReactedTo !== true;
+        return {
+            fromMe,
+            posterJid: posterJid || fallbackSender || '',
+            canReshare,
+            reshareReason: explicitCanReshare ? 'poster_allowed' : (isMentionedMe ? 'mentioned' : ''),
+            canReact,
+        };
+    }
+
+    function findRawStatusMessage(id, sender = '') {
+        const msgId = String(id || '');
+        if (!msgId) return { raw: null, indexed: null };
+        const raw = (store?.messages?.get('status@broadcast')?.get(msgId)) ||
+            (chatStore.getRaw?.('status@broadcast', msgId)) ||
+            null;
+        let indexed = null;
+        if (sender && JID_RE.test(sender)) {
+            const since = Date.now() - STATUS_WINDOW_MS;
+            const related = relatedStatusJids(sender, since);
+            const items = chatStore.statusItems(related, since);
+            indexed = items.find((i) => String(i.id) === msgId) || null;
+        }
+        return { raw, indexed };
+    }
+
+    function collectStatusAudienceJids() {
+        const out = new Set();
+        const me = resolveOwnIdentity()?.meJid;
+        if (me) out.add(stripDeviceJid(me));
+        const myLid = getSock()?.user?.lid;
+        if (myLid) out.add(stripDeviceJid(myLid));
+        const addIfContact = (rawJid) => {
+            const j = stripDeviceJid(String(rawJid || ''));
+            if (!j || j.endsWith('@g.us') || j.endsWith('@newsletter') || j.endsWith('@broadcast') || j.endsWith('@bot')) return;
+            if (isOwnCallJid(j) || isMetaAiJid(j)) return;
+            out.add(j);
+        };
+        try {
+            for (const c of (chatStore.listChats?.(500) || [])) addIfContact(c?.jid);
+        } catch (_) {}
+        try {
+            if (store?.messages) {
+                for (const jRaw of store.messages.keys()) addIfContact(jRaw);
+            }
+        } catch (_) {}
+        return Array.from(out).slice(0, 500);
+    }
+
     function hydrateStatusItem(item) {
         const id = String(item?.id || '');
         const raw = (id && store?.messages?.get('status@broadcast')?.get(id)) ||
             (id && chatStore.getRaw?.('status@broadcast', id)) ||
             null;
+        const caps = extractStatusCapabilities(raw, item?.sender || '');
+        const meta = (id && chatStore.getMsgMeta?.('status@broadcast', id)) || {};
         const out = {
             id,
+            sender: caps.posterJid || item?.sender || '',
             text: item.text || '',
             ts: item.ts,
+            fromMe: caps.fromMe,
+            canReshare: caps.canReshare,
+            reshareReason: caps.reshareReason,
+            canReact: caps.canReact,
+            liked: Boolean(meta.statusLiked),
+            myReaction: String(meta.statusReaction || ''),
         };
         if (raw?.message) {
             const inner = unwrapMessage(raw.message);
@@ -4726,6 +4852,224 @@ function attachChatUI(app, deps) {
         emitEvent('updates', { sender: canon });
         emitEvent('chats', { statusViewed: canon });
         res.json({ ok: true, viewed: items.length });
+    });
+
+    app.post('/api/updates/reply', requireAuth, jsonParser, async (req, res) => {
+        const { sender, id, text } = req.body || {};
+        if (typeof sender !== 'string' || !JID_RE.test(sender)) {
+            return res.status(400).json({ ok: false, error: 'invalid sender' });
+        }
+        if (typeof id !== 'string' || !MSG_ID_RE.test(id)) {
+            return res.status(400).json({ ok: false, error: 'invalid status id' });
+        }
+        const cleanText = typeof text === 'string' ? text.trim() : '';
+        if (!cleanText || cleanText.length > 4096) {
+            return res.status(400).json({ ok: false, error: 'reply text required' });
+        }
+        const sock = getSock();
+        if (!sock || !isSockOnline()) {
+            return res.status(503).json({ ok: false, error: 'WhatsApp is offline' });
+        }
+        const { raw, indexed } = findRawStatusMessage(id, sender);
+        const participant = stripDeviceJid(String(raw?.key?.participant || raw?.participant || indexed?.sender || sender));
+        const peerJid = canonicalChat(participant || sender) || participant || sender;
+        if (isOwnCallJid(peerJid)) {
+            return res.status(400).json({ ok: false, error: 'cannot reply to own status' });
+        }
+        const quoted = raw?.message
+            ? {
+                ...raw,
+                key: {
+                    remoteJid: 'status@broadcast',
+                    id,
+                    fromMe: false,
+                    participant: raw.key?.participant || participant,
+                },
+            }
+            : {
+                key: {
+                    remoteJid: 'status@broadcast',
+                    id,
+                    fromMe: false,
+                    participant,
+                },
+                message: { conversation: String(indexed?.text || '') },
+            };
+        try {
+            const sent = await sock.sendMessage(peerJid, { text: cleanText }, { quoted });
+            if (sent?.key) {
+                store?.storeMessage?.(peerJid, sent);
+                logMessage(sent);
+            }
+            emitEvent('message', { jid: peerJid });
+            emitEvent('chats', { jid: peerJid });
+            res.json({ ok: true, id: sent?.key?.id || '', jid: peerJid });
+        } catch (err) {
+            res.status(500).json({ ok: false, error: err?.message || 'Failed to reply to status' });
+        }
+    });
+
+    app.post('/api/updates/react', requireAuth, jsonParser, async (req, res) => {
+        const { sender, id, emoji, like } = req.body || {};
+        if (typeof sender !== 'string' || !JID_RE.test(sender)) {
+            return res.status(400).json({ ok: false, error: 'invalid sender' });
+        }
+        if (typeof id !== 'string' || !MSG_ID_RE.test(id)) {
+            return res.status(400).json({ ok: false, error: 'invalid status id' });
+        }
+        const sock = getSock();
+        if (!sock || !isSockOnline()) {
+            return res.status(503).json({ ok: false, error: 'WhatsApp is offline' });
+        }
+        const { raw, indexed } = findRawStatusMessage(id, sender);
+        const caps = extractStatusCapabilities(raw, indexed?.sender || sender);
+        if (caps.fromMe) {
+            return res.status(400).json({ ok: false, error: 'cannot react to own status' });
+        }
+        if (!caps.canReact) {
+            return res.status(403).json({ ok: false, error: 'Reactions are disabled for this status' });
+        }
+        const participant = stripDeviceJid(String(raw?.key?.participant || raw?.participant || indexed?.sender || sender));
+        const isLikeAction = typeof like === 'boolean';
+        const reactionText = isLikeAction
+            ? (like ? '💚' : '')
+            : String(emoji || '').trim().slice(0, 16);
+        const me = resolveOwnIdentity()?.meJid;
+        const statusJidList = Array.from(new Set([participant, me ? stripDeviceJid(me) : ''].filter(Boolean)));
+        try {
+            const sent = await sock.sendMessage(
+                'status@broadcast',
+                {
+                    react: {
+                        text: reactionText,
+                        key: {
+                            remoteJid: 'status@broadcast',
+                            id,
+                            fromMe: false,
+                            participant,
+                        },
+                    },
+                },
+                { statusJidList }
+            );
+            const prevMeta = chatStore.getMsgMeta('status@broadcast', id) || {};
+            const nextLiked = isLikeAction
+                ? Boolean(like)
+                : (reactionText === '💚' || reactionText === '❤️' ? true : Boolean(prevMeta.statusLiked));
+            const nextReaction = isLikeAction
+                ? (like ? '💚' : (prevMeta.statusReaction === '💚' || prevMeta.statusReaction === '❤️' ? '' : String(prevMeta.statusReaction || '')))
+                : reactionText;
+            chatStore.setMsgMeta('status@broadcast', id, {
+                statusLiked: nextLiked,
+                statusReaction: nextReaction,
+            });
+            emitEvent('updates', { sender: canonicalChat(sender) || sender, statusReacted: id });
+            res.json({
+                ok: true,
+                id,
+                liked: nextLiked,
+                myReaction: nextReaction,
+                sentId: sent?.key?.id || '',
+            });
+        } catch (err) {
+            res.status(500).json({ ok: false, error: err?.message || 'Failed to react to status' });
+        }
+    });
+
+    app.post('/api/updates/reshare', requireAuth, jsonParser, async (req, res) => {
+        const { sender, id, caption } = req.body || {};
+        if (typeof sender !== 'string' || !JID_RE.test(sender)) {
+            return res.status(400).json({ ok: false, error: 'invalid sender' });
+        }
+        if (typeof id !== 'string' || !MSG_ID_RE.test(id)) {
+            return res.status(400).json({ ok: false, error: 'invalid status id' });
+        }
+        const sock = getSock();
+        if (!sock || !isSockOnline()) {
+            return res.status(503).json({ ok: false, error: 'WhatsApp is offline' });
+        }
+        const { raw, indexed } = findRawStatusMessage(id, sender);
+        if (!raw?.message && !indexed) {
+            return res.status(404).json({ ok: false, error: 'Status not found' });
+        }
+        const caps = extractStatusCapabilities(raw, indexed?.sender || sender);
+        if (!caps.canReshare) {
+            return res.status(403).json({
+                ok: false,
+                error: 'Resharing is not enabled by the poster for this status',
+            });
+        }
+        const statusJidList = collectStatusAudienceJids();
+        const isMention = caps.reshareReason === 'mentioned';
+        const contextInfo = {
+            isForwarded: true,
+            statusAttributionType: isMention ? 1 : 2, // RESHARED_FROM_MENTION : RESHARED_FROM_POST
+            statusAttributions: [
+                {
+                    type: 1, // StatusAttribution.Type.RESHARE
+                    statusReshare: {
+                        source: isMention ? 2 : 1, // MENTION_RESHARE : INTERNAL_RESHARE
+                    },
+                },
+            ],
+        };
+        const inner = raw?.message ? unwrapMessage(raw.message) : null;
+        const media = inner ? extractMedia(inner) : null;
+        const userCaption = typeof caption === 'string' ? caption.trim().slice(0, 1024) : '';
+        try {
+            let sent = null;
+            if (media && (media.kind === 'image' || media.kind === 'video' || media.kind === 'audio')) {
+                const resolved = await resolveMedia('status@broadcast', id);
+                if (resolved.error || !resolved.buf) {
+                    return res.status(resolved.error || 502).json({
+                        ok: false,
+                        error: resolved.message || 'Could not download status media to reshare',
+                    });
+                }
+                const payload = {
+                    [media.kind]: resolved.buf,
+                    mimetype: resolved.mime || media.mime,
+                    contextInfo,
+                };
+                if (media.kind !== 'audio') {
+                    const capText = userCaption || media.caption || '';
+                    if (capText) payload.caption = capText;
+                } else {
+                    payload.ptt = Boolean(inner?.audioMessage?.ptt);
+                }
+                sent = await sock.sendMessage('status@broadcast', payload, { statusJidList });
+            } else {
+                const origText = (
+                    inner?.extendedTextMessage?.text ||
+                    inner?.conversation ||
+                    indexed?.text ||
+                    ''
+                ).trim();
+                const finalText = userCaption || origText;
+                if (!finalText) {
+                    return res.status(400).json({ ok: false, error: 'Status has no reshareable content' });
+                }
+                const bgHex = argbToHex(inner?.extendedTextMessage?.backgroundArgb) || '#005c4b';
+                const font = Number(inner?.extendedTextMessage?.font) || 0;
+                sent = await sock.sendMessage(
+                    'status@broadcast',
+                    { text: finalText, contextInfo },
+                    { backgroundColor: bgHex, font, statusJidList }
+                );
+            }
+            if (sent?.key) {
+                store?.storeMessage?.('status@broadcast', sent);
+                logMessage(sent);
+            }
+            emitEvent('updates', { reshared: sent?.key?.id || id });
+            res.json({
+                ok: true,
+                id: sent?.key?.id || '',
+                audienceCount: statusJidList.length,
+            });
+        } catch (err) {
+            res.status(500).json({ ok: false, error: err?.message || 'Failed to reshare status' });
+        }
     });
 
     function getMsgStatusAny(canon, msgId, fallbackRaw) {
@@ -8949,12 +9293,7 @@ function attachChatUI(app, deps) {
                 if (!msg.message || Number(msg.messageStubType) > 0 || (!hasStatusMedia && !hasStatusText)) {
                     return;
                 }
-                if (msg.key.id && (
-                    hasStatusMedia ||
-                    inner?.extendedTextMessage?.backgroundArgb ||
-                    inner?.extendedTextMessage?.textArgb ||
-                    inner?.audioMessage?.backgroundArgb
-                )) {
+                if (msg.key.id) {
                     chatStore.saveRaw('status@broadcast', msg.key.id, msgTs(msg), msg);
                 }
             }

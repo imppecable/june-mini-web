@@ -3245,6 +3245,241 @@ test('16. Primary-phone read/view sync: 1:1 DM read-self (full & partial), Group
     }
 });
 
+test('17. Status Viewer: Reply, Like/Emoji Reactions, Phone Reaction Sync & Real canBeReshared / @mention Reshare Gating', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-status-actions-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        maxSessions: 5,
+        socketFactory: mock.factory,
+        silent: true,
+    });
+
+    try {
+        const base = `http://127.0.0.1:${srv.port}`;
+        const phone = '2348011223399';
+        const meJid = `${phone}@s.whatsapp.net`;
+        const posterJid = '2348055566677@s.whatsapp.net';
+        const friendJid = '2348099988877@s.whatsapp.net';
+
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'status-password-123' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+        assert.ok(cookie);
+
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, lid: '112233445566778@lid', name: 'Owner' };
+        sock.authState.creds.me = sock.user;
+        sock.authState.creds.registered = true;
+
+        const sentCalls = [];
+        sock.sendMessage = async (jid, content, opts = {}) => {
+            sentCalls.push({ jid, content, opts });
+            return {
+                key: { id: `SENT_${sentCalls.length}`, remoteJid: jid, fromMe: true },
+                message: content?.text
+                    ? { extendedTextMessage: { text: content.text, contextInfo: content.contextInfo } }
+                    : (content?.react ? { reactionMessage: content.react } : { conversation: 'ok' }),
+                messageTimestamp: Math.floor(Date.now() / 1000),
+            };
+        };
+        sock.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 60));
+
+        const nowS = Math.floor(Date.now() / 1000);
+        // Seed one contact so collectStatusAudienceJids includes contacts
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [
+                {
+                    key: { id: 'FRIEND_MSG_1', remoteJid: friendJid, fromMe: false },
+                    pushName: 'Friend',
+                    message: { conversation: 'hey' },
+                    messageTimestamp: nowS - 120,
+                },
+                // Slide 1: Reshare NOT enabled (default)
+                {
+                    key: { id: 'ST_NO_RESHARE', remoteJid: 'status@broadcast', participant: posterJid, fromMe: false },
+                    pushName: 'Samson',
+                    messageTimestamp: nowS - 40,
+                    message: {
+                        extendedTextMessage: {
+                            text: 'Private Sunday vibes',
+                            backgroundArgb: 0xff005c4b,
+                            contextInfo: {
+                                featureEligibilities: { canBeReshared: false },
+                            },
+                        },
+                    },
+                },
+                // Slide 2: Reshare ENABLED by poster (featureEligibilities.canBeReshared = true)
+                {
+                    key: { id: 'ST_CAN_RESHARE', remoteJid: 'status@broadcast', participant: posterJid, fromMe: false },
+                    pushName: 'Samson',
+                    messageTimestamp: nowS - 30,
+                    message: {
+                        extendedTextMessage: {
+                            text: 'Happy Cultural Sunday!',
+                            backgroundArgb: 0xff111b21,
+                            contextInfo: {
+                                featureEligibilities: { canBeReshared: true },
+                            },
+                        },
+                    },
+                },
+                // Slide 3: Poster @mentioned us -> reshare ALSO allowed!
+                {
+                    key: { id: 'ST_MENTIONED', remoteJid: 'status@broadcast', participant: posterJid, fromMe: false },
+                    pushName: 'Samson',
+                    messageTimestamp: nowS - 20,
+                    message: {
+                        extendedTextMessage: {
+                            text: 'Shoutout to my guy!',
+                            contextInfo: {
+                                mentionedJid: [meJid],
+                            },
+                        },
+                    },
+                },
+                // Slide 4: Reactions explicitly disabled (cannotBeReactedTo = true)
+                {
+                    key: { id: 'ST_NO_REACT', remoteJid: 'status@broadcast', participant: posterJid, fromMe: false },
+                    pushName: 'Samson',
+                    messageTimestamp: nowS - 10,
+                    message: {
+                        extendedTextMessage: {
+                            text: 'Announcement only',
+                            contextInfo: {
+                                featureEligibilities: { cannotBeReactedTo: true, canBeReshared: false },
+                            },
+                        },
+                    },
+                },
+            ],
+        });
+
+        // 1) Verify GET /api/updates/status exposes accurate WhatsApp capability flags
+        const stRes = await reqJson(base, `/api/updates/status?sender=${encodeURIComponent(posterJid)}`, { cookie });
+        assert.equal(stRes.status, 200);
+        const byId = new Map((stRes.json.items || []).map((it) => [it.id, it]));
+        assert.equal(byId.get('ST_NO_RESHARE')?.canReshare, false);
+        assert.equal(byId.get('ST_NO_RESHARE')?.canReact, true);
+        assert.equal(byId.get('ST_CAN_RESHARE')?.canReshare, true);
+        assert.equal(byId.get('ST_CAN_RESHARE')?.reshareReason, 'poster_allowed');
+        assert.equal(byId.get('ST_MENTIONED')?.canReshare, true);
+        assert.equal(byId.get('ST_MENTIONED')?.reshareReason, 'mentioned');
+        assert.equal(byId.get('ST_NO_REACT')?.canReact, false);
+        assert.equal(byId.get('ST_NO_REACT')?.canReshare, false);
+
+        // 2) Reshare on disallowed status MUST be rejected with 403
+        const denyReshare = await reqJson(base, '/api/updates/reshare', {
+            method: 'POST',
+            cookie,
+            body: { sender: posterJid, id: 'ST_NO_RESHARE' },
+        });
+        assert.equal(denyReshare.status, 403);
+
+        // 3) Reshare on poster-allowed status succeeds with real WhatsApp StatusReshare attribution
+        const okReshare = await reqJson(base, '/api/updates/reshare', {
+            method: 'POST',
+            cookie,
+            body: { sender: posterJid, id: 'ST_CAN_RESHARE' },
+        });
+        assert.equal(okReshare.status, 200);
+        const reshareCall = sentCalls.at(-1);
+        assert.equal(reshareCall.jid, 'status@broadcast');
+        assert.equal(reshareCall.content.text, 'Happy Cultural Sunday!');
+        assert.equal(reshareCall.content.contextInfo?.statusAttributionType, 2);
+        assert.equal(reshareCall.content.contextInfo?.statusAttributions?.[0]?.statusReshare?.source, 1);
+        assert.ok(reshareCall.opts.statusJidList.includes(friendJid));
+
+        // 4) Reshare on @mentioned status succeeds with MENTION_RESHARE attribution
+        const mentionReshare = await reqJson(base, '/api/updates/reshare', {
+            method: 'POST',
+            cookie,
+            body: { sender: posterJid, id: 'ST_MENTIONED' },
+        });
+        assert.equal(mentionReshare.status, 200);
+        const mentionCall = sentCalls.at(-1);
+        assert.equal(mentionCall.jid, 'status@broadcast');
+        assert.equal(mentionCall.content.contextInfo?.statusAttributionType, 1);
+        assert.equal(mentionCall.content.contextInfo?.statusAttributions?.[0]?.statusReshare?.source, 2);
+
+        // 5) Quoted status reply sends a real DM to poster quoting status@broadcast
+        const replyRes = await reqJson(base, '/api/updates/reply', {
+            method: 'POST',
+            cookie,
+            body: { sender: posterJid, id: 'ST_CAN_RESHARE', text: 'Looking sharp!!' },
+        });
+        assert.equal(replyRes.status, 200);
+        const replyCall = sentCalls.at(-1);
+        assert.equal(replyCall.jid, posterJid);
+        assert.equal(replyCall.content.text, 'Looking sharp!!');
+        assert.equal(replyCall.opts.quoted?.key?.remoteJid, 'status@broadcast');
+        assert.equal(replyCall.opts.quoted?.key?.id, 'ST_CAN_RESHARE');
+        assert.equal(replyCall.opts.quoted?.key?.participant, posterJid);
+
+        // 6) Status Like toggle ON, Quick Emoji Reaction, Like toggle OFF, and cannotBeReactedTo 403
+        const likeOn = await reqJson(base, '/api/updates/react', {
+            method: 'POST',
+            cookie,
+            body: { sender: posterJid, id: 'ST_CAN_RESHARE', like: true },
+        });
+        assert.equal(likeOn.status, 200);
+        assert.equal(likeOn.json.liked, true);
+        const likeCall = sentCalls.at(-1);
+        assert.equal(likeCall.jid, 'status@broadcast');
+        assert.equal(likeCall.content.react?.text, '💚');
+        assert.equal(likeCall.content.react?.key?.id, 'ST_CAN_RESHARE');
+        assert.ok(likeCall.opts.statusJidList.includes(posterJid));
+
+        const emojiRx = await reqJson(base, '/api/updates/react', {
+            method: 'POST',
+            cookie,
+            body: { sender: posterJid, id: 'ST_CAN_RESHARE', emoji: '😂' },
+        });
+        assert.equal(emojiRx.status, 200);
+        assert.equal(emojiRx.json.myReaction, '😂');
+
+        const likeOff = await reqJson(base, '/api/updates/react', {
+            method: 'POST',
+            cookie,
+            body: { sender: posterJid, id: 'ST_CAN_RESHARE', like: false },
+        });
+        assert.equal(likeOff.status, 200);
+        assert.equal(likeOff.json.liked, false);
+        assert.equal(sentCalls.at(-1).content.react?.text, '');
+
+        const denyReact = await reqJson(base, '/api/updates/react', {
+            method: 'POST',
+            cookie,
+            body: { sender: posterJid, id: 'ST_NO_REACT', emoji: '😂' },
+        });
+        assert.equal(denyReact.status, 403);
+
+        // 7) Primary-phone status like via messages.reaction syncs back into GET /api/updates/status
+        sock.ev.emit('messages.reaction', [{
+            key: { remoteJid: 'status@broadcast', id: 'ST_NO_RESHARE', fromMe: false, participant: posterJid },
+            reaction: {
+                text: '💚',
+                key: { remoteJid: 'status@broadcast', id: 'PHONE_RX_1', fromMe: true },
+            },
+        }]);
+        const afterSync = await reqJson(base, `/api/updates/status?sender=${encodeURIComponent(posterJid)}`, { cookie });
+        const syncedItem = (afterSync.json.items || []).find((it) => it.id === 'ST_NO_RESHARE');
+        assert.equal(syncedItem?.liked, true, 'Primary-phone status like syncs to June Web');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 
