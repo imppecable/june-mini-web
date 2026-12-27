@@ -53,8 +53,8 @@
       <div class="rail-conn" id="rail-conn" title="Connection status">
         <span class="conn-dot" id="conn-dot"></span>
       </div>
-      <button id="logout" class="rail-btn" type="button" title="Sign out" aria-label="Sign out">
-        <span class="rail-ico" data-icon="logout"></span>
+      <button id="settings-open" class="rail-btn" type="button" title="Settings" aria-label="Settings">
+        <span class="rail-ico" data-icon="settings"></span>
       </button>
     </div>
   </nav>
@@ -71,7 +71,7 @@
         <button id="status-camera" class="icon-btn" type="button" title="Post status" aria-label="Post status" data-icon="camera"></button>
         <button id="new-chat-open" class="icon-btn accent-ico" type="button" title="New chat" aria-label="New chat" data-icon="newChat"></button>
         <button id="mobile-theme-btn" class="icon-btn mobile-only" type="button" title="Toggle theme" aria-label="Toggle theme" data-icon="sun"></button>
-        <button id="mobile-logout-btn" class="icon-btn mobile-only" type="button" title="Sign out" aria-label="Sign out" data-icon="logout"></button>
+        <button id="mobile-settings-btn" class="icon-btn mobile-only" type="button" title="Settings" aria-label="Settings" data-icon="settings"></button>
       </div>
     </header>
 
@@ -98,6 +98,103 @@
 
     <div id="updates-list" class="side-pane pane-scroll" hidden></div>
     <div id="calls-list" class="side-pane pane-scroll" hidden></div>
+
+    <!-- WhatsApp Web Settings Slide-Over Panel -->
+    <section id="settings-panel" class="settings-panel" aria-label="Settings" hidden>
+      <header class="settings-head">
+        <button id="settings-back" class="icon-btn" type="button" title="Back" aria-label="Back" data-icon="back"></button>
+        <h2 id="settings-title">Settings</h2>
+      </header>
+
+      <div id="settings-main" class="settings-scroll">
+        <div class="settings-search-wrap">
+          <div class="search-pill">
+            <span class="search-ico" data-icon="search"></span>
+            <input id="settings-search" type="search" placeholder="Search" autocomplete="off" spellcheck="false">
+            <button id="settings-search-clear" class="search-clear" type="button" aria-label="Clear search" hidden data-icon="close"></button>
+          </div>
+        </div>
+
+        <div id="settings-notif-card" class="settings-notif-card">
+          <span class="settings-notif-ico" data-icon="lightbulb"></span>
+          <div class="settings-notif-body">
+            <div class="settings-notif-title">Choose your notifications</div>
+            <div class="settings-notif-sub">Get notifications for messages, groups or your status. <button id="settings-notif-cta" class="settings-inline-link" type="button">Choose now</button></div>
+          </div>
+          <button id="settings-notif-dismiss" class="icon-btn sm settings-notif-x" type="button" aria-label="Dismiss" data-icon="close"></button>
+        </div>
+
+        <!-- Centered WhatsApp Web Hero Profile + Floating About Thought-Bubble ABOVE Avatar -->
+        <div id="settings-hero" class="settings-hero">
+          <button id="settings-about-bubble" class="settings-about-bubble is-placeholder" type="button" title="Set your About">
+            <span id="settings-about-bubble-text" class="settings-about-bubble-text">What's happening?</span>
+          </button>
+          <button id="settings-hero-avatar" class="settings-hero-avatar" type="button" title="Open profile" aria-label="Open profile"></button>
+        </div>
+
+        <nav id="settings-menu" class="settings-menu" aria-label="Settings sections">
+          <button class="settings-item" type="button" data-section="profile" data-keywords="profile name picture avatar photo about bio status">
+            <span class="settings-item-ico" data-icon="userCircle"></span>
+            <span class="settings-item-text">
+              <span class="settings-item-title">Profile</span>
+              <span class="settings-item-sub">Name, profile picture, about</span>
+            </span>
+          </button>
+          <button class="settings-item" type="button" data-section="account" data-keywords="account security notifications info sync number">
+            <span class="settings-item-ico" data-icon="key"></span>
+            <span class="settings-item-text">
+              <span class="settings-item-title">Account</span>
+              <span class="settings-item-sub">Security notifications, account info</span>
+            </span>
+          </button>
+          <button class="settings-item" type="button" data-section="privacy" data-keywords="privacy blocked contacts disappearing messages last seen online read receipts groups">
+            <span class="settings-item-ico" data-icon="lockOutline"></span>
+            <span class="settings-item-text">
+              <span class="settings-item-title">Privacy</span>
+              <span class="settings-item-sub">Blocked contacts, disappearing messages</span>
+            </span>
+          </button>
+          <button class="settings-item" type="button" data-section="chats" data-keywords="chats theme dark light wallpaper enter send archived">
+            <span class="settings-item-ico" data-icon="chatLines"></span>
+            <span class="settings-item-text">
+              <span class="settings-item-title">Chats</span>
+              <span class="settings-item-sub">Theme, wallpaper, chat settings</span>
+            </span>
+          </button>
+          <button class="settings-item" type="button" data-section="notifications" data-keywords="notifications messages groups calls sounds desktop alerts">
+            <span class="settings-item-ico" data-icon="bell"></span>
+            <span class="settings-item-text">
+              <span class="settings-item-title">Notifications</span>
+              <span class="settings-item-sub">Messages, groups, calls, sounds</span>
+            </span>
+          </button>
+          <button class="settings-item" type="button" data-section="shortcuts" data-keywords="keyboard shortcuts quick actions hotkeys">
+            <span class="settings-item-ico" data-icon="keyboard"></span>
+            <span class="settings-item-text">
+              <span class="settings-item-title">Keyboard shortcuts</span>
+              <span class="settings-item-sub">Quick actions</span>
+            </span>
+          </button>
+          <button class="settings-item" type="button" data-section="help" data-keywords="help feedback support faq privacy policy version about">
+            <span class="settings-item-ico" data-icon="helpCircle"></span>
+            <span class="settings-item-text">
+              <span class="settings-item-title">Help and feedback</span>
+              <span class="settings-item-sub">Help center, contact us, privacy policy</span>
+            </span>
+          </button>
+          <button id="settings-logout-btn" class="settings-item settings-item-danger" type="button" data-keywords="log out sign out exit disconnect">
+            <span class="settings-item-ico" data-icon="logout"></span>
+            <span class="settings-item-text">
+              <span class="settings-item-title">Log out</span>
+            </span>
+          </button>
+        </nav>
+        <div id="settings-search-empty" class="settings-empty" hidden>No settings found</div>
+      </div>
+
+      <div id="settings-sub" class="settings-scroll settings-sub" hidden></div>
+      <input id="settings-avatar-input" type="file" accept="image/*" hidden>
+    </section>
   </aside>
 
   <!-- Main Chat Canvas -->
@@ -688,6 +785,39 @@
       <button id="info-close" class="icon-btn sm" type="button" aria-label="Close" data-icon="close"></button>
     </div>
     <div id="info-body" class="info-body"></div>
+  </div>
+</div>
+
+<!-- Edit My About Modal -->
+<div id="about-edit-modal" class="modal" hidden>
+  <div class="modal-card about-edit-card">
+    <div class="modal-head">
+      <h3>About</h3>
+      <button id="about-edit-close" class="icon-btn sm" type="button" aria-label="Close" data-icon="close"></button>
+    </div>
+    <label class="about-edit-label" for="about-edit-input">Currently set to</label>
+    <div class="about-edit-field">
+      <input id="about-edit-input" class="modal-input" type="text" maxlength="139" placeholder="What's happening?" autocomplete="off">
+      <span id="about-edit-count" class="about-edit-count">0/139</span>
+    </div>
+    <div class="about-presets-title">Select About</div>
+    <div id="about-presets" class="about-presets"></div>
+    <div class="about-edit-actions">
+      <button id="about-edit-cancel" class="btn-secondary" type="button">Cancel</button>
+      <button id="about-edit-save" class="btn-primary" type="button">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- Log Out Confirmation Modal -->
+<div id="logout-confirm-modal" class="modal" hidden>
+  <div class="modal-card del-modal-card">
+    <h3 class="del-modal-title">Log out?</h3>
+    <p class="settings-confirm-desc">Are you sure you want to log out of June Chat on this browser?</p>
+    <div class="del-modal-actions">
+      <button id="logout-confirm-no" class="del-btn-cancel" type="button">Cancel</button>
+      <button id="logout-confirm-yes" class="del-btn-primary" type="button">Log out</button>
+    </div>
   </div>
 </div>
 

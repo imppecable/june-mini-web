@@ -36,7 +36,11 @@ export const state = {
   connected: false,
   botState: 'connecting',
   myNumber: null,
+  meJid: null,
   meName: '',
+  meAbout: '',
+  meAvatarVer: 0,
+  settingsOpen: false,
   sseConnected: false,
   syncing: false,
   syncInfo: null,
@@ -115,4 +119,60 @@ export function setTheme(theme) {
 
 export function isTouchDevice() {
   return window.matchMedia('(max-width: 768px)').matches || ('ontouchstart' in window && navigator.maxTouchPoints > 0);
+}
+
+const VALID_WALLPAPERS = new Set(['default', 'solid', 'ocean', 'emerald', 'plum']);
+
+export function getWallpaper() {
+  try {
+    const v = localStorage.getItem('june_web_wallpaper') || 'default';
+    return VALID_WALLPAPERS.has(v) ? v : 'default';
+  } catch (_) {
+    return 'default';
+  }
+}
+
+export function setWallpaper(wp) {
+  const next = VALID_WALLPAPERS.has(wp) ? wp : 'default';
+  try { localStorage.setItem('june_web_wallpaper', next); } catch (_) {}
+  document.documentElement.setAttribute('data-wallpaper', next);
+  return next;
+}
+
+export function getEnterIsSend() {
+  try {
+    const v = localStorage.getItem('june_web_enter_send');
+    return v == null ? true : v === '1';
+  } catch (_) {
+    return true;
+  }
+}
+
+export function setEnterIsSend(val) {
+  const next = !!val;
+  try { localStorage.setItem('june_web_enter_send', next ? '1' : '0'); } catch (_) {}
+  return next;
+}
+
+const DEFAULT_NOTIF_PREFS = {
+  messages: true,
+  groups: true,
+  calls: true,
+  sounds: true,
+  preview: true,
+};
+
+export function getNotifPrefs() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem('june_web_notif_prefs') || 'null');
+    return { ...DEFAULT_NOTIF_PREFS, ...(parsed && typeof parsed === 'object' ? parsed : {}) };
+  } catch (_) {
+    return { ...DEFAULT_NOTIF_PREFS };
+  }
+}
+
+export function setNotifPrefs(patch) {
+  const next = { ...getNotifPrefs(), ...(patch || {}) };
+  try { localStorage.setItem('june_web_notif_prefs', JSON.stringify(next)); } catch (_) {}
+  return next;
 }

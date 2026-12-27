@@ -2232,6 +2232,118 @@ test('Direct-chat header presence (last seen + active web online), Contact About
     }
 });
 
+test('WhatsApp Web Settings APIs: Profile, About, Display Name, Avatar & Privacy controls', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-settings-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        nodeId: 'Node-Settings',
+        dataDir,
+        maxSessions: 5,
+        socketFactory: mock.factory,
+        silent: true,
+        bootSaved: false,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        const phone = '2348077766554';
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'settings-test-pass' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+
+        const sock = mock.sockets.get(phone);
+        const calls = [];
+        let currentAbout = 'Available';
+        const blockedJid = '2348022233344@s.whatsapp.net';
+
+        sock.fetchStatus = async (jid) => [{ id: jid, status: { status: currentAbout, setAt: new Date() } }];
+        sock.updateProfileStatus = async (st) => { currentAbout = st; calls.push({ fn: 'updateProfileStatus', st }); };
+        sock.updateProfileName = async (nm) => { calls.push({ fn: 'updateProfileName', nm }); };
+        sock.updateProfilePicture = async (jid, buf) => { calls.push({ fn: 'updateProfilePicture', jid, bytes: buf.length }); };
+        sock.removeProfilePicture = async (jid) => { calls.push({ fn: 'removeProfilePicture', jid }); };
+        sock.fetchPrivacySettings = async () => ({
+            last: 'contacts',
+            online: 'match_last_seen',
+            profile: 'all',
+            status: 'contacts',
+            readreceipts: 'all',
+            groupadd: 'contacts',
+        });
+        sock.updateLastSeenPrivacy = async (v) => { calls.push({ fn: 'updateLastSeenPrivacy', v }); };
+        sock.updateReadReceiptsPrivacy = async (v) => { calls.push({ fn: 'updateReadReceiptsPrivacy', v }); };
+        sock.updateDefaultDisappearingMode = async (d) => { calls.push({ fn: 'updateDefaultDisappearingMode', d }); };
+        sock.fetchBlocklist = async () => [blockedJid];
+
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'impeccable✌️😎' };
+        sock.authState.creds.registered = true;
+        sock.ev.emit('connection.update', { connection: 'open' });
+
+        // 1. GET /api/me/profile returns live About, Name, Number, JID
+        const prof1 = await reqJson(base, '/api/me/profile', { cookie });
+        assert.equal(prof1.status, 200);
+        assert.equal(prof1.json.name, 'impeccable✌️😎');
+        assert.equal(prof1.json.about, 'Available');
+        assert.equal(prof1.json.jid, `${phone}@s.whatsapp.net`);
+
+        // 2. POST /api/me/about updates real WhatsApp About & warms cache
+        const updAbout = await reqJson(base, '/api/me/about', {
+            method: 'POST',
+            cookie,
+            body: { about: 'Building June Chat 🚀' },
+        });
+        assert.equal(updAbout.status, 200);
+        assert.equal(updAbout.json.about, 'Building June Chat 🚀');
+        assert.ok(calls.some((c) => c.fn === 'updateProfileStatus' && c.st === 'Building June Chat 🚀'));
+        const prof2 = await reqJson(base, '/api/me/profile', { cookie });
+        assert.equal(prof2.json.about, 'Building June Chat 🚀');
+
+        // 3. POST /api/me/name updates Display Name & propagates to /api/status
+        const updName = await reqJson(base, '/api/me/name', {
+            method: 'POST',
+            cookie,
+            body: { name: 'June Boss' },
+        });
+        assert.equal(updName.status, 200);
+        assert.equal(updName.json.name, 'June Boss');
+        const stAfter = await reqJson(base, '/api/status', { cookie });
+        assert.equal(stAfter.json.meName, 'June Boss');
+
+        // 4. POST /api/me/avatar upload + remove
+        const fakeJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString('base64');
+        const avUp = await reqJson(base, '/api/me/avatar', { method: 'POST', cookie, body: { data: fakeJpg } });
+        assert.equal(avUp.status, 200);
+        assert.ok(calls.some((c) => c.fn === 'updateProfilePicture' && c.bytes === 6));
+        const avRm = await reqJson(base, '/api/me/avatar', { method: 'POST', cookie, body: { remove: true } });
+        assert.equal(avRm.status, 200);
+        assert.ok(calls.some((c) => c.fn === 'removeProfilePicture'));
+
+        // 5. GET & POST /api/me/privacy (settings + blocked contacts)
+        const priv = await reqJson(base, '/api/me/privacy', { cookie });
+        assert.equal(priv.status, 200);
+        assert.equal(priv.json.settings.last, 'contacts');
+        assert.equal(priv.json.settings.online, 'match_last_seen');
+        assert.ok(priv.json.blocked.some((b) => b.jid === blockedJid), 'Blocked list returned in Privacy');
+
+        const setLast = await reqJson(base, '/api/me/privacy', { method: 'POST', cookie, body: { setting: 'last', value: 'none' } });
+        assert.equal(setLast.status, 200);
+        const setRR = await reqJson(base, '/api/me/privacy', { method: 'POST', cookie, body: { setting: 'readreceipts', value: 'none' } });
+        assert.equal(setRR.status, 200);
+        const setDis = await reqJson(base, '/api/me/privacy', { method: 'POST', cookie, body: { setting: 'disappearing', value: 86400 } });
+        assert.equal(setDis.status, 200);
+        assert.ok(calls.some((c) => c.fn === 'updateLastSeenPrivacy' && c.v === 'none'));
+        assert.ok(calls.some((c) => c.fn === 'updateReadReceiptsPrivacy' && c.v === 'none'));
+        assert.ok(calls.some((c) => c.fn === 'updateDefaultDisappearingMode' && c.d === 86400));
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

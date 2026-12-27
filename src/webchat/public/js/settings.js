@@ -1,0 +1,903 @@
+// WhatsApp Web Settings Slide-Over Panel (Profile, About, Privacy, Chats, Notifications, Shortcuts, Help & Log out)
+
+import { api, postJson } from './api.js';
+import { $, el, toast } from './dom.js';
+import { iconHtml } from './icons.js';
+import {
+  state,
+  getTheme,
+  setTheme,
+  getWallpaper,
+  setWallpaper,
+  getEnterIsSend,
+  setEnterIsSend,
+  getNotifPrefs,
+  setNotifPrefs,
+} from './state.js';
+
+const ABOUT_PRESETS = [
+  'Available',
+  'Busy',
+  'At school',
+  'At the movies',
+  'At work',
+  'Battery about to die',
+  "Can't talk, WhatsApp only",
+  'In a meeting',
+  'At the gym',
+  'Sleeping',
+  'Urgent calls only',
+];
+
+const AUDIENCE_OPTS = [
+  { value: 'all', label: 'Everyone' },
+  { value: 'contacts', label: 'My contacts' },
+  { value: 'contact_blacklist', label: 'My contacts except…' },
+  { value: 'none', label: 'Nobody' },
+];
+
+const ONLINE_OPTS = [
+  { value: 'all', label: 'Everyone' },
+  { value: 'match_last_seen', label: 'Same as last seen' },
+];
+
+const GROUP_OPTS = [
+  { value: 'all', label: 'Everyone' },
+  { value: 'contacts', label: 'My contacts' },
+  { value: 'contact_blacklist', label: 'My contacts except…' },
+];
+
+const DISAPPEARING_OPTS = [
+  { value: '0', label: 'Off' },
+  { value: '86400', label: '24 hours' },
+  { value: '604800', label: '7 days' },
+  { value: '7776000', label: '90 days' },
+];
+
+const WALLPAPER_OPTS = [
+  { id: 'default', label: 'Default', swatch: '#0b141a' },
+  { id: 'solid', label: 'Solid', swatch: '#111b21' },
+  { id: 'ocean', label: 'Deep Ocean', swatch: '#0b1e2d' },
+  { id: 'emerald', label: 'Emerald', swatch: '#0a221c' },
+  { id: 'plum', label: 'Midnight', swatch: '#1b1226' },
+];
+
+const SECTION_TITLES = {
+  profile: 'Profile',
+  account: 'Account',
+  privacy: 'Privacy',
+  chats: 'Chats',
+  notifications: 'Notifications',
+  shortcuts: 'Keyboard shortcuts',
+  help: 'Help and feedback',
+};
+
+let callbacks = {
+  onLogout: () => {},
+  onThemeChange: () => {},
+  onOpenArchived: () => {},
+  onSync: () => {},
+  onProfileUpdated: () => {},
+};
+
+let currentSection = null;
+let profileLoadedOnce = false;
+let privacyData = null;
+
+function ownAvatarUrl() {
+  const jid = state.meJid || (state.myNumber ? `${state.myNumber}@s.whatsapp.net` : '');
+  if (!jid) return '';
+  const v = state.meAvatarVer ? `&v=${state.meAvatarVer}` : '';
+  return `/api/avatar?jid=${encodeURIComponent(jid)}${v}`;
+}
+
+function renderAvatarInto(container, size = 96) {
+  if (!container) return;
+  container.textContent = '';
+  const name = state.meName || (state.myNumber ? `+${state.myNumber}` : 'Me');
+  const initial = (name.replace(/^[^A-Za-z0-9]+/, '')[0] || name[0] || 'M').toUpperCase();
+  const fallback = el('span', 'settings-av-fallback', initial);
+  container.appendChild(fallback);
+  const url = ownAvatarUrl();
+  if (!url) return;
+  const img = document.createElement('img');
+  img.alt = name;
+  img.width = size;
+  img.height = size;
+  img.loading = 'eager';
+  img.src = url;
+  img.addEventListener('load', () => { fallback.hidden = true; });
+  img.addEventListener('error', () => { img.remove(); fallback.hidden = false; });
+  container.appendChild(img);
+}
+
+function syncAboutBubble() {
+  const btn = $('settings-about-bubble');
+  const txt = $('settings-about-bubble-text');
+  if (!btn || !txt) return;
+  const about = (state.meAbout || '').trim();
+  txt.textContent = about || "What's happening?";
+  btn.classList.toggle('is-placeholder', !about);
+  btn.title = about ? `About: ${about} (click to edit)` : 'Set your About';
+}
+
+function syncNotifBanner() {
+  const card = $('settings-notif-card');
+  if (!card) return;
+  let dismissed = false;
+  try { dismissed = localStorage.getItem('june_web_notif_banner_dismissed') === '1'; } catch (_) {}
+  const granted = typeof Notification !== 'undefined' && Notification.permission === 'granted';
+  card.hidden = dismissed || granted;
+}
+
+async function fetchMyProfile(force = false) {
+  try {
+    const r = await api(`/api/me/profile${force ? '?refresh=1' : ''}`);
+    if (!r || !r.ok) return;
+    if (r.jid) state.meJid = r.jid;
+    if (r.number) state.myNumber = r.number;
+    if (r.name) state.meName = r.name;
+    if (typeof r.about === 'string') state.meAbout = r.about;
+    profileLoadedOnce = true;
+    syncAboutBubble();
+    renderAvatarInto($('settings-hero-avatar'), 96);
+    if (currentSection === 'profile') renderProfileSection();
+    if (currentSection === 'account') renderAccountSection();
+  } catch (_) {}
+}
+
+function playTestChime() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(660, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.09);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.22);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.23);
+    setTimeout(() => { try { ctx.close(); } catch (_) {} }, 350);
+  } catch (_) {}
+}
+
+async function resizeImageToJpegBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read image'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Invalid image file'));
+      img.onload = () => {
+        const size = Math.min(640, Math.max(img.width, img.height));
+        const minSide = Math.min(img.width, img.height);
+        const sx = Math.floor((img.width - minSide) / 2);
+        const sy = Math.floor((img.height - minSide) / 2);
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+        resolve(String(dataUrl).split(',')[1] || '');
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+/* ── Edit About Modal ───────────────────────────────────────────────────── */
+
+function openAboutModal() {
+  const modal = $('about-edit-modal');
+  const input = $('about-edit-input');
+  const count = $('about-edit-count');
+  const presetsWrap = $('about-presets');
+  if (!modal || !input) return;
+
+  input.value = state.meAbout || '';
+  const updateCount = () => {
+    if (count) count.textContent = `${input.value.length}/139`;
+  };
+  input.oninput = updateCount;
+  updateCount();
+
+  if (presetsWrap) {
+    presetsWrap.textContent = '';
+    for (const preset of ABOUT_PRESETS) {
+      const btn = el('button', 'about-preset-row', preset);
+      btn.type = 'button';
+      if (preset.toLowerCase() === (state.meAbout || '').trim().toLowerCase()) {
+        btn.classList.add('active');
+      }
+      btn.addEventListener('click', () => {
+        input.value = preset;
+        updateCount();
+        presetsWrap.querySelectorAll('.about-preset-row').forEach((n) => n.classList.toggle('active', n === btn));
+      });
+      presetsWrap.appendChild(btn);
+    }
+  }
+
+  modal.hidden = false;
+  setTimeout(() => { input.focus(); input.select(); }, 30);
+}
+
+function closeAboutModal() {
+  const modal = $('about-edit-modal');
+  if (modal) modal.hidden = true;
+}
+
+async function saveAboutText(nextAbout) {
+  const clean = String(nextAbout || '').trim().slice(0, 139);
+  const saveBtn = $('about-edit-save');
+  if (saveBtn) saveBtn.disabled = true;
+  try {
+    const r = await postJson('/api/me/about', { about: clean });
+    state.meAbout = typeof r.about === 'string' ? r.about : clean;
+    syncAboutBubble();
+    if (currentSection === 'profile') renderProfileSection();
+    closeAboutModal();
+    toast('About updated');
+  } catch (err) {
+    toast(err.message || 'Could not update About');
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+/* ── Sub-Pane Renderers ─────────────────────────────────────────────────── */
+
+function renderProfileSection() {
+  const sub = $('settings-sub');
+  if (!sub) return;
+  sub.textContent = '';
+
+  const photoCard = el('div', 'settings-profile-photo-card');
+  const avWrap = el('div', 'settings-profile-avatar-wrap');
+  const av = el('div', 'settings-profile-avatar');
+  renderAvatarInto(av, 128);
+  avWrap.appendChild(av);
+
+  const photoBtns = el('div', 'settings-photo-actions');
+  const changeBtn = el('button', 'settings-pill-btn', 'Change photo');
+  changeBtn.type = 'button';
+  changeBtn.addEventListener('click', () => $('settings-avatar-input')?.click());
+
+  const removeBtn = el('button', 'settings-pill-btn danger', 'Remove');
+  removeBtn.type = 'button';
+  removeBtn.addEventListener('click', async () => {
+    removeBtn.disabled = true;
+    try {
+      await postJson('/api/me/avatar', { remove: true });
+      state.meAvatarVer = Date.now();
+      renderAvatarInto($('settings-hero-avatar'), 96);
+      renderProfileSection();
+      toast('Profile photo removed');
+    } catch (err) {
+      toast(err.message || 'Could not remove photo');
+    } finally {
+      removeBtn.disabled = false;
+    }
+  });
+  photoBtns.append(changeBtn, removeBtn);
+  photoCard.append(avWrap, photoBtns);
+  sub.appendChild(photoCard);
+
+  // Your Name field (editable inline)
+  const nameGroup = el('div', 'settings-field-group');
+  nameGroup.appendChild(el('div', 'settings-field-label', 'Your name'));
+  const nameRow = el('div', 'settings-inline-edit');
+  const nameInput = el('input', 'settings-text-input');
+  nameInput.type = 'text';
+  nameInput.maxLength = 25;
+  nameInput.value = state.meName || '';
+  nameInput.placeholder = 'Enter your name';
+  const nameSave = el('button', 'settings-save-btn', 'Save');
+  nameSave.type = 'button';
+  nameSave.addEventListener('click', async () => {
+    const val = nameInput.value.trim();
+    if (!val) { toast('Name cannot be empty'); return; }
+    nameSave.disabled = true;
+    try {
+      const r = await postJson('/api/me/name', { name: val });
+      state.meName = r.name || val;
+      callbacks.onProfileUpdated?.();
+      toast('Display name updated');
+    } catch (err) {
+      toast(err.message || 'Could not update name');
+    } finally {
+      nameSave.disabled = false;
+    }
+  });
+  nameRow.append(nameInput, nameSave);
+  nameGroup.appendChild(nameRow);
+  nameGroup.appendChild(el('div', 'settings-field-hint', 'This name is visible to your WhatsApp contacts.'));
+  sub.appendChild(nameGroup);
+
+  // About field (opens full About modal or quick edit)
+  const aboutGroup = el('div', 'settings-field-group');
+  aboutGroup.appendChild(el('div', 'settings-field-label', 'About'));
+  const aboutRow = el('button', 'settings-value-btn');
+  aboutRow.type = 'button';
+  const aboutVal = el('span', 'settings-value-text', state.meAbout || "What's happening?");
+  if (!state.meAbout) aboutVal.classList.add('muted');
+  const editIco = el('span', 'settings-value-ico');
+  editIco.innerHTML = iconHtml('edit');
+  aboutRow.append(aboutVal, editIco);
+  aboutRow.addEventListener('click', () => openAboutModal());
+  aboutGroup.appendChild(aboutRow);
+  sub.appendChild(aboutGroup);
+
+  // Phone readout
+  const phoneGroup = el('div', 'settings-field-group');
+  phoneGroup.appendChild(el('div', 'settings-field-label', 'Phone'));
+  phoneGroup.appendChild(el('div', 'settings-static-value', state.myNumber ? `+${state.myNumber}` : 'Not connected'));
+  sub.appendChild(phoneGroup);
+}
+
+function renderAccountSection() {
+  const sub = $('settings-sub');
+  if (!sub) return;
+  sub.textContent = '';
+
+  const infoCard = el('div', 'settings-card');
+  const rows = [
+    ['Account name', state.meName || '—'],
+    ['Phone number', state.myNumber ? `+${state.myNumber}` : '—'],
+    ['Connection', state.connected ? 'Connected' : (state.botState || 'Connecting…')],
+    ['Synced chats', String(state.chats?.length || state.syncInfo?.chatsCount || 0)],
+    ['Saved contacts', String(state.syncInfo?.contactsCount || 0)],
+  ];
+  for (const [k, v] of rows) {
+    const r = el('div', 'settings-kv');
+    r.append(el('span', 'settings-kv-k', k), el('span', 'settings-kv-v', v));
+    infoCard.appendChild(r);
+  }
+  sub.appendChild(infoCard);
+
+  const secCard = el('div', 'settings-card settings-e2e-card');
+  const ico = el('span', 'settings-e2e-ico');
+  ico.innerHTML = iconHtml('shield');
+  const txtWrap = el('div');
+  txtWrap.appendChild(el('div', 'settings-card-title', 'End-to-end encrypted'));
+  txtWrap.appendChild(el('div', 'settings-card-sub', 'Your personal messages and calls stay secured through your linked WhatsApp device session.'));
+  secCard.append(ico, txtWrap);
+  sub.appendChild(secCard);
+
+  const syncBtn = el('button', 'settings-action-btn');
+  syncBtn.type = 'button';
+  const sIco = el('span');
+  sIco.innerHTML = iconHtml('sync');
+  syncBtn.append(sIco, el('span', '', 'Re-sync chats & contacts'));
+  syncBtn.addEventListener('click', async () => {
+    syncBtn.disabled = true;
+    try {
+      await callbacks.onSync?.();
+      toast('Sync started');
+    } catch (err) {
+      toast(err.message || 'Sync failed');
+    } finally {
+      syncBtn.disabled = false;
+    }
+  });
+  sub.appendChild(syncBtn);
+}
+
+async function renderPrivacySection() {
+  const sub = $('settings-sub');
+  if (!sub) return;
+  sub.textContent = '';
+
+  const loading = el('div', 'settings-loading', 'Loading privacy settings…');
+  sub.appendChild(loading);
+
+  try {
+    const r = await api('/api/me/privacy');
+    if (currentSection !== 'privacy') return;
+    privacyData = r;
+  } catch (err) {
+    if (currentSection !== 'privacy') return;
+    sub.textContent = '';
+    sub.appendChild(el('div', 'settings-empty', err.message || 'Could not load privacy settings'));
+    return;
+  }
+
+  sub.textContent = '';
+  const st = privacyData?.settings || {};
+
+  const sectionLabel = el('div', 'settings-section-label', 'Who can see my personal info');
+  sub.appendChild(sectionLabel);
+
+  const addSelectRow = (title, subText, settingKey, currentVal, options) => {
+    const row = el('div', 'settings-control-row');
+    const info = el('div', 'settings-control-info');
+    info.appendChild(el('div', 'settings-control-title', title));
+    if (subText) info.appendChild(el('div', 'settings-control-sub', subText));
+    const sel = el('select', 'settings-select');
+    for (const opt of options) {
+      const o = document.createElement('option');
+      o.value = opt.value;
+      o.textContent = opt.label;
+      if (String(opt.value) === String(currentVal)) o.selected = true;
+      sel.appendChild(o);
+    }
+    sel.addEventListener('change', async () => {
+      const prev = currentVal;
+      sel.disabled = true;
+      try {
+        await postJson('/api/me/privacy', { setting: settingKey, value: sel.value });
+        currentVal = sel.value;
+        toast(`${title} updated`);
+      } catch (err) {
+        sel.value = prev;
+        toast(err.message || `Could not update ${title}`);
+      } finally {
+        sel.disabled = false;
+      }
+    });
+    row.append(info, sel);
+    sub.appendChild(row);
+  };
+
+  addSelectRow('Last seen', 'Who can see when you were last online', 'last', st.last || 'all', AUDIENCE_OPTS);
+  addSelectRow('Online', 'Who can see when you are online', 'online', st.online || 'all', ONLINE_OPTS);
+  addSelectRow('Profile photo', 'Who can see your profile picture', 'profile', st.profile || 'all', AUDIENCE_OPTS);
+  addSelectRow('About', 'Who can see your About info', 'status', st.status || 'all', AUDIENCE_OPTS);
+  addSelectRow('Groups', 'Who can add you to groups', 'groupadd', st.groupadd || 'all', GROUP_OPTS);
+
+  // Read receipts toggle
+  const rrRow = el('label', 'settings-control-row settings-toggle-row');
+  const rrInfo = el('div', 'settings-control-info');
+  rrInfo.appendChild(el('div', 'settings-control-title', 'Read receipts'));
+  rrInfo.appendChild(el('div', 'settings-control-sub', "If turned off, you won't send or receive read receipts (blue ticks)."));
+  const rrInput = document.createElement('input');
+  rrInput.type = 'checkbox';
+  rrInput.className = 'settings-switch';
+  rrInput.checked = (st.readreceipts || 'all') !== 'none';
+  rrInput.addEventListener('change', async () => {
+    const nextVal = rrInput.checked ? 'all' : 'none';
+    rrInput.disabled = true;
+    try {
+      await postJson('/api/me/privacy', { setting: 'readreceipts', value: nextVal });
+      toast(rrInput.checked ? 'Read receipts turned on' : 'Read receipts turned off');
+    } catch (err) {
+      rrInput.checked = !rrInput.checked;
+      toast(err.message || 'Could not update read receipts');
+    } finally {
+      rrInput.disabled = false;
+    }
+  });
+  rrRow.append(rrInfo, rrInput);
+  sub.appendChild(rrRow);
+
+  sub.appendChild(el('div', 'settings-section-label', 'Disappearing messages'));
+  addSelectRow('Default message timer', 'Start new chats with disappearing messages', 'disappearing', '0', DISAPPEARING_OPTS);
+
+  // Blocked contacts
+  const blocked = Array.isArray(privacyData?.blocked) ? privacyData.blocked : [];
+  sub.appendChild(el('div', 'settings-section-label', `Blocked contacts (${blocked.length})`));
+  if (!blocked.length) {
+    sub.appendChild(el('div', 'settings-card-sub settings-pad', 'No blocked contacts.'));
+  } else {
+    const list = el('div', 'settings-blocked-list');
+    for (const c of blocked) {
+      const item = el('div', 'settings-blocked-item');
+      const meta = el('div', 'settings-control-info');
+      meta.appendChild(el('div', 'settings-control-title', c.name || c.phone || c.jid));
+      if (c.phone && c.phone !== c.name) meta.appendChild(el('div', 'settings-control-sub', c.phone));
+      const unblockBtn = el('button', 'settings-pill-btn', 'Unblock');
+      unblockBtn.type = 'button';
+      unblockBtn.addEventListener('click', async () => {
+        unblockBtn.disabled = true;
+        try {
+          await postJson('/api/chat/block', { jid: c.jid, blocked: false });
+          toast(`Unblocked ${c.name || c.phone}`);
+          renderPrivacySection();
+        } catch (err) {
+          toast(err.message || 'Could not unblock contact');
+          unblockBtn.disabled = false;
+        }
+      });
+      item.append(meta, unblockBtn);
+      list.appendChild(item);
+    }
+    sub.appendChild(list);
+  }
+}
+
+function renderChatsSection() {
+  const sub = $('settings-sub');
+  if (!sub) return;
+  sub.textContent = '';
+
+  sub.appendChild(el('div', 'settings-section-label', 'Display'));
+
+  // Theme selector
+  const themeRow = el('div', 'settings-control-row');
+  const themeInfo = el('div', 'settings-control-info');
+  themeInfo.appendChild(el('div', 'settings-control-title', 'Theme'));
+  themeInfo.appendChild(el('div', 'settings-control-sub', 'Switch between Dark and Light appearance'));
+  const themeSel = el('select', 'settings-select');
+  for (const [val, label] of [['dark', 'Dark'], ['light', 'Light']]) {
+    const o = document.createElement('option');
+    o.value = val;
+    o.textContent = label;
+    if (getTheme() === val) o.selected = true;
+    themeSel.appendChild(o);
+  }
+  themeSel.addEventListener('change', () => {
+    setTheme(themeSel.value);
+    callbacks.onThemeChange?.();
+    toast(`${themeSel.value === 'light' ? 'Light' : 'Dark'} theme applied`);
+  });
+  themeRow.append(themeInfo, themeSel);
+  sub.appendChild(themeRow);
+
+  // Wallpaper swatches
+  sub.appendChild(el('div', 'settings-section-label', 'Chat wallpaper'));
+  const wpGrid = el('div', 'settings-wp-grid');
+  const activeWp = getWallpaper();
+  for (const wp of WALLPAPER_OPTS) {
+    const btn = el('button', 'settings-wp-tile');
+    btn.type = 'button';
+    btn.classList.toggle('active', wp.id === activeWp);
+    const swatch = el('span', 'settings-wp-swatch');
+    swatch.style.background = wp.swatch;
+    btn.append(swatch, el('span', 'settings-wp-label', wp.label));
+    btn.addEventListener('click', () => {
+      setWallpaper(wp.id);
+      wpGrid.querySelectorAll('.settings-wp-tile').forEach((n) => n.classList.toggle('active', n === btn));
+      toast(`Wallpaper: ${wp.label}`);
+    });
+    wpGrid.appendChild(btn);
+  }
+  sub.appendChild(wpGrid);
+
+  sub.appendChild(el('div', 'settings-section-label', 'Chat settings'));
+
+  // Enter is send toggle
+  const enterRow = el('label', 'settings-control-row settings-toggle-row');
+  const enterInfo = el('div', 'settings-control-info');
+  enterInfo.appendChild(el('div', 'settings-control-title', 'Enter is send'));
+  enterInfo.appendChild(el('div', 'settings-control-sub', 'Pressing Enter sends your message (Shift+Enter for new line).'));
+  const enterInput = document.createElement('input');
+  enterInput.type = 'checkbox';
+  enterInput.className = 'settings-switch';
+  enterInput.checked = getEnterIsSend();
+  enterInput.addEventListener('change', () => {
+    setEnterIsSend(enterInput.checked);
+    toast(enterInput.checked ? 'Enter key sends messages' : 'Enter key inserts new line');
+  });
+  enterRow.append(enterInfo, enterInput);
+  sub.appendChild(enterRow);
+
+  // Archived chats shortcut
+  const archBtn = el('button', 'settings-action-btn');
+  archBtn.type = 'button';
+  const aIco = el('span');
+  aIco.innerHTML = iconHtml('archive');
+  archBtn.append(aIco, el('span', '', 'View archived chats'));
+  archBtn.addEventListener('click', () => {
+    closeSettings();
+    callbacks.onOpenArchived?.();
+  });
+  sub.appendChild(archBtn);
+}
+
+function renderNotificationsSection() {
+  const sub = $('settings-sub');
+  if (!sub) return;
+  sub.textContent = '';
+
+  const perm = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
+  const permCard = el('div', 'settings-card');
+  const permTitle = el('div', 'settings-card-title', 'Browser notifications');
+  const permSub = el(
+    'div',
+    'settings-card-sub',
+    perm === 'granted'
+      ? 'Desktop notifications are enabled for June Chat.'
+      : perm === 'denied'
+        ? 'Blocked in your browser settings. Enable notifications in site permissions to receive alerts.'
+        : perm === 'unsupported'
+          ? 'This browser does not support desktop notifications.'
+          : 'Turn on desktop notifications to get alerts for new messages and calls.'
+  );
+  permCard.append(permTitle, permSub);
+  if (perm === 'default') {
+    const reqBtn = el('button', 'btn-primary settings-perm-btn', 'Enable browser notifications');
+    reqBtn.type = 'button';
+    reqBtn.addEventListener('click', async () => {
+      try {
+        const res = await Notification.requestPermission();
+        syncNotifBanner();
+        renderNotificationsSection();
+        toast(res === 'granted' ? 'Notifications enabled' : 'Notification permission unchanged');
+      } catch (_) {}
+    });
+    permCard.appendChild(reqBtn);
+  }
+  sub.appendChild(permCard);
+
+  const prefs = getNotifPrefs();
+  const addToggle = (key, title, desc, onEnable) => {
+    const row = el('label', 'settings-control-row settings-toggle-row');
+    const info = el('div', 'settings-control-info');
+    info.appendChild(el('div', 'settings-control-title', title));
+    info.appendChild(el('div', 'settings-control-sub', desc));
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.className = 'settings-switch';
+    input.checked = !!prefs[key];
+    input.addEventListener('change', () => {
+      setNotifPrefs({ [key]: input.checked });
+      if (input.checked && onEnable) onEnable();
+    });
+    row.append(info, input);
+    sub.appendChild(row);
+  };
+
+  sub.appendChild(el('div', 'settings-section-label', 'Alerts'));
+  addToggle('messages', 'Message notifications', 'Show alerts for incoming direct messages');
+  addToggle('groups', 'Group notifications', 'Show alerts for incoming group messages');
+  addToggle('calls', 'Call alerts', 'Show incoming voice and video call alerts');
+  addToggle('sounds', 'Notification sounds', 'Play a subtle chime for incoming messages', () => playTestChime());
+  addToggle('preview', 'Show message preview', 'Display message text inside notifications');
+}
+
+function renderShortcutsSection() {
+  const sub = $('settings-sub');
+  if (!sub) return;
+  sub.textContent = '';
+
+  const shortcuts = [
+    ['Search chats', 'Ctrl + K'],
+    ['Search inside open chat', 'Ctrl + F'],
+    ['Send message', 'Enter'],
+    ['New line in message', 'Shift + Enter'],
+    ['Close panel / dialog / chat', 'Esc'],
+    ['Exit multi-select mode', 'Esc'],
+  ];
+  const card = el('div', 'settings-card');
+  for (const [label, keys] of shortcuts) {
+    const row = el('div', 'settings-shortcut-row');
+    row.appendChild(el('span', 'settings-shortcut-label', label));
+    const kbd = el('kbd', 'settings-kbd', keys);
+    row.appendChild(kbd);
+    card.appendChild(row);
+  }
+  sub.appendChild(card);
+}
+
+function renderHelpSection() {
+  const sub = $('settings-sub');
+  if (!sub) return;
+  sub.textContent = '';
+
+  const brandCard = el('div', 'settings-card settings-help-brand');
+  const logo = el('div', 'settings-help-logo');
+  logo.innerHTML = iconHtml('brand');
+  brandCard.append(
+    logo,
+    el('div', 'settings-card-title', 'June Chat · Web'),
+    el('div', 'settings-card-sub', 'WhatsApp Web client powered by your linked June session with instant SQLite history, media, statuses, channels & real-time sync.')
+  );
+  sub.appendChild(brandCard);
+
+  const tips = el('div', 'settings-card');
+  tips.appendChild(el('div', 'settings-card-title', 'Quick tips'));
+  for (const tip of [
+    'Tap your About thought-bubble in Settings to update your WhatsApp About live.',
+    "Tap a contact's About pill under their chat avatar to quote and reply to it.",
+    'Long-press any message to react, reply, pin, copy, star, forward, or delete.',
+    'Use Multi-Select + Copy to copy messages in standard WhatsApp timestamp format.',
+  ]) {
+    tips.appendChild(el('div', 'settings-tip-item', `• ${tip}`));
+  }
+  sub.appendChild(tips);
+}
+
+/* ── Navigation & Filtering ─────────────────────────────────────────────── */
+
+function openSection(section) {
+  currentSection = section;
+  const titleEl = $('settings-title');
+  const main = $('settings-main');
+  const sub = $('settings-sub');
+  if (titleEl) titleEl.textContent = SECTION_TITLES[section] || 'Settings';
+  if (main) main.hidden = true;
+  if (sub) sub.hidden = false;
+
+  if (section === 'profile') renderProfileSection();
+  else if (section === 'account') renderAccountSection();
+  else if (section === 'privacy') renderPrivacySection();
+  else if (section === 'chats') renderChatsSection();
+  else if (section === 'notifications') renderNotificationsSection();
+  else if (section === 'shortcuts') renderShortcutsSection();
+  else if (section === 'help') renderHelpSection();
+}
+
+function showSettingsRoot() {
+  currentSection = null;
+  const titleEl = $('settings-title');
+  const main = $('settings-main');
+  const sub = $('settings-sub');
+  if (titleEl) titleEl.textContent = 'Settings';
+  if (main) main.hidden = false;
+  if (sub) sub.hidden = true;
+  syncAboutBubble();
+  syncNotifBanner();
+  renderAvatarInto($('settings-hero-avatar'), 96);
+}
+
+function filterSettingsMenu(query) {
+  const q = String(query || '').trim().toLowerCase();
+  const clearBtn = $('settings-search-clear');
+  if (clearBtn) clearBtn.hidden = !q;
+
+  const hero = $('settings-hero');
+  const notifCard = $('settings-notif-card');
+  if (hero) hero.hidden = !!q;
+  if (notifCard && q) notifCard.hidden = true;
+  else if (!q) syncNotifBanner();
+
+  let visible = 0;
+  document.querySelectorAll('#settings-menu .settings-item').forEach((item) => {
+    const hay = `${item.textContent || ''} ${item.dataset.keywords || ''}`.toLowerCase();
+    const match = !q || hay.includes(q);
+    item.hidden = !match;
+    if (match) visible++;
+  });
+  const empty = $('settings-search-empty');
+  if (empty) empty.hidden = visible > 0;
+}
+
+export function isSettingsOpen() {
+  return !!state.settingsOpen;
+}
+
+export function openSettings(section = null) {
+  const panel = $('settings-panel');
+  if (!panel) return;
+  state.settingsOpen = true;
+  panel.hidden = false;
+
+  const searchInput = $('settings-search');
+  if (searchInput) {
+    searchInput.value = '';
+    filterSettingsMenu('');
+  }
+
+  if (section && SECTION_TITLES[section]) openSection(section);
+  else showSettingsRoot();
+
+  fetchMyProfile(!profileLoadedOnce);
+}
+
+export function handleSettingsBack() {
+  if (!$('about-edit-modal')?.hidden) {
+    closeAboutModal();
+    return true;
+  }
+  if (!$('logout-confirm-modal')?.hidden) {
+    $('logout-confirm-modal').hidden = true;
+    return true;
+  }
+  if (!state.settingsOpen) return false;
+  if (currentSection) {
+    showSettingsRoot();
+    return true;
+  }
+  closeSettings();
+  return true;
+}
+
+export function closeSettings() {
+  const panel = $('settings-panel');
+  state.settingsOpen = false;
+  currentSection = null;
+  if (panel) panel.hidden = true;
+  closeAboutModal();
+  const loModal = $('logout-confirm-modal');
+  if (loModal) loModal.hidden = true;
+}
+
+export function initSettings(cbs = {}) {
+  callbacks = { ...callbacks, ...cbs };
+
+  // Apply persisted chat wallpaper on startup
+  setWallpaper(getWallpaper());
+
+  $('settings-back')?.addEventListener('click', () => handleSettingsBack());
+
+  // Search filter
+  const searchInput = $('settings-search');
+  searchInput?.addEventListener('input', () => filterSettingsMenu(searchInput.value));
+  $('settings-search-clear')?.addEventListener('click', () => {
+    if (searchInput) {
+      searchInput.value = '';
+      filterSettingsMenu('');
+      searchInput.focus();
+    }
+  });
+
+  // Notification banner CTA + dismiss
+  $('settings-notif-cta')?.addEventListener('click', () => openSection('notifications'));
+  $('settings-notif-dismiss')?.addEventListener('click', () => {
+    try { localStorage.setItem('june_web_notif_banner_dismissed', '1'); } catch (_) {}
+    syncNotifBanner();
+  });
+
+  // Hero About thought-bubble -> Edit About modal; Hero Avatar -> Profile
+  $('settings-about-bubble')?.addEventListener('click', () => openAboutModal());
+  $('settings-hero-avatar')?.addEventListener('click', () => openSection('profile'));
+
+  // Settings menu items
+  document.querySelectorAll('#settings-menu .settings-item[data-section]').forEach((btn) => {
+    btn.addEventListener('click', () => openSection(btn.dataset.section));
+  });
+
+  // Log out row -> clean confirmation modal
+  $('settings-logout-btn')?.addEventListener('click', () => {
+    const m = $('logout-confirm-modal');
+    if (m) m.hidden = false;
+  });
+  $('logout-confirm-no')?.addEventListener('click', () => {
+    const m = $('logout-confirm-modal');
+    if (m) m.hidden = true;
+  });
+  $('logout-confirm-modal')?.addEventListener('click', (ev) => {
+    if (ev.target === $('logout-confirm-modal')) $('logout-confirm-modal').hidden = true;
+  });
+  $('logout-confirm-yes')?.addEventListener('click', () => {
+    const m = $('logout-confirm-modal');
+    if (m) m.hidden = true;
+    callbacks.onLogout?.();
+  });
+
+  // Edit About modal handlers
+  $('about-edit-close')?.addEventListener('click', closeAboutModal);
+  $('about-edit-cancel')?.addEventListener('click', closeAboutModal);
+  $('about-edit-modal')?.addEventListener('click', (ev) => {
+    if (ev.target === $('about-edit-modal')) closeAboutModal();
+  });
+  $('about-edit-save')?.addEventListener('click', () => {
+    saveAboutText($('about-edit-input')?.value || '');
+  });
+  $('about-edit-input')?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      saveAboutText($('about-edit-input')?.value || '');
+    }
+  });
+
+  // Hidden avatar file picker
+  const avInput = $('settings-avatar-input');
+  avInput?.addEventListener('change', async () => {
+    const file = avInput.files?.[0];
+    avInput.value = '';
+    if (!file) return;
+    if (!/^image\//.test(file.type)) {
+      toast('Please choose an image file');
+      return;
+    }
+    toast('Updating profile photo…');
+    try {
+      const base64 = await resizeImageToJpegBase64(file);
+      await postJson('/api/me/avatar', { data: base64, mime: 'image/jpeg' });
+      state.meAvatarVer = Date.now();
+      renderAvatarInto($('settings-hero-avatar'), 96);
+      if (currentSection === 'profile') renderProfileSection();
+      toast('Profile photo updated');
+    } catch (err) {
+      toast(err.message || 'Could not update profile photo');
+    }
+  });
+}

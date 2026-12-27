@@ -2656,19 +2656,27 @@ function attachChatUI(app, deps) {
         });
     });
 
-    app.get('/api/status', requireAuth, (req, res) => {
+    function resolveOwnIdentity() {
         const sock = getSock();
         const me = sock?.authState?.creds?.me || sock?.user;
         if (me) rememberMe(me);
         const meId = me?.id || lastKnownMe?.id || null;
+        const number = meId ? String(meId).split(':')[0].split('@')[0] : null;
+        const meJid = number ? `${number}@s.whatsapp.net` : (meId ? canonicalChat(meId) : null);
         const meName = (typeof me?.name === 'string' && me.name.trim() && me.name.trim() !== '~')
             ? me.name.trim()
             : (lastKnownMe?.name || null);
+        return { sock, me, meId, meJid, number, meName };
+    }
+
+    app.get('/api/status', requireAuth, (req, res) => {
+        const { meJid, number, meName } = resolveOwnIdentity();
         res.json({
             ok: true,
             botState: getBotState(),
             loggedOut: deps.getLoggedOut ? deps.getLoggedOut() : (global.juneLoggedOut === true),
-            number: meId ? String(meId).split(':')[0].split('@')[0] : null,
+            number,
+            meJid,
             meName,
             uptimeSeconds: Math.floor(process.uptime()),
             storedChats: store?.messages?.size || 0,
@@ -2682,6 +2690,205 @@ function attachChatUI(app, deps) {
                 contactsCount: chatStore.phonebookSize?.() || 0,
             },
         });
+    });
+
+    /* ── WhatsApp Web Settings: Profile, About, Avatar & Privacy ────────── */
+
+    app.get('/api/me/profile', requireAuth, async (req, res) => {
+        try {
+            const { sock, meJid, number, meName } = resolveOwnIdentity();
+            const forceRefresh = req.query.refresh === '1';
+            let about = '';
+            if (meJid) {
+                if (forceRefresh) aboutCache.delete(meJid);
+                const cached = aboutCache.get(meJid);
+                if (!forceRefresh && cached && Date.now() - cached.ts < ABOUT_CACHE_TTL) {
+                    about = cached.about || '';
+                } else if (sock && typeof sock.fetchStatus === 'function') {
+                    about = (await fetchContactAbout(meJid, sock).catch(() => '')) || '';
+                }
+            }
+            res.json({
+                ok: true,
+                jid: meJid,
+                number,
+                name: meName || (number ? `+${number}` : 'Me'),
+                about,
+                botState: getBotState(),
+            });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message || 'could not load profile' });
+        }
+    });
+
+    app.post('/api/me/about', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { about } = req.body || {};
+            if (typeof about !== 'string') {
+                return res.status(400).json({ ok: false, error: 'about must be a string' });
+            }
+            const cleanAbout = about.trim().slice(0, 139);
+            const { sock, meJid } = resolveOwnIdentity();
+            if (!sock || typeof sock.updateProfileStatus !== 'function') {
+                return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            }
+            await sock.updateProfileStatus(cleanAbout);
+            if (meJid) {
+                aboutCache.set(meJid, { about: cleanAbout, ts: Date.now() });
+                for (const rj of getJidMap().related(meJid)) {
+                    aboutCache.set(rj, { about: cleanAbout, ts: Date.now() });
+                }
+            }
+            emitEvent('status', { botState: getBotState(), meAbout: cleanAbout });
+            res.json({ ok: true, about: cleanAbout });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message || 'could not update About' });
+        }
+    });
+
+    app.post('/api/me/name', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { name } = req.body || {};
+            const cleanName = typeof name === 'string' ? name.trim().slice(0, 25) : '';
+            if (!cleanName) {
+                return res.status(400).json({ ok: false, error: 'name cannot be empty' });
+            }
+            const { sock, me, meId, meJid } = resolveOwnIdentity();
+            if (!sock || typeof sock.updateProfileName !== 'function') {
+                return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            }
+            await sock.updateProfileName(cleanName);
+            if (me && typeof me === 'object') me.name = cleanName;
+            rememberMe({ id: meId || meJid, name: cleanName });
+            if (meJid) notifyNames.set(meJid, cleanName);
+            emitEvent('status', { botState: getBotState(), meName: cleanName });
+            res.json({ ok: true, name: cleanName });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message || 'could not update profile name' });
+        }
+    });
+
+    app.post('/api/me/avatar', requireAuth, sendParser, async (req, res) => {
+        try {
+            const { data, remove } = req.body || {};
+            const { sock, meJid } = resolveOwnIdentity();
+            if (!sock || !meJid) {
+                return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            }
+            if (remove === true) {
+                if (typeof sock.removeProfilePicture !== 'function') {
+                    return res.status(503).json({ ok: false, error: 'profile photo removal unavailable' });
+                }
+                await sock.removeProfilePicture(meJid);
+            } else {
+                if (typeof data !== 'string' || !data) {
+                    return res.status(400).json({ ok: false, error: 'missing image data' });
+                }
+                if (typeof sock.updateProfilePicture !== 'function') {
+                    return res.status(503).json({ ok: false, error: 'profile photo update unavailable' });
+                }
+                const buf = Buffer.from(data, 'base64');
+                if (!buf.length || buf.length > 5 * 1024 * 1024) {
+                    return res.status(400).json({ ok: false, error: 'image must be under 5MB' });
+                }
+                await sock.updateProfilePicture(meJid, buf);
+            }
+            avatarCache.delete(meJid);
+            for (const rj of getJidMap().related(meJid)) avatarCache.delete(rj);
+            emitEvent('status', { botState: getBotState(), avatarUpdatedAt: Date.now() });
+            res.json({ ok: true });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message || 'could not update profile picture' });
+        }
+    });
+
+    const PRIVACY_AUDIENCE = new Set(['all', 'contacts', 'contact_blacklist', 'none']);
+    const PRIVACY_ONLINE = new Set(['all', 'match_last_seen']);
+    const PRIVACY_GROUPADD = new Set(['all', 'contacts', 'contact_blacklist']);
+    const PRIVACY_READRECEIPTS = new Set(['all', 'none']);
+    const PRIVACY_DISAPPEARING = new Set([0, 86400, 604800, 7776000]);
+
+    app.get('/api/me/privacy', requireAuth, async (req, res) => {
+        try {
+            const sock = getSock();
+            let settings = {};
+            if (sock && typeof sock.fetchPrivacySettings === 'function') {
+                try {
+                    const fetched = await sock.fetchPrivacySettings(true);
+                    if (fetched && typeof fetched === 'object') settings = fetched;
+                } catch (_) {}
+            }
+            try { await refreshBlocklist(sock, { minIntervalMs: 10000 }); } catch (_) {}
+            const seenBlocked = new Set();
+            const blocked = [];
+            for (const raw of (chatStore.listFlagged?.('blocked') || [])) {
+                const canon = canonicalChat(raw);
+                if (!canon || seenBlocked.has(canon) || canon.endsWith('@g.us') || canon.endsWith('@newsletter')) continue;
+                seenBlocked.add(canon);
+                const phone = canon.endsWith('@s.whatsapp.net') ? `+${canon.split('@')[0]}` : '';
+                const name = chatDisplayName(canon, null) || phone || canon.split('@')[0];
+                blocked.push({ jid: canon, name, phone });
+            }
+            blocked.sort((a, b) => a.name.localeCompare(b.name));
+            res.json({
+                ok: true,
+                settings: {
+                    last: settings.last || 'all',
+                    online: settings.online || 'all',
+                    profile: settings.profile || 'all',
+                    status: settings.status || 'all',
+                    readreceipts: settings.readreceipts || 'all',
+                    groupadd: settings.groupadd || 'all',
+                },
+                blocked,
+            });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message || 'could not load privacy settings' });
+        }
+    });
+
+    app.post('/api/me/privacy', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { setting, value } = req.body || {};
+            const sock = getSock();
+            if (!sock) return res.status(503).json({ ok: false, error: 'bot is not connected' });
+
+            if (setting === 'last') {
+                if (!PRIVACY_AUDIENCE.has(value)) return res.status(400).json({ ok: false, error: 'invalid value' });
+                if (typeof sock.updateLastSeenPrivacy !== 'function') return res.status(503).json({ ok: false, error: 'unavailable' });
+                await sock.updateLastSeenPrivacy(value);
+            } else if (setting === 'online') {
+                if (!PRIVACY_ONLINE.has(value)) return res.status(400).json({ ok: false, error: 'invalid value' });
+                if (typeof sock.updateOnlinePrivacy !== 'function') return res.status(503).json({ ok: false, error: 'unavailable' });
+                await sock.updateOnlinePrivacy(value);
+            } else if (setting === 'profile') {
+                if (!PRIVACY_AUDIENCE.has(value)) return res.status(400).json({ ok: false, error: 'invalid value' });
+                if (typeof sock.updateProfilePicturePrivacy !== 'function') return res.status(503).json({ ok: false, error: 'unavailable' });
+                await sock.updateProfilePicturePrivacy(value);
+            } else if (setting === 'status') {
+                if (!PRIVACY_AUDIENCE.has(value)) return res.status(400).json({ ok: false, error: 'invalid value' });
+                if (typeof sock.updateStatusPrivacy !== 'function') return res.status(503).json({ ok: false, error: 'unavailable' });
+                await sock.updateStatusPrivacy(value);
+            } else if (setting === 'readreceipts') {
+                if (!PRIVACY_READRECEIPTS.has(value)) return res.status(400).json({ ok: false, error: 'invalid value' });
+                if (typeof sock.updateReadReceiptsPrivacy !== 'function') return res.status(503).json({ ok: false, error: 'unavailable' });
+                await sock.updateReadReceiptsPrivacy(value);
+            } else if (setting === 'groupadd') {
+                if (!PRIVACY_GROUPADD.has(value)) return res.status(400).json({ ok: false, error: 'invalid value' });
+                if (typeof sock.updateGroupsAddPrivacy !== 'function') return res.status(503).json({ ok: false, error: 'unavailable' });
+                await sock.updateGroupsAddPrivacy(value);
+            } else if (setting === 'disappearing') {
+                const dur = Number(value);
+                if (!PRIVACY_DISAPPEARING.has(dur)) return res.status(400).json({ ok: false, error: 'invalid duration' });
+                if (typeof sock.updateDefaultDisappearingMode !== 'function') return res.status(503).json({ ok: false, error: 'unavailable' });
+                await sock.updateDefaultDisappearingMode(dur);
+            } else {
+                return res.status(400).json({ ok: false, error: 'unknown privacy setting' });
+            }
+            res.json({ ok: true, setting, value });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message || 'could not update privacy setting' });
+        }
     });
 
     // Trigger an on-demand sync of groups, saved contacts, and app-state chat flags

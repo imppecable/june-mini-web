@@ -9,6 +9,7 @@ import { initMessages, loadMessages, renderMessages, renderPresence, renderHeade
 import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
 import { initModals, openForwardModal, openInfoModal, openStatusViewer, closeNewChat, closeStatusViewer } from './modals.js';
 import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
+import { initSettings, openSettings, handleSettingsBack, isSettingsOpen } from './settings.js';
 
 hydrateIcons(document);
 syncThemeIcons();
@@ -25,6 +26,7 @@ async function loadStatus() {
     state.botState = s.botState || 'unknown';
     state.connected = s.botState === 'connected';
     state.myNumber = s.number || null;
+    state.meJid = s.meJid || (s.number ? `${s.number}@s.whatsapp.net` : state.meJid);
     state.syncInfo = s.sync || null;
 
     const loggedOut = s.loggedOut === true || s.botState === 'logged_out';
@@ -339,9 +341,24 @@ window.addEventListener('popstate', () => {
   if (!$('lightbox').hidden) { closeLightbox(); return; }
   if (!$('status-viewer').hidden) { closeStatusViewer(); return; }
   if (!$('new-chat-dialog').hidden) { closeNewChat(); return; }
+  if (handleSettingsBack()) return;
   if (isChatInfoOpen()) { closeChatInfo(); return; }
   if (state.selectMode) { setSelectMode(false); return; }
   if (state.currentJid && isTouchDevice()) closeChat(true);
+});
+
+document.addEventListener('keydown', (ev) => {
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
+    ev.preventDefault();
+    if (isSettingsOpen()) handleSettingsBack();
+    $('search')?.focus();
+  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'f' && state.currentJid && !isSettingsOpen()) {
+    ev.preventDefault();
+    openInChatSearch();
+  } else if (ev.key === 'Escape' && isSettingsOpen()) {
+    ev.preventDefault();
+    handleSettingsBack();
+  }
 });
 
 /* ── Theme Toggle (Official WhatsApp Dark / Light) ──────────────────────── */
@@ -361,14 +378,21 @@ function toggleTheme() {
 $('theme-toggle')?.addEventListener('click', toggleTheme);
 $('mobile-theme-btn')?.addEventListener('click', toggleTheme);
 
-/* ── Logout & Reload ────────────────────────────────────────────────────── */
+/* ── Settings & Logout ──────────────────────────────────────────────────── */
 async function doLogout() {
   try { await postJson('/api/logout', {}); } catch (_) {}
   window.location.replace('/login');
 }
 
-$('logout')?.addEventListener('click', doLogout);
-$('mobile-logout-btn')?.addEventListener('click', doLogout);
+function openSettingsWithHistory() {
+  openSettings();
+  if (isTouchDevice() && history.state?.settings !== true) {
+    try { history.pushState({ settings: true }, ''); } catch (_) {}
+  }
+}
+
+$('settings-open')?.addEventListener('click', openSettingsWithHistory);
+$('mobile-settings-btn')?.addEventListener('click', openSettingsWithHistory);
 $('lo-reload')?.addEventListener('click', () => window.location.reload());
 
 /* ── Mobile Keyboard VisualViewport Stability (Zero dead gap above keyboard) ─ */
@@ -420,6 +444,24 @@ initChatList({
   onOpenChat: openChat,
   onOpenStatus: openStatusViewer,
   onChatsUpdated: syncHeadStatusRing,
+});
+
+initSettings({
+  onLogout: doLogout,
+  onThemeChange: syncThemeIcons,
+  onOpenArchived: () => {
+    setTab('chats');
+    state.showArchived = true;
+    renderChats();
+  },
+  onSync: async () => {
+    await postJson('/api/sync', {});
+    loadStatus();
+    loadChats(true);
+  },
+  onProfileUpdated: () => {
+    loadStatus();
+  },
 });
 
 initMessages({

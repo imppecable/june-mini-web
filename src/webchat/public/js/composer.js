@@ -5,7 +5,7 @@ import { $, el, fmtDuration, fmtBytes, createAvatar, toast } from './dom.js';
 import { setFormattedSingleLine, renderComposerPreview } from './format.js';
 import { iconHtml } from './icons.js';
 import { openChatCamera, openChatMediaPreview } from './modals.js';
-import { state, MEDIA_LABELS, isTouchDevice } from './state.js';
+import { state, MEDIA_LABELS, isTouchDevice, getEnterIsSend } from './state.js';
 
 let callbacks = {
   onAfterSend: () => {},
@@ -201,7 +201,7 @@ function bindComposerInput() {
     if (mList && !mList.hidden) {
       if (handleMentionKeydown(ev)) return;
     }
-    if (ev.key === 'Enter' && !ev.shiftKey && !isTouchDevice()) {
+    if (ev.key === 'Enter' && !ev.shiftKey && !isTouchDevice() && getEnterIsSend()) {
       ev.preventDefault();
       form.requestSubmit();
     }
