@@ -360,6 +360,23 @@
   </div>
 </div>
 
+<!-- WhatsApp-style Pin Message Duration Modal -->
+<div id="pin-msg-modal" class="modal" hidden>
+  <div class="modal-card del-card" role="dialog" aria-modal="true" aria-labelledby="pin-modal-title">
+    <h3 id="pin-modal-title" class="del-title">Choose how long your pin lasts</h3>
+    <p class="del-sub">You can unpin at any time.</p>
+    <div class="pin-opts" role="radiogroup" aria-label="Pin duration">
+      <label class="pin-opt"><input type="radio" name="pin-dur" value="86400"><span>24 hours</span></label>
+      <label class="pin-opt"><input type="radio" name="pin-dur" value="604800" checked><span>7 days</span></label>
+      <label class="pin-opt"><input type="radio" name="pin-dur" value="2592000"><span>30 days</span></label>
+    </div>
+    <div class="pin-actions">
+      <button id="pin-cancel" class="del-btn del-btn-ghost" type="button">Cancel</button>
+      <button id="pin-confirm" class="del-btn pin-btn-primary" type="button">Pin</button>
+    </div>
+  </div>
+</div>
+
 <!-- Media Lightbox -->
 <div id="lightbox" class="lightbox" hidden>
   <div class="lb-top">

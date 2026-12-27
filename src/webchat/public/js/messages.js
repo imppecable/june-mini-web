@@ -136,6 +136,7 @@ export function initMessages(cbs) {
   bindPinnedBanner();
   bindSelectBar();
   bindDeleteModal();
+  bindPinModal();
   bindReactionsModal();
   bindGlobalDismiss();
 }
@@ -348,6 +349,74 @@ function bindDeleteModal() {
   });
   $('del-for-everyone')?.addEventListener('click', () => runDeleteSelection(true));
   $('del-for-me')?.addEventListener('click', () => runDeleteSelection(false));
+}
+
+let pendingPinMsg = null;
+
+function closePinModal() {
+  const modal = $('pin-msg-modal');
+  if (modal) modal.hidden = true;
+  pendingPinMsg = null;
+}
+
+function openPinModal(m) {
+  if (!m?.id || !state.currentJid) return;
+  pendingPinMsg = m;
+  const modal = $('pin-msg-modal');
+  if (!modal) return;
+  const def = modal.querySelector('input[name="pin-dur"][value="604800"]');
+  if (def) def.checked = true;
+  const btn = $('pin-confirm');
+  if (btn) btn.disabled = false;
+  modal.hidden = false;
+}
+
+async function unpinMessageDirect(m) {
+  if (!m?.id || !state.currentJid) return;
+  try {
+    await postJson('/api/pin', { jid: state.currentJid, msgId: m.id, pin: false });
+    if (state.pinnedMessage?.msgId === m.id) {
+      state.pinnedMessage = null;
+      renderPinnedBanner();
+    }
+    toast('Message unpinned');
+  } catch (err) {
+    toast(err?.message || 'Could not unpin message');
+  }
+}
+
+function bindPinModal() {
+  const modal = $('pin-msg-modal');
+  if (!modal) return;
+  $('pin-cancel')?.addEventListener('click', closePinModal);
+  modal.addEventListener('click', (ev) => {
+    if (ev.target === modal) closePinModal();
+  });
+  $('pin-confirm')?.addEventListener('click', async () => {
+    const m = pendingPinMsg;
+    const jid = state.currentJid;
+    if (!m?.id || !jid) { closePinModal(); return; }
+    const sel = modal.querySelector('input[name="pin-dur"]:checked');
+    const time = Number(sel?.value || 604800);
+    const btn = $('pin-confirm');
+    if (btn) btn.disabled = true;
+    try {
+      await postJson('/api/pin', { jid, msgId: m.id, pin: true, time });
+      state.pinnedMessage = {
+        msgId: m.id,
+        sender: m.fromMe ? 'You' : (m.pushName || ''),
+        text: m.text || (m.media ? (MEDIA_LABELS[m.media.kind] || 'Media') : 'Pinned message'),
+        ts: Date.now(),
+        expiresTs: Date.now() + time * 1000,
+      };
+      renderPinnedBanner();
+      closePinModal();
+      toast('Message pinned');
+    } catch (err) {
+      if (btn) btn.disabled = false;
+      toast(err?.message || 'Could not pin message');
+    }
+  });
 }
 
 export function resetThreadDom() {
@@ -2406,12 +2475,15 @@ function attachLongPress(row, bubble, m) {
 }
 
 const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
-const EXTRA_REACTIONS = ['🔥', '👏', '🎉', '💯', '🤔', '😍', '🤝', '⚡', '👌', '😅'];
+const EXTRA_REACTIONS = ['🔥', '👏', '🎉', '💯', '🤔', '😍', '🤝', '⚡', '👌', '😅', '😭', '💀', '🙌', '🤩', '🥺', '🥳', '😎', '👀'];
 
 export function closeMenus() {
   const rx = $('rx-bar');
   const menu = $('msg-menu');
-  if (rx) rx.hidden = true;
+  if (rx) {
+    rx.hidden = true;
+    rx.classList.remove('expanded');
+  }
   if (menu) menu.hidden = true;
 }
 
@@ -2422,64 +2494,70 @@ function openMessageContext(m, bubble) {
   const menu = $('msg-menu');
   const showRx = !!(rxBar && !m.deleted && (!state.readOnly || state.currentIsChannel) && !state.currentBlocked && state.connected);
 
+  // Cohesive WhatsApp Web silhouette:
+  // Reaction pill ALWAYS sits cleanly ON TOP, and context menu hangs directly BELOW it,
+  // sharing the same right edge (outgoing) or left edge (incoming) with zero overlap.
   const positionMenus = () => {
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const PAD = 8;
-    const GAP = 8;
+    const GAP = vw <= 768 ? 4 : 6;
+    const rxVisible = showRx && !rxBar.hidden;
+    const menuVisible = !menu.hidden;
 
     menu.style.maxHeight = '';
-    const mw = menu.offsetWidth || 200;
-    const mh = menu.offsetHeight || 220;
-    const rw = showRx ? (rxBar.offsetWidth || 260) : 0;
-    const rh = showRx ? (rxBar.offsetHeight || 48) : 0;
+    const mw = menuVisible ? (menu.offsetWidth || 120) : 0;
+    const mh = menuVisible ? (menu.offsetHeight || 190) : 0;
+    const rw = rxVisible ? (rxBar.offsetWidth || 156) : 0;
+    const rh = rxVisible ? (rxBar.offsetHeight || 26) : 0;
 
-    const menuLeft = Math.max(PAD, Math.min(vw - mw - PAD, m.fromMe ? rect.right - mw : rect.left));
-    const rxLeft = Math.max(PAD, Math.min(vw - rw - PAD, rect.left + (rect.width - rw) / 2));
-
-    let menuTop;
-    let rxTop = PAD;
-
-    if (rect.bottom + mh + 12 <= vh) {
-      // Room below the bubble: reactions sit above the bubble, menu opens below it.
-      menuTop = rect.bottom + 6;
-      if (showRx) {
-        rxTop = Math.max(PAD, rect.top - rh - GAP);
-        if (rxTop + rh + 6 > menuTop) {
-          menuTop = Math.min(vh - mh - PAD, rxTop + rh + 6);
-        }
-      }
-    } else if (showRx) {
-      // Near bottom of screen: reactions sit just above the bubble, menu stacks cleanly ABOVE reactions
-      // so the reaction bar NEVER overlaps the bottom Delete button!
-      rxTop = Math.max(PAD, Math.min(vh - rh - PAD, rect.top - rh - GAP));
-      menuTop = rxTop - mh - GAP;
-      if (menuTop < PAD) {
-        // Very tall bubble (e.g., full-screen photo/video): pin reactions at top, menu below reactions.
-        rxTop = PAD;
-        menuTop = rxTop + rh + GAP;
-        const avail = Math.max(120, vh - menuTop - PAD);
-        if (mh > avail) menu.style.maxHeight = avail + 'px';
-      }
+    // Align shared outer edge (right edge for outgoing, left edge for incoming) like WhatsApp Web
+    let rxLeft = PAD;
+    let menuLeft = PAD;
+    const wide = Math.max(mw, rw);
+    if (m.fromMe) {
+      const rightEdge = Math.max(PAD + wide, Math.min(vw - PAD, rect.right));
+      rxLeft = Math.max(PAD, Math.min(vw - rw - PAD, rightEdge - rw));
+      menuLeft = Math.max(PAD, Math.min(vw - mw - PAD, rightEdge - mw));
     } else {
-      menuTop = Math.max(PAD, rect.top - mh - GAP);
-      const avail = Math.max(120, vh - menuTop - PAD);
-      if (mh > avail) menu.style.maxHeight = avail + 'px';
+      const leftEdge = Math.max(PAD, Math.min(vw - wide - PAD, rect.left));
+      rxLeft = Math.max(PAD, Math.min(vw - rw - PAD, leftEdge));
+      menuLeft = Math.max(PAD, Math.min(vw - mw - PAD, leftEdge));
     }
 
-    if (showRx) {
+    const totalH = (rxVisible ? rh : 0) + (rxVisible && menuVisible ? GAP : 0) + (menuVisible ? mh : 0);
+    // Anchor near the tapped bubble; clamp smoothly inside the viewport while keeping rxBar on top!
+    let unitTop = rect.top - (rxVisible ? rh + GAP : 0);
+    if (unitTop + totalH > vh - PAD) {
+      unitTop = vh - totalH - PAD;
+    }
+    if (unitTop < PAD) {
+      unitTop = PAD;
+    }
+
+    const rxTop = unitTop;
+    const menuTop = rxVisible ? (rxTop + rh + GAP) : unitTop;
+
+    if (menuVisible) {
+      const avail = Math.max(100, vh - menuTop - PAD);
+      if (mh > avail) menu.style.maxHeight = avail + 'px';
+      menu.style.left = menuLeft + 'px';
+      menu.style.top = menuTop + 'px';
+    }
+    if (rxVisible) {
       rxBar.style.left = rxLeft + 'px';
       rxBar.style.top = rxTop + 'px';
     }
-    menu.style.left = menuLeft + 'px';
-    menu.style.top = menuTop + 'px';
   };
+
+  let expandReactions = null;
 
   // 1. Reaction pill bar (if message is active & not deleted; also allowed on Channels!)
   if (showRx) {
     rxBar.textContent = '';
     const fill = (emojis, expanded) => {
       rxBar.textContent = '';
+      rxBar.classList.toggle('expanded', !!expanded);
       for (const emo of emojis) {
         const b = el('button', '', emo);
         b.type = 'button';
@@ -2509,13 +2587,21 @@ function openMessageContext(m, bubble) {
         rxBar.appendChild(more);
       }
     };
+    expandReactions = () => {
+      menu.hidden = true;
+      fill([...QUICK_REACTIONS, ...EXTRA_REACTIONS], true);
+      rxBar.hidden = false;
+      positionMenus();
+    };
     fill(QUICK_REACTIONS, false);
     rxBar.hidden = false;
   }
 
-  // 2. Context action menu
+  // 2. Context action menu (full modern WhatsApp Web tap-and-hold actions)
   menu.textContent = '';
-  const addItem = (ico, label, fn, danger = false) => {
+  const addItem = (ico, label, fn, opts = {}) => {
+    const danger = typeof opts === 'boolean' ? opts : !!opts.danger;
+    const keepOpen = typeof opts === 'object' && !!opts.keepOpen;
     const btn = el('button', danger ? 'danger' : '');
     btn.type = 'button';
     const ic = el('span', 'menu-ico');
@@ -2523,7 +2609,7 @@ function openMessageContext(m, bubble) {
     btn.append(ic, el('span', '', label));
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      closeMenus();
+      if (!keepOpen) closeMenus();
       fn();
     });
     menu.appendChild(btn);
@@ -2537,12 +2623,22 @@ function openMessageContext(m, bubble) {
       navigator.clipboard?.writeText(m.text).then(() => toast('Copied to clipboard')).catch(() => toast('Copy unavailable'));
     });
   }
+  if (showRx && expandReactions) {
+    addItem('emoji', 'React', () => expandReactions(), { keepOpen: true });
+  }
   if (!m.deleted && !m.history) {
     addItem('forward', 'Forward', () => callbacks.onForward(m));
   }
   const canEdit = m.fromMe && !m.deleted && !m.media && !m.poll && !m.history && m.ts && (Date.now() - m.ts < MY_EDIT_MS);
   if (canEdit) {
     addItem('edit', 'Edit', () => callbacks.onEdit(m));
+  }
+  if (!m.deleted && !m.history && !state.readOnly && !state.currentBlocked && !state.currentIsChannel && state.connected) {
+    const isPinned = state.pinnedMessage?.msgId === m.id;
+    addItem('pin', isPinned ? 'Unpin' : 'Pin', () => {
+      if (isPinned) unpinMessageDirect(m);
+      else openPinModal(m);
+    });
   }
   if (!m.deleted && !m.history) {
     const isStarred = state.starred.has(m.id);
@@ -2555,11 +2651,27 @@ function openMessageContext(m, bubble) {
       } catch (err) { toast(err.message || 'Star failed'); }
     });
   }
+  if (m.media && !m.deleted && !m.viewOnce && m.id) {
+    addItem('download', 'Download', () => {
+      const a = document.createElement('a');
+      a.href = `/api/media?jid=${encodeURIComponent(state.currentJid)}&msgId=${encodeURIComponent(m.id)}`;
+      a.download = m.media.fileName || `june-${m.media.kind || 'media'}-${m.id}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    });
+  }
+  if (m.id && !m.pending && !state.currentIsChannel) {
+    addItem('select', 'Select', () => {
+      setSelectMode(true);
+      toggleMessageSelected(m.id, bubble.closest('.msg-row'));
+    });
+  }
   addItem('info', 'Message info', () => callbacks.onInfo(m));
-  // ALWAYS show Delete on every message (incoming, outgoing, old, history, or deleted stub):
-  // opens WhatsApp-style modal with "Delete for everyone" (when eligible) + "Delete for me".
+  // Subtle WhatsApp Web horizontal divider right above Delete
   if (m.id && !m.pending) {
-    addItem('trash', 'Delete', () => openDeleteModal([m]), true);
+    if (menu.children.length) menu.appendChild(el('div', 'menu-sep'));
+    addItem('trash', 'Delete', () => openDeleteModal([m]), { danger: true });
   }
 
   menu.hidden = false;
@@ -2574,6 +2686,7 @@ function bindGlobalDismiss() {
     if (ev.key === 'Escape') {
       closeMenus();
       closeDeleteModal();
+      closePinModal();
       closeLightbox();
     }
   });

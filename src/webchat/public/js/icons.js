@@ -90,6 +90,7 @@ export const ICONS = {
   attPoll: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="5" width="11" height="3.1" rx="1.55"/><rect x="4" y="10.45" width="16" height="3.1" rx="1.55"/><rect x="4" y="15.9" width="8" height="3.1" rx="1.55"/></svg>',
   attEvent: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M7 2.5a1 1 0 0 1 1 1V5h8V3.5a1 1 0 1 1 2 0V5h1a2.5 2.5 0 0 1 2.5 2.5v11A2.5 2.5 0 0 1 19 21H5a2.5 2.5 0 0 1-2.5-2.5v-11A2.5 2.5 0 0 1 5 5h1V3.5a1 1 0 0 1 1-1zM4.5 10v8.5c0 .28.22.5.5.5h14a.5.5 0 0 0 .5-.5V10h-15zm3.5 2.5h2.5V15H8v-2.5zm4.5 0H15V15h-2.5v-2.5z"/></svg>',
   attSticker: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5C6.75 2.5 2.5 6.75 2.5 12S6.75 21.5 12 21.5c1.1 0 2.02-.18 2.86-.53.36-.15.69-.4.96-.67l4.48-4.48c.27-.27.52-.6.67-.96.35-.84.53-1.76.53-2.86 0-5.25-4.25-9.5-9.5-9.5zm-1.1 5.6a1.1 1.1 0 0 1 2.2 0v2.8h2.8a1.1 1.1 0 1 1 0 2.2h-2.8v2.8a1.1 1.1 0 1 1-2.2 0v-2.8H8.1a1.1 1.1 0 1 1 0-2.2h2.8V8.1zm4.6 7.4h3.28l-3.28 3.28V15.5z"/></svg>',
+  select: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><polyline points="8.5 12.2 11 14.7 16 9.5"/></svg>',
 };
 
 export function iconHtml(name) {
