@@ -43,17 +43,37 @@ function normalizeLid(raw) {
     return digits.length >= 7 && digits.length <= 22 ? `${digits}@lid` : null;
 }
 
-function createJidMap({ filePath = null, authDir = null } = {}) {
+function createJidMap({ filePath = null, authDir = null, selfPn = null, selfLid = null } = {}) {
     const lidToPn = new Map();
     const pnToLid = new Map();
+    let ownPn = normalizePn(selfPn);
+    let ownLid = normalizeLid(selfLid);
     let dirty = false;
     let saveTimer = null;
+
+    function isSelfCrossPoison(lid, pn) {
+        if (!lid || !pn) return false;
+        if (ownLid && lid === ownLid && ownPn && pn !== ownPn) return true;
+        if (ownPn && pn === ownPn && ownLid && lid !== ownLid) return true;
+        return false;
+    }
 
     function recordPair(lidRaw, pnRaw, { persist = true } = {}) {
         const lid = normalizeLid(lidRaw);
         const pn = normalizePn(pnRaw);
         if (!lid || !pn) return false;
-        const changed = lidToPn.get(lid) !== pn || pnToLid.get(pn) !== lid;
+        if (isSelfCrossPoison(lid, pn)) return false;
+        const prevPn = lidToPn.get(lid);
+        const prevLid = pnToLid.get(pn);
+        const changed = prevPn !== pn || prevLid !== lid;
+        // Enforce a strict 1:1 bijection so two distinct contacts can NEVER share
+        // the same LID or PN bucket (which would leak messages across chats).
+        if (prevPn && prevPn !== pn && pnToLid.get(prevPn) === lid) {
+            pnToLid.delete(prevPn);
+        }
+        if (prevLid && prevLid !== lid && lidToPn.get(prevLid) === pn) {
+            lidToPn.delete(prevLid);
+        }
         lidToPn.set(lid, pn);
         pnToLid.set(pn, lid);
         if (changed && persist && filePath) scheduleSave();
@@ -83,21 +103,33 @@ function createJidMap({ filePath = null, authDir = null } = {}) {
         } catch (_) {}
     }
 
-    // 1. Load our persisted lid_map.json if present.
-    if (filePath && fs.existsSync(filePath)) {
+    function seedOwnFromAuthDir() {
+        if (!authDir || !fs.existsSync(authDir)) return;
         try {
-            const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-            if (raw && typeof raw === 'object') {
-                for (const [lid, pn] of Object.entries(raw)) {
-                    recordPair(lid, pn, { persist: false });
-                }
+            const credsPath = path.join(authDir, 'creds.json');
+            if (fs.existsSync(credsPath)) {
+                const creds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+                const me = creds?.me;
+                if (me?.id && !ownPn) ownPn = normalizePn(me.id);
+                if (me?.lid && !ownLid) ownLid = normalizeLid(me.lid);
             }
         } catch (_) {}
+        // If we know ownPn but creds.me.lid wasn't written yet, check Baileys' own lid-mapping-<pn>.json.
+        if (ownPn && !ownLid) {
+            try {
+                const pnUser = ownPn.split('@')[0];
+                const mapFile = path.join(authDir, `lid-mapping-${pnUser}.json`);
+                if (fs.existsSync(mapFile)) {
+                    const val = JSON.parse(fs.readFileSync(mapFile, 'utf8'));
+                    const target = typeof val === 'string' ? val : (val?.lid || '');
+                    if (target) ownLid = normalizeLid(target);
+                }
+            } catch (_) {}
+        }
     }
 
-    // 2. Auto-seed from Baileys' own `auth/lid-mapping-*.json` files so existing
-    //    sessions recover every LID <-> PN pair immediately on restart!
-    if (authDir && fs.existsSync(authDir)) {
+    function seedFromAuthMappings({ persist = false } = {}) {
+        if (!authDir || !fs.existsSync(authDir)) return;
         try {
             for (const name of fs.readdirSync(authDir)) {
                 if (!name.startsWith('lid-mapping-') || !name.endsWith('.json')) continue;
@@ -108,13 +140,78 @@ function createJidMap({ filePath = null, authDir = null } = {}) {
                 if (!target) continue;
                 if (name.endsWith('_reverse.json')) {
                     const lidUser = name.slice('lid-mapping-'.length, -'_reverse.json'.length);
-                    recordPair(`${lidUser}@lid`, target, { persist: false });
+                    recordPair(`${lidUser}@lid`, target, { persist });
                 } else {
                     const pnUser = name.slice('lid-mapping-'.length, -'.json'.length);
-                    recordPair(target, `${pnUser}@s.whatsapp.net`, { persist: false });
+                    recordPair(target, `${pnUser}@s.whatsapp.net`, { persist });
                 }
             }
         } catch (_) {}
+    }
+
+    // 0. Discover our own (PN, LID) identity BEFORE reading lid_map.json so any
+    //    previously poisoned self <-> contact entry on disk is rejected & auto-repaired.
+    seedOwnFromAuthDir();
+
+    // 1. Load our persisted lid_map.json if present.
+    let purgedPoisoned = false;
+    if (filePath && fs.existsSync(filePath)) {
+        try {
+            const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+            if (raw && typeof raw === 'object') {
+                for (const [lidRaw, pnRaw] of Object.entries(raw)) {
+                    const lid = normalizeLid(lidRaw);
+                    const pn = normalizePn(pnRaw);
+                    if (!lid || !pn) continue;
+                    if (isSelfCrossPoison(lid, pn)) {
+                        purgedPoisoned = true;
+                        continue;
+                    }
+                    recordPair(lid, pn, { persist: false });
+                }
+            }
+        } catch (_) {}
+    }
+
+    // 2. Auto-seed from Baileys' own `auth/lid-mapping-*.json` files so existing
+    //    sessions recover every authoritative LID <-> PN pair immediately on restart.
+    seedFromAuthMappings({ persist: false });
+    if (ownLid && ownPn) {
+        recordPair(ownLid, ownPn, { persist: false });
+    }
+    if (purgedPoisoned && filePath) {
+        dirty = true;
+        flush();
+    }
+
+    function setSelf({ pn = null, lid = null } = {}) {
+        const nextPn = pn ? normalizePn(pn) : null;
+        const nextLid = lid ? normalizeLid(lid) : null;
+        if (nextPn) ownPn = nextPn;
+        if (nextLid) ownLid = nextLid;
+        let purged = false;
+        for (const [l, p] of Array.from(lidToPn.entries())) {
+            if (isSelfCrossPoison(l, p)) {
+                lidToPn.delete(l);
+                if (pnToLid.get(p) === l) pnToLid.delete(p);
+                purged = true;
+            }
+        }
+        for (const [p, l] of Array.from(pnToLid.entries())) {
+            if (isSelfCrossPoison(l, p)) {
+                pnToLid.delete(p);
+                if (lidToPn.get(l) === p) lidToPn.delete(l);
+                purged = true;
+            }
+        }
+        if (purged) {
+            seedFromAuthMappings({ persist: false });
+        }
+        const recorded = (ownLid && ownPn) ? recordPair(ownLid, ownPn, { persist: false }) : false;
+        if ((purged || recorded) && filePath) {
+            scheduleSave();
+        }
+        return purged;
     }
 
     function link(a, b) {
@@ -191,7 +288,7 @@ function createJidMap({ filePath = null, authDir = null } = {}) {
         pnToLid.clear();
     }
 
-    return { link, pnForLid, lidForPn, canonical, related, enrich, flush, clear };
+    return { link, pnForLid, lidForPn, canonical, related, enrich, setSelf, flush, clear };
 }
 
 module.exports = { createJidMap, stripDevice };

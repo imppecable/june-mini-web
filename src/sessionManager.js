@@ -290,13 +290,24 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         });
         await chatStore.ready;
 
+        const getSelfJids = () => {
+            const me = sess.sock?.authState?.creds?.me || sess.sock?.user || null;
+            return [
+                `${sess.phone}@s.whatsapp.net`,
+                me?.id || null,
+                me?.lid || null,
+            ].filter(Boolean);
+        };
+
         const store = createMessageStore({
             maxChats: config.maxRamChatsPerUser,
             maxPerChat: config.maxRamMsgsPerChat,
+            getSelfJids,
         });
         const jidMap = createJidMap({
             filePath: paths.lidMapPath,
             authDir: paths.authDir,
+            selfPn: `${sess.phone}@s.whatsapp.net`,
         });
         const router = express.Router();
 
@@ -361,6 +372,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         sock.ev.on('creds.update', (creds) => {
             if (!isCurrent()) return;
             if (creds?.me) {
+                try { sess.jidMap?.setSelf?.({ pn: creds.me.id || `${sess.phone}@s.whatsapp.net`, lid: creds.me.lid || null }); } catch (_) {}
                 try { sess.webChatHandle?.rememberMe?.(creds.me); } catch (_) {}
             }
             Promise.resolve(saveCreds()).catch(() => {});
@@ -377,7 +389,9 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                 sess.connectedAt = Date.now();
                 sess.reconnectAttempts = 0;
                 sess.displayName = sock.user?.name || sess.displayName || '';
-                sess.webChatHandle?.rememberMe?.(sock.authState?.creds?.me || sock.user);
+                const openMe = sock.authState?.creds?.me || sock.user;
+                try { sess.jidMap?.setSelf?.({ pn: openMe?.id || `${sess.phone}@s.whatsapp.net`, lid: openMe?.lid || null }); } catch (_) {}
+                sess.webChatHandle?.rememberMe?.(openMe);
                 sess.webChatHandle?.onSocketOpen?.(sock);
                 sess.webChatHandle?.notifyStatus?.('connected');
                 notifyChange();
@@ -450,12 +464,49 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             }
         });
 
+        // Baileys' decodeMessageNode populates key.remoteJidAlt from addressingContext.senderAlt
+        // even on companion `fromMe: true` 1:1 stanzas (where `from` is our own device and
+        // `recipient` is the contact). Strip any remoteJidAlt that crosses our own identity
+        // boundary so a phone-sent message can NEVER poison jidMap or leak across chats!
+        function sanitizeInboundMessage(m) {
+            if (!m?.key?.remoteJid || !m?.key?.remoteJidAlt) return m;
+            const stripDev = (j) => String(j || '').trim().replace(/:[0-9]+(?=@)/, '');
+            const numOf = (j) => stripDev(j).split('@')[0].replace(/[^0-9]/g, '');
+            const remote = stripDev(m.key.remoteJid);
+            const alt = stripDev(m.key.remoteJidAlt);
+            if (!remote || !alt || remote === alt) return m;
+            const me = sock.authState?.creds?.me || sock.user || null;
+            const selfList = [`${sess.phone}@s.whatsapp.net`, me?.id, me?.lid].filter(Boolean).map(stripDev);
+            const selfDigits = new Set(selfList.map(numOf).filter(Boolean));
+            const hasOwnLid = selfList.some((j) => j.endsWith('@lid') || j.endsWith('@hosted.lid'));
+            const remoteIsSelf = selfDigits.has(numOf(remote));
+            const altIsSelf = selfDigits.has(numOf(alt));
+            let poison = remoteIsSelf !== altIsSelf;
+            if (!poison && m.key.fromMe && !remoteIsSelf && (alt.endsWith('@lid') || alt.endsWith('@hosted.lid')) && !hasOwnLid) {
+                poison = true;
+            }
+            if (!poison && sess.jidMap) {
+                const remoteCanon = sess.jidMap.canonical(remote);
+                const altCanon = sess.jidMap.canonical(alt);
+                if (remoteCanon && altCanon && remoteCanon.endsWith('@s.whatsapp.net') && altCanon.endsWith('@s.whatsapp.net') && remoteCanon !== altCanon) {
+                    poison = true;
+                }
+            }
+            if (!poison) return m;
+            const cleanKey = { ...m.key };
+            delete cleanKey.remoteJidAlt;
+            return { ...m, key: cleanKey };
+        }
+
         sock.ev.on('messaging-history.set', (payload) => {
             if (!isCurrent()) return;
             try {
+                const cleanPayload = payload && Array.isArray(payload.messages)
+                    ? { ...payload, messages: payload.messages.map(sanitizeInboundMessage) }
+                    : payload;
                 // Feed handleHistorySync FIRST so LID <-> PN mappings are linked before storing!
-                sess.webChatHandle?.handleHistorySync?.(payload);
-                for (const m of payload?.messages || []) {
+                sess.webChatHandle?.handleHistorySync?.(cleanPayload);
+                for (const m of cleanPayload?.messages || []) {
                     if (m?.key?.remoteJid) {
                         sess.store?.storeMessage(m.key.remoteJid, m, sess.jidMap?.related?.(m.key.remoteJid));
                     }
@@ -478,11 +529,12 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                     // Baileys' decodeMessageNode rewrites companion deviceSentMessage stanzas
                     // targeting @bot so remoteJid becomes our own phone JID. Restore the real
                     // @bot recipient JID so phone Meta AI prompts don't leak into Message Yourself.
-                    let msgForLog = m;
-                    if (m?.key?.fromMe && m?.key?.id && cachedMetaAiMod?.getOutboundBotRecipient) {
-                        const botRecip = cachedMetaAiMod.getOutboundBotRecipient(sock, m.key.id);
-                        if (botRecip && !cachedMetaAiMod.isMetaAiJid?.(m.key.remoteJid)) {
-                            msgForLog = { ...m, key: { ...m.key, remoteJid: botRecip } };
+                    let msgForLog = sanitizeInboundMessage(m);
+                    if (msgForLog?.key?.fromMe && msgForLog?.key?.id && cachedMetaAiMod?.getOutboundBotRecipient) {
+                        const botRecip = cachedMetaAiMod.getOutboundBotRecipient(sock, msgForLog.key.id);
+                        if (botRecip && !cachedMetaAiMod.isMetaAiJid?.(msgForLog.key.remoteJid)) {
+                            msgForLog = { ...msgForLog, key: { ...msgForLog.key, remoteJid: botRecip } };
+                            delete msgForLog.key.remoteJidAlt;
                         }
                     }
                     sess.webChatHandle?.logMessage?.(msgForLog);

@@ -1289,7 +1289,7 @@ function buildMessageRow(m, cont) {
 
   if (m.question && m.question.kind === 'reply' && !m.deleted) {
     bubble.appendChild(renderQuestionReplyBox(m.question));
-  } else if (m.quoted) {
+  } else if (m.quoted && !m.deleted) {
     const q = el('div', 'quote-card');
     if (m.quoted.id && !String(m.quoted.id).startsWith('ABOUT-')) {
       q.addEventListener('click', (ev) => { ev.stopPropagation(); jumpToMessage(m.quoted.id); });
@@ -1325,7 +1325,7 @@ function buildMessageRow(m, cont) {
     bubble.appendChild(q);
   }
 
-  if (m.poll) {
+  if (m.poll && !m.deleted) {
     bubble.appendChild(renderPoll(m));
   } else if (m.event && !m.deleted) {
     bubble.appendChild(renderEventCard(m));

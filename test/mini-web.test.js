@@ -4468,6 +4468,220 @@ test('21. Notifications & Presence: /sw.js served at root, visibility-driven ava
     }
 });
 
+test('22. Cross-chat isolation: companion fromMe remoteJidAlt (= own LID/PN) never poisons jidMap or leaks across DMs + boot auto-repair + deleted quote hidden', async () => {
+    const { createJidMap } = require('../src/jidMap');
+
+    // 1) Unit check: poisoned lid_map.json auto-heals on boot & strict 1:1 bijection holds
+    const mapTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'june-jidmap-repair-'));
+    try {
+        const authDir = path.join(mapTmp, 'auth');
+        const lidMapPath = path.join(mapTmp, 'lid_map.json');
+        fs.mkdirSync(authDir, { recursive: true });
+        const ME_PN = '2348000000001@s.whatsapp.net';
+        const ME_LID = '99900000000001@lid';
+        const WIFEY_PN = '2348111111111@s.whatsapp.net';
+        const WIFEY_LID = '11111111111111@lid';
+        const ENDURANCE_PN = '2348222222222@s.whatsapp.net';
+        const ENDURANCE_LID = '22222222222222@lid';
+
+        fs.writeFileSync(path.join(authDir, 'creds.json'), JSON.stringify({
+            me: { id: '2348000000001:4@s.whatsapp.net', lid: '99900000000001:4@lid' },
+        }));
+        fs.writeFileSync(path.join(authDir, 'lid-mapping-2348111111111.json'), JSON.stringify(WIFEY_LID));
+        fs.writeFileSync(path.join(authDir, 'lid-mapping-2348222222222.json'), JSON.stringify(ENDURANCE_LID));
+        // Write a previously poisoned lid_map.json linking own LID -> Wifey & Endurance LID -> own PN
+        fs.writeFileSync(lidMapPath, JSON.stringify({
+            [ME_LID]: WIFEY_PN,
+            [ENDURANCE_LID]: ME_PN,
+        }));
+
+        const jm = createJidMap({ filePath: lidMapPath, authDir });
+        assert.equal(jm.pnForLid(ME_LID), ME_PN, 'Self LID repaired back to own PN on boot');
+        assert.equal(jm.lidForPn(WIFEY_PN), WIFEY_LID, 'Wifey recovered her real LID from auth/lid-mapping');
+        assert.equal(jm.pnForLid(ENDURANCE_LID), ENDURANCE_PN, 'Endurance LID repaired back to Endurance PN');
+        assert.ok(!jm.related(WIFEY_PN).includes(ME_LID), 'Wifey related() no longer contains own LID');
+        // Persisted file was immediately rewritten clean
+        const cleanedOnDisk = JSON.parse(fs.readFileSync(lidMapPath, 'utf8'));
+        assert.equal(cleanedOnDisk[ME_LID], ME_PN, 'Repaired lid_map.json persisted to disk');
+        assert.equal(cleanedOnDisk[ENDURANCE_LID], ENDURANCE_PN);
+
+        // Live attempts to link own LID/PN to a contact are rejected
+        jm.link(WIFEY_PN, ME_LID);
+        jm.link(ENDURANCE_PN, ME_LID);
+        jm.link(WIFEY_LID, ME_PN);
+        assert.equal(jm.pnForLid(ME_LID), ME_PN);
+        assert.equal(jm.lidForPn(WIFEY_PN), WIFEY_LID);
+        assert.equal(jm.lidForPn(ENDURANCE_PN), ENDURANCE_LID);
+
+        // Strict 1:1 bijection: re-binding a LID to a new PN evicts the old PN's reverse pointer
+        const LID_X = '55555555555555@lid';
+        const PN_A = '2348333333333@s.whatsapp.net';
+        const PN_B = '2348444444444@s.whatsapp.net';
+        jm.link(LID_X, PN_A);
+        assert.equal(jm.lidForPn(PN_A), LID_X);
+        jm.link(LID_X, PN_B);
+        assert.equal(jm.lidForPn(PN_B), LID_X);
+        assert.equal(jm.lidForPn(PN_A), null, 'Old PN reverse pointer evicted on rebind');
+        assert.ok(!jm.related(PN_A).includes(LID_X), 'Two distinct contacts never share a LID bucket');
+    } finally {
+        fs.rmSync(mapTmp, { recursive: true, force: true });
+    }
+
+    // 2) Full E2E Worker reproduction of the Endurance -> Wifey phone-sent reply leak
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-crosschat-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        maxSessions: 5,
+        socketFactory: mock.factory,
+        silent: true,
+    });
+
+    try {
+        const base = `http://127.0.0.1:${srv.port}`;
+        const phone = '2348099887766';
+        const ME_PN = `${phone}@s.whatsapp.net`;
+        const ME_LID = '88811122233344@lid';
+        const WIFEY_PN = '2348111112222@s.whatsapp.net';
+        const WIFEY_LID = '11122233344455@lid';
+        const ENDURANCE_PN = '2348222223333@s.whatsapp.net';
+        const ENDURANCE_LID = '22233344455566@lid';
+
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'crosschat-guard-pass' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock);
+        sock.user = { id: `${phone}:2@s.whatsapp.net`, lid: `${ME_LID.split('@')[0]}:2@lid`, name: 'Owner' };
+        sock.authState.creds.registered = true;
+        sock.authState.creds.me = sock.user;
+        sock.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 80));
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        // Step A: Wifey sends incoming "Hiiiiiiiiiiii"
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { id: 'WIFEY_IN_1', remoteJid: WIFEY_PN, remoteJidAlt: WIFEY_LID, fromMe: false },
+                message: { conversation: 'Hiiiiiiiiiiii' },
+                messageTimestamp: nowSec - 1200,
+                pushName: 'Wifey',
+            }],
+        });
+        // Step B: User sends "High" to Wifey from primary phone -> Baileys sets remoteJidAlt = ME_LID!
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { id: 'WIFEY_OUT_1', remoteJid: WIFEY_PN, remoteJidAlt: ME_LID, fromMe: true },
+                message: { conversation: 'High' },
+                messageTimestamp: nowSec - 600,
+            }],
+        });
+        // Step C: Endurance sends incoming 0:03 voice note
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { id: 'END_VN_1', remoteJid: ENDURANCE_PN, remoteJidAlt: ENDURANCE_LID, fromMe: false },
+                message: { audioMessage: { mimetype: 'audio/ogg; codecs=opus', ptt: true, seconds: 3 } },
+                messageTimestamp: nowSec - 120,
+                pushName: 'Endurance',
+            }],
+        });
+        // Step D: User replies "Alright na" to Endurance's 0:03 voice note from phone -> Baileys sets remoteJidAlt = ME_LID!
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { id: 'END_OUT_1', remoteJid: ENDURANCE_PN, remoteJidAlt: ME_LID, fromMe: true },
+                message: {
+                    extendedTextMessage: {
+                        text: 'Alright na',
+                        contextInfo: {
+                            stanzaId: 'END_VN_1',
+                            participant: ENDURANCE_LID,
+                            quotedMessage: { audioMessage: { mimetype: 'audio/ogg; codecs=opus', ptt: true, seconds: 3 } },
+                        },
+                    },
+                },
+                messageTimestamp: nowSec - 30,
+            }],
+        });
+        // Step E: LID-addressed companion fromMe message to Endurance with remoteJidAlt = ME_PN!
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { id: 'END_OUT_2', remoteJid: ENDURANCE_LID, remoteJidAlt: ME_PN, fromMe: true },
+                message: { conversation: 'Endurance LID follow-up' },
+                messageTimestamp: nowSec - 20,
+            }],
+        });
+        // Step F: Endurance replies "Okay"
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { id: 'END_IN_2', remoteJid: ENDURANCE_PN, remoteJidAlt: ENDURANCE_LID, fromMe: false },
+                message: { conversation: 'Okay' },
+                messageTimestamp: nowSec - 10,
+                pushName: 'Endurance',
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 80));
+
+        const userSess = srv.sessionManager.getSession(phone);
+        assert.ok(!userSess.jidMap.related(WIFEY_PN).includes(ME_LID), 'Wifey never linked to own LID');
+        assert.ok(!userSess.jidMap.related(ENDURANCE_PN).includes(ME_LID), 'Endurance never linked to own LID');
+        assert.equal(userSess.jidMap.canonical(ENDURANCE_LID), ENDURANCE_PN, 'Endurance LID never linked to own PN');
+
+        // Defense-in-depth check: even if a stray message from Endurance somehow lands in Wifey's bucket,
+        // GET /api/messages still filters it out by m.key.remoteJid ownership!
+        const strayBucket = userSess.store.messages.get(WIFEY_LID) || new Map();
+        strayBucket.set('STRAY_END_99', {
+            key: { id: 'STRAY_END_99', remoteJid: ENDURANCE_PN, fromMe: true },
+            message: { conversation: 'Stray Endurance row' },
+            messageTimestamp: nowSec - 5,
+        });
+        userSess.store.messages.set(WIFEY_LID, strayBucket);
+
+        const wifeyRes = await reqJson(base, `/api/messages?jid=${encodeURIComponent(WIFEY_PN)}&limit=100`, { cookie });
+        assert.equal(wifeyRes.status, 200);
+        const wifeyTexts = wifeyRes.json.messages.map((m) => m.text);
+        assert.ok(wifeyTexts.includes('Hiiiiiiiiiiii'), 'Wifey has her incoming message');
+        assert.ok(wifeyTexts.includes('High'), 'Wifey has her outgoing message');
+        assert.ok(!wifeyTexts.includes('Alright na'), 'Endurance reply NEVER leaks into Wifey');
+        assert.ok(!wifeyTexts.includes('Endurance LID follow-up'), 'Endurance LID reply NEVER leaks into Wifey');
+        assert.ok(!wifeyTexts.includes('Stray Endurance row'), 'Stray cross-chat store row filtered by ownership check');
+
+        const endRes = await reqJson(base, `/api/messages?jid=${encodeURIComponent(ENDURANCE_PN)}&limit=100`, { cookie });
+        assert.equal(endRes.status, 200);
+        const endTexts = endRes.json.messages.map((m) => m.text);
+        assert.ok(endTexts.includes('Alright na'), 'Endurance has Alright na');
+        assert.ok(endTexts.includes('Endurance LID follow-up'), 'Endurance has LID follow-up');
+        assert.ok(endTexts.includes('Okay'), 'Endurance has Okay');
+        assert.ok(!endTexts.includes('High'), 'Wifey message NEVER leaks into Endurance');
+
+        const selfRes = await reqJson(base, `/api/messages?jid=${encodeURIComponent(ME_PN)}&limit=100`, { cookie });
+        assert.equal(selfRes.status, 200);
+        const selfTexts = selfRes.json.messages.map((m) => m.text);
+        assert.ok(!selfTexts.includes('High'), 'Phone-sent Wifey message NEVER leaks into Message Yourself');
+        assert.ok(!selfTexts.includes('Alright na'), 'Phone-sent Endurance message NEVER leaks into Message Yourself');
+        assert.ok(!selfTexts.includes('Endurance LID follow-up'), 'LID-addressed Endurance message NEVER leaks into Message Yourself');
+
+        // 3) Frontend check: deleted messages hide quoted reply & poll cards
+        const msgJs = await (await fetch(`${base}/webchat-assets/js/messages.js`, { headers: { Cookie: cookie } })).text();
+        assert.ok(msgJs.includes('else if (m.quoted && !m.deleted)'), 'Deleted messages never render quote card');
+        assert.ok(msgJs.includes('if (m.poll && !m.deleted)'), 'Deleted messages never render poll card');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+
 
 
 

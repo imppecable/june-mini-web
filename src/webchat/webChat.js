@@ -848,10 +848,43 @@ function attachChatUI(app, deps) {
     }
 
     // Messages often carry the chat's or sender's other address (LID ↔ PN) — learn both.
+    // Verify a key's remoteJidAlt actually describes the same party as remoteJid.
+    // On companion `fromMe: true` 1:1 stanzas (messages sent from the primary phone),
+    // Baileys' decodeMessageNode populates key.remoteJidAlt from addressingContext.senderAlt
+    // (= OUR OWN LID/PN) while key.remoteJid is the contact's JID. Linking or indexing
+    // that mismatched pair poisons jidMap and leaks outgoing messages across chats!
+    function isSafeRemoteJidAlt(key) {
+        if (!key?.remoteJid || !key?.remoteJidAlt) return false;
+        const r = stripDeviceJid(key.remoteJid);
+        const alt = stripDeviceJid(key.remoteJidAlt);
+        if (!r || !alt || r === alt) return false;
+        if (r.endsWith('@g.us') || r.endsWith('@broadcast') || r.endsWith('@newsletter')) return false;
+        const mine = myDigits();
+        if (mine.size > 0) {
+            const rIsMe = mine.has(digits(r));
+            const altIsMe = mine.has(digits(alt));
+            if (rIsMe !== altIsMe) return false;
+        }
+        const ownLid = myLidJid();
+        if (key.fromMe && !mine.has(digits(r)) && (alt.endsWith('@lid') || alt.endsWith('@hosted.lid')) && !ownLid) {
+            return false;
+        }
+        return true;
+    }
+
     function linkKey(key) {
         try {
-            if (key?.remoteJid && key?.remoteJidAlt) getJidMap().link(key.remoteJid, key.remoteJidAlt);
-            if (key?.participant && key?.participantAlt) getJidMap().link(key.participant, key.participantAlt);
+            if (key?.remoteJid && key?.remoteJidAlt && isSafeRemoteJidAlt(key)) {
+                getJidMap().link(key.remoteJid, key.remoteJidAlt);
+            }
+            if (key?.participant && key?.participantAlt) {
+                const mine = myDigits();
+                const pIsMe = mine.size > 0 && mine.has(digits(key.participant));
+                const pAltIsMe = mine.size > 0 && mine.has(digits(key.participantAlt));
+                if (mine.size === 0 || pIsMe === pAltIsMe) {
+                    getJidMap().link(key.participant, key.participantAlt);
+                }
+            }
         } catch (_) {}
     }
 
@@ -1653,6 +1686,7 @@ function attachChatUI(app, deps) {
                     ? me.name.trim()
                     : (lastKnownMe?.name || ''),
             };
+            getJidMap().setSelf?.({ pn: lastKnownMe.id, lid: lastKnownMe.lid });
         } catch (_) {}
     }
 
@@ -7605,12 +7639,17 @@ function attachChatUI(app, deps) {
             });
         }
 
+        const allowedJids = new Set(jids.map((x) => stripDeviceJid(x)).filter(Boolean));
+        if (canonJid) allowedJids.add(stripDeviceJid(canonJid));
         const byId = new Map();
         for (const j of jids) {
             const msgs = store?.messages?.get(j);
             if (!msgs) continue;
             for (const m of msgs.values()) {
                 if (m?.message?.reactionMessage) continue; // reactions are noise here
+                // Defense in depth: never return a message whose own remoteJid belongs to a different chat.
+                const mRemote = stripDeviceJid(m?.key?.remoteJid || '');
+                if (mRemote && !allowedJids.has(mRemote) && !allowedJids.has(canonicalChat(mRemote))) continue;
                 if (m?.key?.id && !byId.has(m.key.id)) byId.set(m.key.id, m);
             }
         }
@@ -7633,7 +7672,7 @@ function attachChatUI(app, deps) {
                 metaJids.add(String(m.key.remoteJid));
                 metaJids.add(stripDeviceJid(m.key.remoteJid));
             }
-            if (m?.key?.remoteJidAlt) {
+            if (m?.key?.remoteJidAlt && isSafeRemoteJidAlt(m.key)) {
                 metaJids.add(String(m.key.remoteJidAlt));
                 metaJids.add(stripDeviceJid(m.key.remoteJidAlt));
             }
@@ -10332,6 +10371,13 @@ function attachChatUI(app, deps) {
     function logMessage(msg, opts) {
         try {
             const silent = opts?.silent === true;
+            // Strip any self-crossing remoteJidAlt (Baileys companion fromMe senderAlt bug)
+            // before linking or indexing so outgoing phone messages never leak across chats.
+            if (msg?.key?.remoteJidAlt && !isSafeRemoteJidAlt(msg.key)) {
+                const cleanKey = { ...msg.key };
+                delete cleanKey.remoteJidAlt;
+                msg = { ...msg, key: cleanKey };
+            }
             // Learn LID ↔ PN pairs from the message's alternate address.
             linkKey(msg?.key);
             if (msg?.participant && msg?.key?.participantAlt) getJidMap().link(msg.participant, msg.key.participantAlt);
@@ -10653,12 +10699,12 @@ function attachChatUI(app, deps) {
     }
 
     function myPnJid() {
-        const d = digits(getSock()?.user?.id);
+        const d = digits(getSock()?.user?.id || lastKnownMe?.id);
         return d ? `${d}@s.whatsapp.net` : null;
     }
 
     function myLidJid() {
-        const d = digits(getSock()?.user?.lid);
+        const d = digits(getSock()?.user?.lid || lastKnownMe?.lid);
         return d ? `${d}@lid` : null;
     }
 
