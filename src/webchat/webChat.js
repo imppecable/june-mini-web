@@ -3258,6 +3258,92 @@ function attachChatUI(app, deps) {
         }
     });
 
+    const META_AI_MAIN_ALIASES = [
+        META_AI_MAIN_JID,
+        '13135550002@s.whatsapp.net',
+        '867051314767696@lid',
+        '867051314767696@c.us',
+    ];
+    const metaAiClearedAt = new Map(); // threadJid -> unixSec when user explicitly cleared local history
+
+    function canonicalMetaAiThreadJid(raw) {
+        const s = String(raw || '').trim();
+        if (!s) return META_AI_MAIN_JID;
+        const at = s.indexOf('@');
+        const bare = (at > 0 && s.includes(':') && s.indexOf(':') < at)
+            ? `${s.slice(0, s.indexOf(':'))}@${s.slice(at + 1)}`
+            : s;
+        if (META_AI_MAIN_ALIASES.includes(bare)) return META_AI_MAIN_JID;
+        return bare;
+    }
+
+    async function handleMetaAiSync(ev) {
+        try {
+            if (!ev || !ev.id || !ev.role) return;
+            const threadJid = canonicalMetaAiThreadJid(ev.threadJid);
+            const isMain = threadJid === META_AI_MAIN_JID;
+            const nowSec = Math.floor(Date.now() / 1000);
+            const rawTs = Number(ev.ts) || nowSec;
+            const tsSec = rawTs > 1e12 ? Math.floor(rawTs / 1000) : rawTs;
+            const clearedBefore = metaAiClearedAt.get(threadJid) || 0;
+            if (clearedBefore > 0 && tsSec < clearedBefore) return;
+
+            const text = String(ev.text || '').trim();
+            const hasMediaRef = Boolean(ev.imageMessage || (Array.isArray(ev.imageUrls) && ev.imageUrls.length > 0));
+            if (!text && !hasMediaRef) return;
+
+            let imgData = '';
+            let imgMime = '';
+            if (hasMediaRef && ev.isFinal !== false) {
+                const resolved = await resolveMetaAiGeneratedImage(
+                    {
+                        replyMsgId: ev.id,
+                        targetJid: threadJid,
+                        imageMessage: ev.imageMessage || null,
+                        imageFullMsg: ev.fullMsg || null,
+                        imageUrls: Array.isArray(ev.imageUrls) ? ev.imageUrls : [],
+                    },
+                    getSock()
+                ).catch(() => null);
+                if (resolved?.base64) {
+                    imgData = resolved.base64;
+                    imgMime = resolved.mime || 'image/jpeg';
+                }
+            }
+
+            if (!isMain) {
+                chatStore.upsertMetaAiThread?.({
+                    jid: threadJid,
+                    name: META_AI_DEFAULT_NAME,
+                    emoji: '✨',
+                    isolated: true,
+                    createdAt: tsSec,
+                    updatedAt: tsSec,
+                });
+            }
+
+            const saved = chatStore.appendMetaAiMessage?.({
+                id: String(ev.id),
+                threadJid,
+                role: ev.role === 'user' ? 'user' : 'assistant',
+                text,
+                imageData: imgData,
+                imageMime: imgMime,
+                sources: Array.isArray(ev.sources) ? ev.sources : [],
+                route: 'whatsapp-sync',
+                thinkHard: false,
+                ts: tsSec,
+            });
+            if (!saved) return;
+
+            emitEvent('meta_ai_sync', {
+                threadJid,
+                message: saved,
+                threads: buildMergedMetaAiThreads(),
+            });
+        } catch (_) {}
+    }
+
     app.delete('/api/meta-ai/threads/:jid', requireAuth, async (req, res) => {
         try {
             const jid = String(req.params.jid || '').trim();
@@ -3265,6 +3351,7 @@ function attachChatUI(app, deps) {
             const sock = getSock();
             const mod = await loadMetaAiMod();
             if (jid === META_AI_MAIN_JID) {
+                metaAiClearedAt.set(jid, Math.floor(Date.now() / 1000));
                 chatStore.clearMetaAiThreadMessages?.(jid);
                 return res.json({ ok: true, cleared: true, threads: buildMergedMetaAiThreads() });
             }
@@ -3280,7 +3367,10 @@ function attachChatUI(app, deps) {
 
     app.get('/api/meta-ai/messages', requireAuth, (req, res) => {
         try {
-            const threadJid = String(req.query.thread || META_AI_MAIN_JID).trim();
+            const threadJid = canonicalMetaAiThreadJid(req.query.thread || META_AI_MAIN_JID);
+            const aliases = threadJid === META_AI_MAIN_JID ? META_AI_MAIN_ALIASES : [threadJid];
+            const minTsSec = metaAiClearedAt.get(threadJid) || 0;
+            chatStore.backfillMetaAiFromChatHistory?.(threadJid, aliases, minTsSec, 150);
             const messages = chatStore.listMetaAiMessages ? chatStore.listMetaAiMessages(threadJid, 150) : [];
             res.json({ ok: true, threadJid, messages });
         } catch (e) {
@@ -3382,8 +3472,9 @@ function attachChatUI(app, deps) {
                 updatedAt: now,
             });
 
+            const finalUserMsgId = result?.promptMsgId || userMsgId;
             const userMsg = chatStore.appendMetaAiMessage?.({
-                id: userMsgId,
+                id: finalUserMsgId,
                 threadJid: finalThreadJid,
                 role: 'user',
                 text: rawPrompt,
@@ -9127,6 +9218,7 @@ function attachChatUI(app, deps) {
         handleNewsletterReaction,
         handleNewsletterView,
         handleRawNewsletterNotification,
+        handleMetaAiSync,
         invalidateJoinRequests,
         bootstrapChats,
         onSocketOpen,

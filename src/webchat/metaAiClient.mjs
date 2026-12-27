@@ -256,6 +256,10 @@ function unwrapMessageLayers(message) {
     const seen = new Set();
     while (current && typeof current === 'object' && !seen.has(current)) {
         seen.add(current);
+        if (current.deviceSentMessage?.message) {
+            current = current.deviceSentMessage.message;
+            continue;
+        }
         if (current.ephemeralMessage?.message) {
             current = current.ephemeralMessage.message;
             continue;
@@ -511,6 +515,7 @@ function getSocketState(sock) {
             stanzaMeta: new Map(), // stanzaId -> { targetId, edit, editTargetId, from, timestampS, seenAt }
             handledStanzaIds: new Set(), // stanzaIds delivered via upsert so fallback doesn't double-fire
             sentBotPrompts: new Map(), // msgId -> { botJid, messageProto, extraEncAttrs, isImage, ts }
+            externalPromptSecrets: new Map(), // promptMsgId -> { messageSecret, threadJid, ts } (phone-sent Meta AI prompts)
         };
         socketStates.set(sock, state);
     }
@@ -627,6 +632,50 @@ function deliverDecodedReply(sock, state, { stanzaId, message, fullMsg, meta }) 
     }
     return true;
 }
+function canonicalSyncBotJid(jid) {
+    const bare = normalizeBareUserJid(jid);
+    if (!bare)
+        return '';
+    if (bare === META_AI_FBID_JID || bare === META_AI_PN_JID || bare === META_AI_LID_JID || bare === META_AI_CUS_JID) {
+        return META_AI_FBID_JID;
+    }
+    return bare;
+}
+function extractMessageSecretBytes(rawMessage) {
+    if (!rawMessage || typeof rawMessage !== 'object')
+        return null;
+    const candidates = [
+        rawMessage.messageContextInfo?.messageSecret,
+        rawMessage.deviceSentMessage?.message?.messageContextInfo?.messageSecret,
+        rawMessage.ephemeralMessage?.message?.messageContextInfo?.messageSecret,
+        rawMessage.viewOnceMessage?.message?.messageContextInfo?.messageSecret,
+        rawMessage.viewOnceMessageV2?.message?.messageContextInfo?.messageSecret,
+    ];
+    for (const c of candidates) {
+        if (c && (Buffer.isBuffer(c) || c instanceof Uint8Array)) {
+            const buf = Buffer.from(c);
+            if (buf.length === MESSAGE_SECRET_LENGTH)
+                return buf;
+        }
+        else if (typeof c === 'string' && c.length >= 40) {
+            try {
+                const buf = Buffer.from(c, 'base64');
+                if (buf.length === MESSAGE_SECRET_LENGTH)
+                    return buf;
+            }
+            catch (_) { }
+        }
+    }
+    return null;
+}
+function emitMetaAiSyncMessage(sock, payload) {
+    try {
+        if (sock?.ev && typeof sock.ev.emit === 'function') {
+            sock.ev.emit('meta-ai.sync-message', payload);
+        }
+    }
+    catch (_) { }
+}
 function attachMetaAiHook(sock) {
     if (!sock || !sock.ws || typeof sock.ws.on !== 'function')
         return false;
@@ -634,11 +683,86 @@ function attachMetaAiHook(sock) {
     if (state.hookAttached)
         return true;
     state.hookAttached = true;
-    // Receive replies within JuneX rather than requiring the application to forward them.
+    // Receive replies within JuneX & mirror 2-way Meta AI messages sent from the primary phone.
     sock.ev?.on('messages.upsert', ({ messages = [] } = {}) => {
         for (const msg of messages) {
-            if (isMetaAiJid(msg?.key?.remoteJid))
-                handleIncomingMessage(sock, msg);
+            const remoteJid = isMetaAiJid(msg?.key?.remoteJid)
+                ? msg.key.remoteJid
+                : (isMetaAiJid(msg?.message?.deviceSentMessage?.destinationJid)
+                    ? msg.message.deviceSentMessage.destinationJid
+                    : null);
+            if (!remoteJid)
+                continue;
+            const threadJid = canonicalSyncBotJid(remoteJid);
+            const msgId = msg?.key?.id;
+            if (!threadJid || !msgId || !msg.message)
+                continue;
+            if (msg.key.fromMe) {
+                // Phone or another linked device sent a prompt to Meta AI!
+                const secret = extractMessageSecretBytes(msg.message);
+                if (secret && state.externalPromptSecrets) {
+                    state.externalPromptSecrets.set(msgId, {
+                        messageSecret: secret,
+                        threadJid,
+                        ts: Date.now(),
+                    });
+                    while (state.externalPromptSecrets.size > 120) {
+                        const oldest = state.externalPromptSecrets.keys().next().value;
+                        if (oldest === undefined)
+                            break;
+                        state.externalPromptSecrets.delete(oldest);
+                    }
+                    try {
+                        getBaileys().rememberMessageSecret?.(msg);
+                    }
+                    catch (_) { }
+                }
+                // Skip prompts originated from June Web's own askMetaAi() (already persisted by /api/meta-ai/ask)
+                if (state.sentBotPrompts?.has(msgId))
+                    continue;
+                const extracted = extractMetaAiContent(msg.message);
+                if (extracted.isProgressOnly)
+                    continue;
+                if (extracted.text || extracted.imageMessage) {
+                    const tsSec = Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000);
+                    emitMetaAiSyncMessage(sock, {
+                        threadJid,
+                        id: msgId,
+                        role: 'user',
+                        text: extracted.text || '',
+                        imageMessage: extracted.imageMessage || null,
+                        fullMsg: msg,
+                        ts: tsSec,
+                        isFinal: true,
+                    });
+                }
+                continue;
+            }
+            // Incoming assistant reply from Meta AI
+            const consumedByPending = handleIncomingMessage(sock, msg);
+            if (!consumedByPending) {
+                state.handledStanzaIds.add(msgId);
+                const meta = state.stanzaMeta.get(msgId) || null;
+                const extracted = extractMetaAiContent(msg.message);
+                if (extracted.isProgressOnly)
+                    continue;
+                if (extracted.text || extracted.imageMessage || extracted.imageUrls.length > 0) {
+                    const stableId = meta?.editTargetId || extracted.editedTargetId || msgId;
+                    const tsSec = Number(meta?.timestampS || msg.messageTimestamp) || Math.floor(Date.now() / 1000);
+                    emitMetaAiSyncMessage(sock, {
+                        threadJid,
+                        id: stableId,
+                        role: 'assistant',
+                        text: extracted.text || '',
+                        sources: extracted.sources || [],
+                        imageMessage: extracted.imageMessage || null,
+                        imageUrls: extracted.imageUrls || [],
+                        fullMsg: msg,
+                        ts: tsSec,
+                        isFinal: !meta?.edit || FINAL_EDIT_TYPES.has(String(meta.edit)),
+                    });
+                }
+            }
         }
     });
     sock.ws.on('CB:message', (node) => {
@@ -668,8 +792,8 @@ function attachMetaAiHook(sock) {
                 pruneStanzaMeta(state);
             }
             // Independent msmsg fallback decryptor: if Baileys' handleBotMessage ever fails
-            // to emit messages.upsert (e.g. store eviction or race), decrypt using our own
-            // pending request's 32-byte messageSecret after a short grace period.
+            // to emit messages.upsert (e.g. store eviction, race, or junexbaileys@1.5.1 secret wrapper),
+            // decrypt using our own pending request's OR phone-sent prompt's 32-byte messageSecret.
             if (isMsmsg && stanzaId && encNode.content instanceof Uint8Array && meta.targetId) {
                 const pending = state.pendingRequests.get(meta.targetId);
                 if (pending && !pending.settled) {
@@ -699,6 +823,68 @@ function attachMetaAiHook(sock) {
                         }
                         catch (err) {
                             debugLog(`fallback msmsg decrypt skipped/failed for stanza=${stanzaId}: ${err.message}`);
+                        }
+                    }, FALLBACK_DECRYPT_DELAY_MS);
+                }
+                else {
+                    const encCopy = Buffer.from(encNode.content);
+                    setTimeout(() => {
+                        if (state.handledStanzaIds.has(stanzaId))
+                            return;
+                        try {
+                            const ext = state.externalPromptSecrets?.get(meta.targetId) || null;
+                            let secretBuf = ext?.messageSecret || null;
+                            if (!secretBuf && sock.botStore?.getMessageById) {
+                                const stored = sock.botStore.getMessageById(meta.targetId);
+                                secretBuf = extractMessageSecretBytes(stored?.message || stored);
+                            }
+                            if (!secretBuf) {
+                                const rec = getBaileys().getMessageSecret?.(meta.targetId);
+                                const raw = rec?.secret ?? rec;
+                                if (raw && (Buffer.isBuffer(raw) || raw instanceof Uint8Array) && raw.length === MESSAGE_SECRET_LENGTH) {
+                                    secretBuf = Buffer.from(raw);
+                                }
+                            }
+                            if (!secretBuf)
+                                return;
+                            const myId = sock.user?.id || sock.authState?.creds?.me?.id || '';
+                            const myLid = sock.user?.lid || sock.authState?.creds?.me?.lid || '';
+                            const preferLid = String(from).endsWith('@bot');
+                            const senderCandidates = preferLid
+                                ? [meta.targetSenderJid, myLid, myId]
+                                : [meta.targetSenderJid, myId, myLid];
+                            const { message } = decryptMsmsgPayload({
+                                encBytes: encCopy,
+                                messageSecret: secretBuf,
+                                stanzaId,
+                                editTargetId: meta.editTargetId,
+                                editType: meta.edit,
+                                botJid: from,
+                                targetSenderJids: senderCandidates,
+                            });
+                            state.handledStanzaIds.add(stanzaId);
+                            const extracted = extractMetaAiContent(message);
+                            if (extracted.isProgressOnly)
+                                return;
+                            if (extracted.text || extracted.imageMessage || extracted.imageUrls.length > 0) {
+                                const stableId = meta.editTargetId || extracted.editedTargetId || stanzaId;
+                                const tsSec = Number(meta.timestampS) || Math.floor(Date.now() / 1000);
+                                debugLog(`2-way phone-sync msmsg decrypt succeeded for stanza=${stanzaId} (stableId=${stableId})`);
+                                emitMetaAiSyncMessage(sock, {
+                                    threadJid: canonicalSyncBotJid(from) || ext?.threadJid || META_AI_FBID_JID,
+                                    id: stableId,
+                                    role: 'assistant',
+                                    text: extracted.text || '',
+                                    sources: extracted.sources || [],
+                                    imageMessage: extracted.imageMessage || null,
+                                    imageUrls: extracted.imageUrls || [],
+                                    ts: tsSec,
+                                    isFinal: !meta.edit || FINAL_EDIT_TYPES.has(String(meta.edit)),
+                                });
+                            }
+                        }
+                        catch (err) {
+                            debugLog(`2-way phone-sync msmsg decrypt failed for stanza=${stanzaId}: ${err.message}`);
                         }
                     }, FALLBACK_DECRYPT_DELAY_MS);
                 }

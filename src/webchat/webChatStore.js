@@ -1709,6 +1709,11 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         const stamp = Number(ts) || Math.floor(Date.now() / 1000);
         const sourcesJson = JSON.stringify(Array.isArray(sources) ? sources.slice(0, 20) : []);
         try {
+            const existingImg = (!imageData)
+                ? db.prepare('SELECT image_data, image_mime FROM webchat_meta_ai_messages WHERE msg_id = ? LIMIT 1').get(String(id))
+                : null;
+            const finalImgData = imageData || existingImg?.image_data || '';
+            const finalImgMime = imageMime || existingImg?.image_mime || '';
             db.prepare(
                 `INSERT OR REPLACE INTO webchat_meta_ai_messages
                    (msg_id, thread_jid, role, text, image_data, image_mime, sources_json, route, think_hard, ts)
@@ -1718,16 +1723,28 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 String(threadJid),
                 String(role),
                 String(text || ''),
-                String(imageData || ''),
-                String(imageMime || ''),
+                String(finalImgData),
+                String(finalImgMime),
                 sourcesJson,
                 String(route || ''),
                 thinkHard ? 1 : 0,
                 stamp
             );
             db.prepare(
-                `UPDATE webchat_meta_ai_threads SET updated_ts = ? WHERE thread_jid = ?`
-            ).run(stamp, String(threadJid));
+                `UPDATE webchat_meta_ai_threads SET updated_ts = CASE WHEN updated_ts < ? THEN ? ELSE updated_ts END WHERE thread_jid = ?`
+            ).run(stamp, stamp, String(threadJid));
+            return {
+                id: String(id),
+                threadJid: String(threadJid),
+                role: String(role),
+                text: String(text || ''),
+                hasImage: Boolean(finalImgData),
+                imageUrl: finalImgData ? `/api/meta-ai/image/${encodeURIComponent(String(id))}` : null,
+                sources: Array.isArray(sources) ? sources.slice(0, 20) : [],
+                route: String(route || ''),
+                thinkHard: !!thinkHard,
+                ts: stamp,
+            };
         } catch (_) {}
         return {
             id: String(id),
@@ -1741,6 +1758,54 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             thinkHard: !!thinkHard,
             ts: stamp,
         };
+    }
+
+    function backfillMetaAiFromChatHistory(threadJid, aliasJids = [], minTsSec = 0, limit = 150) {
+        if (!threadJid) return 0;
+        const jids = [...new Set([String(threadJid), ...(Array.isArray(aliasJids) ? aliasJids.map(String) : [])].filter(Boolean))];
+        if (!jids.length) return 0;
+        try {
+            const existing = db.prepare(
+                `SELECT msg_id, role, text, ts FROM webchat_meta_ai_messages WHERE thread_jid = ?`
+            ).all(String(threadJid));
+            const existingIds = new Set(existing.map((r) => String(r.msg_id)));
+            const isFuzzyDup = (role, text, tsSec) => existing.some((r) =>
+                r.role === role &&
+                String(r.text || '').trim() === String(text || '').trim() &&
+                Math.abs((Number(r.ts) || 0) - tsSec) <= 15
+            );
+            const placeholders = jids.map(() => '?').join(', ');
+            const rows = db.prepare(
+                `SELECT msg_id, from_me, text, ts
+                   FROM webchat_messages
+                  WHERE chat_jid IN (${placeholders})
+                    AND text IS NOT NULL AND TRIM(text) <> ''
+                  ORDER BY ts DESC
+                  LIMIT ?`
+            ).all(...jids, Math.min(300, Math.max(10, Number(limit) || 150)));
+            let inserted = 0;
+            for (const row of rows.reverse()) {
+                const mid = String(row.msg_id || '').trim();
+                const txt = String(row.text || '').trim();
+                if (!mid || !txt || existingIds.has(mid)) continue;
+                // Skip internal WebChat placeholder labels
+                if (/^·\s*(Unsupported|Waiting|Message)/i.test(txt)) continue;
+                const rawTs = Number(row.ts) || 0;
+                const tsSec = rawTs > 1e12 ? Math.floor(rawTs / 1000) : rawTs;
+                if (minTsSec > 0 && tsSec < minTsSec) continue;
+                const role = row.from_me ? 'user' : 'assistant';
+                if (isFuzzyDup(role, txt, tsSec)) continue;
+                db.prepare(
+                    `INSERT OR IGNORE INTO webchat_meta_ai_messages
+                       (msg_id, thread_jid, role, text, image_data, image_mime, sources_json, route, think_hard, ts)
+                     VALUES (?, ?, ?, ?, '', '', '[]', 'whatsapp-sync', 0, ?)`
+                ).run(mid, String(threadJid), role, txt, tsSec || Math.floor(Date.now() / 1000));
+                existingIds.add(mid);
+                existing.push({ msg_id: mid, role, text: txt, ts: tsSec });
+                inserted++;
+            }
+            return inserted;
+        } catch (_) { return 0; }
     }
 
     function listMetaAiMessages(threadJid, limit = 120) {
@@ -1816,6 +1881,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         deleteMetaAiThread,
         clearMetaAiThreadMessages,
         appendMetaAiMessage,
+        backfillMetaAiFromChatHistory,
         listMetaAiMessages,
         getMetaAiMessageImage,
         countSince,

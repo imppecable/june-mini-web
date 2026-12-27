@@ -10,7 +10,7 @@ import { initComposer, updateComposerState, setReply, setEditing, stopTyping, ca
 import { initModals, openForwardModal, openInfoModal, openStatusViewer, closeNewChat, closeStatusViewer } from './modals.js';
 import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
 import { initSettings, openSettings, handleSettingsBack, isSettingsOpen } from './settings.js';
-import { initMetaAi, closeMetaAi, isMetaAiOpen, handleMetaAiProgress, handleMetaAiDone, handleMetaAiError } from './metaAi.js';
+import { initMetaAi, closeMetaAi, isMetaAiOpen, handleMetaAiProgress, handleMetaAiDone, handleMetaAiError, handleMetaAiSync } from './metaAi.js';
 
 hydrateIcons(document);
 syncThemeIcons();
@@ -575,6 +575,7 @@ const sse = createEventStream({
   meta_ai_progress: (payload) => handleMetaAiProgress(payload),
   meta_ai_done: (payload) => handleMetaAiDone(payload),
   meta_ai_error: (payload) => handleMetaAiError(payload),
+  meta_ai_sync: (payload) => handleMetaAiSync(payload),
 });
 sse.connect();
 

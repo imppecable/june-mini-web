@@ -561,6 +561,29 @@ export function handleMetaAiError() {
   // Error surfaced directly in sendPrompt catch block
 }
 
+export function handleMetaAiSync(ev) {
+  if (!ev || !ev.message) return;
+  if (Array.isArray(ev.threads)) {
+    threads = ev.threads;
+    renderThreadsDrawer();
+  }
+  const effectiveActive = activeThreadJid === 'auto' ? MAIN_META_AI_JID : activeThreadJid;
+  if (ev.threadJid && ev.threadJid !== effectiveActive) return;
+
+  const incoming = ev.message;
+  const idx = activeMessages.findIndex((m) => m.id === incoming.id);
+  if (idx >= 0) {
+    activeMessages[idx] = { ...activeMessages[idx], ...incoming };
+  } else {
+    activeMessages.push(incoming);
+    activeMessages.sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
+  }
+  if (state.metaAiOpen) {
+    syncHeader();
+    renderMessages();
+  }
+}
+
 /* ── Public Open / Close API ────────────────────────────────────────────── */
 
 export function isMetaAiOpen() {

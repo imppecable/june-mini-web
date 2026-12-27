@@ -2635,6 +2635,200 @@ test('13. Canonical Auth June Meta AI: threads CRUD, SSE live streaming, vision 
     }
 });
 
+test('14. 2-way Meta AI sync: phone deviceSentMessage prompt + msmsg reply decrypt + SSE + history backfill + Clear', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-metaai-2way-'));
+    const mock = createMockSocketFactory();
+    const realMetaAiMod = await import('../src/webchat/metaAiClient.mjs');
+    const { proto } = require('@whiskeysockets/baileys');
+
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        maxSessions: 5,
+        socketFactory: mock.factory,
+        silent: true,
+    });
+
+    try {
+        const base = `http://127.0.0.1:${srv.port}`;
+        const phone = '2348066677788';
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'meta-ai-2way-password' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock);
+        // sessionManager.js automatically calls attachMetaAiHook(sock) & bridges meta-ai.sync-message!
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, lid: '112233445566:1@lid', name: 'Impeccable' };
+        sock.authState.creds.registered = true;
+        sock.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 80));
+
+        // Verify frontend SSE listener & handler are wired
+        const apiJsRes = await fetch(`${base}/webchat-assets/js/api.js`, { headers: { Cookie: cookie } });
+        const apiJs = await apiJsRes.text();
+        assert.ok(apiJs.includes("'meta_ai_sync'"), 'api.js subscribes to meta_ai_sync SSE');
+        const maiJsRes = await fetch(`${base}/webchat-assets/js/metaAi.js`, { headers: { Cookie: cookie } });
+        const maiJs = await maiJsRes.text();
+        assert.ok(maiJs.includes('export function handleMetaAiSync'), 'metaAi.js exports handleMetaAiSync');
+
+        // Seed an older phone Meta AI exchange in webchat_messages (simulating HistorySync / earlier WhatsApp chat)
+        const oldTsSec = Math.floor(Date.now() / 1000) - 600;
+        sock.ev.emit('messages.upsert', {
+            type: 'append',
+            messages: [
+                {
+                    key: { id: 'HIST_PROMPT_1', remoteJid: '13135550002@s.whatsapp.net', fromMe: true },
+                    message: { conversation: 'Old question from phone' },
+                    messageTimestamp: oldTsSec,
+                },
+                {
+                    key: { id: 'HIST_REPLY_1', remoteJid: '13135550002@s.whatsapp.net', fromMe: false },
+                    message: { conversation: 'Old answer from Meta AI' },
+                    messageTimestamp: oldTsSec + 2,
+                },
+            ],
+        });
+
+        // Open SSE stream to capture live meta_ai_sync pushes
+        const sseEvents = [];
+        const sseAbort = new AbortController();
+        const sseRes = await fetch(`${base}/api/events`, {
+            headers: { Cookie: cookie },
+            signal: sseAbort.signal,
+        });
+        const sseReader = sseRes.body.getReader();
+        const decoder = new TextDecoder();
+        const pumpPromise = (async () => {
+            let buf = '';
+            try {
+                while (true) {
+                    const { value, done } = await sseReader.read();
+                    if (done) break;
+                    buf += decoder.decode(value, { stream: true });
+                    const frames = buf.split('\n\n');
+                    buf = frames.pop() || '';
+                    for (const f of frames) {
+                        const evMatch = f.match(/event:\s*(\S+)/);
+                        const dataMatch = f.match(/data:\s*(.*)/);
+                        if (evMatch && dataMatch) {
+                            try { sseEvents.push({ event: evMatch[1], data: JSON.parse(dataMatch[1]) }); } catch (_) {}
+                        }
+                    }
+                }
+            } catch (_) {}
+        })();
+
+        // 1) Simulate phone sending "Gnm" to Main Meta AI wrapped in deviceSentMessage with 32-byte messageSecret
+        const crypto = require('crypto');
+        const secret = crypto.randomBytes(32);
+        const promptId = 'PHONE_PROMPT_GNM_1';
+        const nowSec = Math.floor(Date.now() / 1000);
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { id: promptId, remoteJid: `${phone}@s.whatsapp.net`, fromMe: true },
+                message: {
+                    deviceSentMessage: {
+                        destinationJid: '867051314767696@bot',
+                        message: {
+                            conversation: 'Gnm',
+                            messageContextInfo: { messageSecret: secret },
+                        },
+                    },
+                },
+                messageTimestamp: nowSec,
+            }],
+        });
+
+        // Helper to craft a genuine WhatsApp <enc type="msmsg"> stanza encrypted with WAWebBotMessageSecret
+        function makeMsmsgStanza({ stanzaId, editTargetId, editType, text, tsSec }) {
+            const botJid = '867051314767696@bot';
+            const targetSender = '112233445566@lid';
+            const keyMsgId = (editTargetId && (editType === 'inner' || editType === 'last')) ? editTargetId : stanzaId;
+            const key = realMetaAiMod.deriveBotMessageKey(secret, { msgId: keyMsgId, targetSender, botJid });
+            const iv = crypto.randomBytes(12);
+            const plaintext = proto.Message.encode(proto.Message.create({ conversation: text })).finish();
+            const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+            cipher.setAAD(Buffer.from(`${keyMsgId}\0${botJid}`, 'utf8'));
+            const encPayload = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
+            const envelope = proto.MessageSecretMessage.encode(
+                proto.MessageSecretMessage.create({ encIv: iv, encPayload })
+            ).finish();
+            const content = [
+                { tag: 'enc', attrs: { v: '2', type: 'msmsg' }, content: envelope },
+                { tag: 'meta', attrs: { target_id: promptId, target_sender_jid: targetSender } },
+            ];
+            if (editType) {
+                content.push({
+                    tag: 'bot',
+                    attrs: editTargetId ? { edit: editType, edit_target_id: editTargetId } : { edit: editType },
+                });
+            }
+            return {
+                tag: 'message',
+                attrs: { from: botJid, id: stanzaId, type: 'text', t: String(tsSec) },
+                content,
+            };
+        }
+
+        // 2) Simulate Meta AI streaming reply via CB:message <enc type="msmsg"> (Baileys drops it -> our fallback decrypts!)
+        sock.ws.emit('CB:message', makeMsmsgStanza({
+            stanzaId: 'META_REPLY_1',
+            editType: 'first',
+            text: 'Hey again...',
+            tsSec: nowSec + 1,
+        }));
+        await new Promise((r) => setTimeout(r, 520));
+        sock.ws.emit('CB:message', makeMsmsgStanza({
+            stanzaId: 'META_REPLY_1_EDIT_FINAL',
+            editTargetId: 'META_REPLY_1',
+            editType: 'last',
+            text: "Hey again! Sounds like you're winding down for the night? What's up?",
+            tsSec: nowSec + 2,
+        }));
+        await new Promise((r) => setTimeout(r, 550));
+
+        sseAbort.abort();
+        await pumpPromise;
+
+        // Verify SSE pushed live sync events for both phone prompt and decrypted Meta AI reply
+        const syncEvs = sseEvents.filter((e) => e.event === 'meta_ai_sync');
+        assert.ok(syncEvs.some((e) => e.data.message.id === promptId && e.data.message.text === 'Gnm' && e.data.message.role === 'user'),
+            'SSE pushed phone prompt Gnm live');
+        assert.ok(syncEvs.some((e) => e.data.message.id === 'META_REPLY_1' && e.data.message.text.includes('winding down for the night') && e.data.message.role === 'assistant'),
+            'SSE pushed decrypted msmsg reply with stable ID updated in place');
+
+        // Verify GET /api/meta-ai/messages returns BOTH backfilled history AND live phone exchange without duplicate edits!
+        const hist = await reqJson(base, `/api/meta-ai/messages?thread=${encodeURIComponent('867051314767696@bot')}`, { cookie });
+        assert.equal(hist.status, 200);
+        const ids = hist.json.messages.map((m) => m.id);
+        assert.ok(ids.includes('HIST_PROMPT_1'), 'backfilled older phone prompt');
+        assert.ok(ids.includes('HIST_REPLY_1'), 'backfilled older Meta AI reply');
+        assert.ok(ids.includes(promptId), 'persisted live phone prompt');
+        assert.ok(ids.includes('META_REPLY_1'), 'persisted decrypted msmsg reply');
+        assert.equal(ids.includes('META_REPLY_1_EDIT_FINAL'), false, 'streaming edit updated META_REPLY_1 in place without creating duplicate bubble');
+        const finalReply = hist.json.messages.find((m) => m.id === 'META_REPLY_1');
+        assert.equal(finalReply.text, "Hey again! Sounds like you're winding down for the night? What's up?");
+
+        // Verify Clear wipes Main history and does not resurrect pre-clear backfilled messages
+        const clearRes = await reqJson(base, `/api/meta-ai/threads/${encodeURIComponent('867051314767696@bot')}`, {
+            method: 'DELETE',
+            cookie,
+        });
+        assert.equal(clearRes.status, 200);
+        const afterClear = await reqJson(base, `/api/meta-ai/messages?thread=${encodeURIComponent('867051314767696@bot')}`, { cookie });
+        assert.equal(afterClear.json.messages.length, 0, 'explicit Clear is respected and old webchat_messages are not re-imported');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

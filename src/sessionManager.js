@@ -344,6 +344,10 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                 .then((m) => { if (isCurrent()) m.attachMetaAiHook?.(sock); })
                 .catch(() => {});
         }
+        sock.ev.on('meta-ai.sync-message', (payload) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleMetaAiSync?.(payload); } catch (_) {}
+        });
 
         sock.ev.on('creds.update', (creds) => {
             if (!isCurrent()) return;
