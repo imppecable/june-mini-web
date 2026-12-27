@@ -24,6 +24,11 @@ const { createJidMap } = require('./jidMap');
 const { createMiniBot } = require('./miniBot');
 const { normalizePhone, isValidPhone } = require('./authStore');
 
+let cachedMetaAiMod = null;
+const metaAiModPromise = import('./webchat/metaAiClient.mjs')
+    .then((m) => { cachedMetaAiMod = m; return m; })
+    .catch(() => null);
+
 const SILENT_LOGGER = pino({ level: 'silent' });
 let cachedWaVersion = null;
 let cachedWaVersionAt = 0;
@@ -340,9 +345,13 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             sock.botStore = sess.store;
         }
         if (sock.ws && typeof sock.ws.on === 'function') {
-            import('./webchat/metaAiClient.mjs')
-                .then((m) => { if (isCurrent()) m.attachMetaAiHook?.(sock); })
-                .catch(() => {});
+            if (cachedMetaAiMod) {
+                try { cachedMetaAiMod.attachMetaAiHook?.(sock); } catch (_) {}
+            } else {
+                metaAiModPromise
+                    .then((m) => { if (isCurrent()) m?.attachMetaAiHook?.(sock); })
+                    .catch(() => {});
+            }
         }
         sock.ev.on('meta-ai.sync-message', (payload) => {
             if (!isCurrent()) return;
@@ -466,11 +475,21 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                     // Baileys drops HistorySync.statusV3Messages and callLogRecords during
                     // processHistoryMessage; decode those extra fields alongside normal sync.
                     extractHistorySyncExtras(sess, m, { isCurrent, log, historyDownloader });
-                    sess.webChatHandle?.logMessage?.(m);
-                    if (m?.key?.remoteJid) {
-                        sess.store?.storeMessage(m.key.remoteJid, m, sess.jidMap?.related?.(m.key.remoteJid));
+                    // Baileys' decodeMessageNode rewrites companion deviceSentMessage stanzas
+                    // targeting @bot so remoteJid becomes our own phone JID. Restore the real
+                    // @bot recipient JID so phone Meta AI prompts don't leak into Message Yourself.
+                    let msgForLog = m;
+                    if (m?.key?.fromMe && m?.key?.id && cachedMetaAiMod?.getOutboundBotRecipient) {
+                        const botRecip = cachedMetaAiMod.getOutboundBotRecipient(sock, m.key.id);
+                        if (botRecip && !cachedMetaAiMod.isMetaAiJid?.(m.key.remoteJid)) {
+                            msgForLog = { ...m, key: { ...m.key, remoteJid: botRecip } };
+                        }
                     }
-                    Promise.resolve(sess.miniBot?.onMessage?.(m)).catch(() => {});
+                    sess.webChatHandle?.logMessage?.(msgForLog);
+                    if (msgForLog?.key?.remoteJid) {
+                        sess.store?.storeMessage(msgForLog.key.remoteJid, msgForLog, sess.jidMap?.related?.(msgForLog.key.remoteJid));
+                    }
+                    Promise.resolve(sess.miniBot?.onMessage?.(msgForLog)).catch(() => {});
                 } catch (_) {}
             }
         });

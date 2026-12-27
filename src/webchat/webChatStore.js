@@ -1840,6 +1840,31 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         } catch (_) { return []; }
     }
 
+    function hasMetaAiMessage(msgId) {
+        if (!msgId) return false;
+        try {
+            return Boolean(db.prepare('SELECT 1 FROM webchat_meta_ai_messages WHERE msg_id = ? LIMIT 1').get(String(msgId)));
+        } catch (_) { return false; }
+    }
+
+    function findWebChatMessageById(msgId) {
+        if (!msgId) return null;
+        try {
+            const row = db.prepare(
+                `SELECT msg_id, chat_jid, from_me, text, ts FROM webchat_messages WHERE msg_id = ? LIMIT 1`
+            ).get(String(msgId));
+            if (!row) return null;
+            const rawTs = Number(row.ts) || 0;
+            return {
+                id: String(row.msg_id),
+                chatJid: String(row.chat_jid || ''),
+                fromMe: !!row.from_me,
+                text: String(row.text || ''),
+                ts: rawTs > 1e12 ? Math.floor(rawTs / 1000) : rawTs,
+            };
+        } catch (_) { return null; }
+    }
+
     function getMetaAiMessageImage(msgId) {
         if (!msgId) return null;
         try {
@@ -1882,6 +1907,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         clearMetaAiThreadMessages,
         appendMetaAiMessage,
         backfillMetaAiFromChatHistory,
+        hasMetaAiMessage,
+        findWebChatMessageById,
         listMetaAiMessages,
         getMetaAiMessageImage,
         countSince,

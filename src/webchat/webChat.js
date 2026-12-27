@@ -3322,6 +3322,61 @@ function attachChatUI(app, deps) {
                 });
             }
 
+            // Safety net: if a Meta AI reply references targetPromptId (from <meta target_id="...">)
+            // and the phone-sent prompt wasn't captured earlier (e.g. Baileys rewrote remoteJid=self
+            // before reconnect or hook attach), recover the exact prompt from webchat_messages or botStore!
+            if (ev.role === 'assistant' && ev.targetPromptId && !chatStore.hasMetaAiMessage?.(ev.targetPromptId)) {
+                try {
+                    const targetId = String(ev.targetPromptId);
+                    let promptText = '';
+                    let promptTs = tsSec;
+                    const dbRow = chatStore.findWebChatMessageById?.(targetId);
+                    if (dbRow && dbRow.fromMe && dbRow.text && !/^·\s*(Unsupported|Waiting|Message)/i.test(dbRow.text)) {
+                        promptText = dbRow.text.trim();
+                        if (dbRow.ts > 0) promptTs = Math.min(dbRow.ts, tsSec);
+                    }
+                    if (!promptText) {
+                        const sockRef = getSock();
+                        const rawStored = sockRef?.botStore?.getMessageById?.(targetId);
+                        if (rawStored?.message && (rawStored.key?.fromMe !== false)) {
+                            const mod = await loadMetaAiMod().catch(() => null);
+                            const ex = mod?.extractMetaAiContent?.(rawStored.message);
+                            if (ex?.text) {
+                                promptText = ex.text.trim();
+                                const rts = Number(rawStored.messageTimestamp) || 0;
+                                if (rts > 0) promptTs = Math.min(rts > 1e12 ? Math.floor(rts / 1000) : rts, tsSec);
+                            }
+                        }
+                    }
+                    if (promptText) {
+                        const recent = chatStore.listMetaAiMessages?.(threadJid, 20) || [];
+                        const alreadyFuzzy = recent.some((m) =>
+                            m.role === 'user' &&
+                            String(m.text || '').trim() === promptText &&
+                            Math.abs((Number(m.ts) || 0) - promptTs) <= 15
+                        );
+                        if (!alreadyFuzzy && (clearedBefore <= 0 || promptTs >= clearedBefore)) {
+                            const recovered = chatStore.appendMetaAiMessage?.({
+                                id: targetId,
+                                threadJid,
+                                role: 'user',
+                                text: promptText,
+                                route: 'whatsapp-sync',
+                                thinkHard: false,
+                                ts: promptTs,
+                            });
+                            if (recovered) {
+                                emitEvent('meta_ai_sync', {
+                                    threadJid,
+                                    message: recovered,
+                                    threads: buildMergedMetaAiThreads(),
+                                });
+                            }
+                        }
+                    }
+                } catch (_) {}
+            }
+
             const saved = chatStore.appendMetaAiMessage?.({
                 id: String(ev.id),
                 threadJid,
@@ -3351,7 +3406,9 @@ function attachChatUI(app, deps) {
             const sock = getSock();
             const mod = await loadMetaAiMod();
             if (jid === META_AI_MAIN_JID) {
-                metaAiClearedAt.set(jid, Math.floor(Date.now() / 1000));
+                const existing = chatStore.listMetaAiMessages?.(jid, 150) || [];
+                const maxTs = existing.reduce((m, r) => Math.max(m, Number(r.ts) || 0), 0);
+                metaAiClearedAt.set(jid, Math.max(Math.floor(Date.now() / 1000), maxTs + 1));
                 chatStore.clearMetaAiThreadMessages?.(jid);
                 return res.json({ ok: true, cleared: true, threads: buildMergedMetaAiThreads() });
             }

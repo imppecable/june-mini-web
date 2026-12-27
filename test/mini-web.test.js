@@ -2727,7 +2727,7 @@ test('14. 2-way Meta AI sync: phone deviceSentMessage prompt + msmsg reply decry
         const crypto = require('crypto');
         const secret = crypto.randomBytes(32);
         const promptId = 'PHONE_PROMPT_GNM_1';
-        const nowSec = Math.floor(Date.now() / 1000);
+        const nowSec = Math.floor(Date.now() / 1000) - 30;
         sock.ev.emit('messages.upsert', {
             type: 'notify',
             messages: [{
@@ -2746,11 +2746,11 @@ test('14. 2-way Meta AI sync: phone deviceSentMessage prompt + msmsg reply decry
         });
 
         // Helper to craft a genuine WhatsApp <enc type="msmsg"> stanza encrypted with WAWebBotMessageSecret
-        function makeMsmsgStanza({ stanzaId, editTargetId, editType, text, tsSec }) {
+        function makeMsmsgStanza({ stanzaId, editTargetId, editType, text, tsSec, targetId = promptId, secretBytes = secret }) {
             const botJid = '867051314767696@bot';
             const targetSender = '112233445566@lid';
             const keyMsgId = (editTargetId && (editType === 'inner' || editType === 'last')) ? editTargetId : stanzaId;
-            const key = realMetaAiMod.deriveBotMessageKey(secret, { msgId: keyMsgId, targetSender, botJid });
+            const key = realMetaAiMod.deriveBotMessageKey(secretBytes, { msgId: keyMsgId, targetSender, botJid });
             const iv = crypto.randomBytes(12);
             const plaintext = proto.Message.encode(proto.Message.create({ conversation: text })).finish();
             const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
@@ -2761,7 +2761,7 @@ test('14. 2-way Meta AI sync: phone deviceSentMessage prompt + msmsg reply decry
             ).finish();
             const content = [
                 { tag: 'enc', attrs: { v: '2', type: 'msmsg' }, content: envelope },
-                { tag: 'meta', attrs: { target_id: promptId, target_sender_jid: targetSender } },
+                { tag: 'meta', attrs: { target_id: targetId, target_sender_jid: targetSender } },
             ];
             if (editType) {
                 content.push({
@@ -2793,17 +2793,89 @@ test('14. 2-way Meta AI sync: phone deviceSentMessage prompt + msmsg reply decry
         }));
         await new Promise((r) => setTimeout(r, 550));
 
+        // 3) Exact real Baileys decodeMessageNode + unwrapDeviceSentMessage behavior:
+        //    CB:message carries recipient="867051314767696@bot", THEN Baileys rewrites
+        //    msg.key.remoteJid = OWN phone JID and strips deviceSentMessage before emitting messages.upsert!
+        const secretH = crypto.randomBytes(32);
+        const promptHId = 'PHONE_PROMPT_H_REAL_BAILEYS';
+        sock.ws.emit('CB:message', {
+            tag: 'message',
+            attrs: {
+                id: promptHId,
+                from: `${phone}@s.whatsapp.net`,
+                recipient: '867051314767696@bot',
+                type: 'text',
+                t: String(nowSec + 10),
+            },
+            content: [],
+        });
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { id: promptHId, remoteJid: `${phone}@s.whatsapp.net`, fromMe: true },
+                message: {
+                    conversation: 'H',
+                    messageContextInfo: { messageSecret: secretH },
+                },
+                messageTimestamp: nowSec + 10,
+            }],
+        });
+        sock.ws.emit('CB:message', makeMsmsgStanza({
+            stanzaId: 'META_REPLY_H',
+            editType: 'last',
+            text: 'H 😄\nNa alphabet game we dey play? My turn: I',
+            tsSec: nowSec + 11,
+            targetId: promptHId,
+            secretBytes: secretH,
+        }));
+        await new Promise((r) => setTimeout(r, 550));
+
+        // 4) Safety-net targetPromptId recovery: prompt landed in self-chat WITHOUT CB:message recipient capture
+        const secretFb = crypto.randomBytes(32);
+        const promptFbId = 'PHONE_PROMPT_FALLBACK_RECOVERY';
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { id: promptFbId, remoteJid: `${phone}@s.whatsapp.net`, fromMe: true },
+                message: {
+                    conversation: 'Recovered prompt text',
+                    messageContextInfo: { messageSecret: secretFb },
+                },
+                messageTimestamp: nowSec + 20,
+            }],
+        });
+        sock.ws.emit('CB:message', makeMsmsgStanza({
+            stanzaId: 'META_REPLY_FB',
+            editType: 'last',
+            text: 'Reply to recovered prompt',
+            tsSec: nowSec + 21,
+            targetId: promptFbId,
+            secretBytes: secretFb,
+        }));
+        await new Promise((r) => setTimeout(r, 550));
+
         sseAbort.abort();
         await pumpPromise;
 
-        // Verify SSE pushed live sync events for both phone prompt and decrypted Meta AI reply
+        // Verify SSE pushed live sync events for phone prompt, Baileys-rewritten "H", targetPromptId recovery, and decrypted replies
         const syncEvs = sseEvents.filter((e) => e.event === 'meta_ai_sync');
         assert.ok(syncEvs.some((e) => e.data.message.id === promptId && e.data.message.text === 'Gnm' && e.data.message.role === 'user'),
             'SSE pushed phone prompt Gnm live');
         assert.ok(syncEvs.some((e) => e.data.message.id === 'META_REPLY_1' && e.data.message.text.includes('winding down for the night') && e.data.message.role === 'assistant'),
             'SSE pushed decrypted msmsg reply with stable ID updated in place');
+        assert.ok(syncEvs.some((e) => e.data.message.id === promptHId && e.data.message.text === 'H' && e.data.message.role === 'user'),
+            'SSE pushed Baileys-unwrapped phone prompt H captured via CB:message attrs.recipient');
+        assert.ok(syncEvs.some((e) => e.data.message.id === 'META_REPLY_H' && e.data.message.text.includes('alphabet game') && e.data.message.role === 'assistant'),
+            'SSE pushed decrypted msmsg reply for H');
+        assert.ok(syncEvs.some((e) => e.data.message.id === promptFbId && e.data.message.text === 'Recovered prompt text' && e.data.message.role === 'user'),
+            'SSE auto-recovered missing phone prompt via reply targetPromptId');
 
-        // Verify GET /api/meta-ai/messages returns BOTH backfilled history AND live phone exchange without duplicate edits!
+        // Verify phone prompt "H" did NOT pollute "Message Yourself" chat!
+        const selfMsgs = await reqJson(base, `/api/messages?jid=${encodeURIComponent(`${phone}@s.whatsapp.net`)}`, { cookie });
+        assert.equal((selfMsgs.json.messages || []).some((m) => m.id === promptHId), false,
+            'Baileys-rewritten phone Meta AI prompt H does not leak into Message Yourself');
+
+        // Verify GET /api/meta-ai/messages returns BOTH backfilled history AND live phone exchanges without duplicate edits!
         const hist = await reqJson(base, `/api/meta-ai/messages?thread=${encodeURIComponent('867051314767696@bot')}`, { cookie });
         assert.equal(hist.status, 200);
         const ids = hist.json.messages.map((m) => m.id);
@@ -2811,6 +2883,10 @@ test('14. 2-way Meta AI sync: phone deviceSentMessage prompt + msmsg reply decry
         assert.ok(ids.includes('HIST_REPLY_1'), 'backfilled older Meta AI reply');
         assert.ok(ids.includes(promptId), 'persisted live phone prompt');
         assert.ok(ids.includes('META_REPLY_1'), 'persisted decrypted msmsg reply');
+        assert.ok(ids.includes(promptHId), 'persisted Baileys-unwrapped phone prompt H');
+        assert.ok(ids.includes('META_REPLY_H'), 'persisted reply to H');
+        assert.ok(ids.includes(promptFbId), 'persisted targetPromptId-recovered prompt');
+        assert.ok(ids.includes('META_REPLY_FB'), 'persisted reply to recovered prompt');
         assert.equal(ids.includes('META_REPLY_1_EDIT_FINAL'), false, 'streaming edit updated META_REPLY_1 in place without creating duplicate bubble');
         const finalReply = hist.json.messages.find((m) => m.id === 'META_REPLY_1');
         assert.equal(finalReply.text, "Hey again! Sounds like you're winding down for the night? What's up?");

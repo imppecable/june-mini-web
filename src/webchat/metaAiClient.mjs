@@ -516,6 +516,7 @@ function getSocketState(sock) {
             handledStanzaIds: new Set(), // stanzaIds delivered via upsert so fallback doesn't double-fire
             sentBotPrompts: new Map(), // msgId -> { botJid, messageProto, extraEncAttrs, isImage, ts }
             externalPromptSecrets: new Map(), // promptMsgId -> { messageSecret, threadJid, ts } (phone-sent Meta AI prompts)
+            outboundBotRecipients: new Map(), // msgId -> canonical @bot JID (from CB:message attrs.recipient before Baileys rewrites chatId=from)
         };
         socketStates.set(sock, state);
     }
@@ -676,6 +677,12 @@ function emitMetaAiSyncMessage(sock, payload) {
     }
     catch (_) { }
 }
+function getOutboundBotRecipient(sock, msgId) {
+    if (!sock || !msgId)
+        return null;
+    const state = socketStates.get(sock);
+    return state?.outboundBotRecipients?.get(String(msgId)) || null;
+}
 function attachMetaAiHook(sock) {
     if (!sock || !sock.ws || typeof sock.ws.on !== 'function')
         return false;
@@ -686,15 +693,20 @@ function attachMetaAiHook(sock) {
     // Receive replies within JuneX & mirror 2-way Meta AI messages sent from the primary phone.
     sock.ev?.on('messages.upsert', ({ messages = [] } = {}) => {
         for (const msg of messages) {
+            const msgId = msg?.key?.id;
+            // NOTE: Baileys' decodeMessageNode (`if (recipient && !isJidMetaAI(recipient))`) rewrites
+            // companion deviceSentMessage stanzas targeting `@bot` so `msg.key.remoteJid` becomes our
+            // OWN phone JID and `unwrapDeviceSentMessage()` strips `destinationJid`. Checking
+            // `state.outboundBotRecipients` (captured from `CB:message` `attrs.recipient` beforehand)
+            // recovers the exact Meta AI thread JID for every phone-sent prompt!
             const remoteJid = isMetaAiJid(msg?.key?.remoteJid)
                 ? msg.key.remoteJid
                 : (isMetaAiJid(msg?.message?.deviceSentMessage?.destinationJid)
                     ? msg.message.deviceSentMessage.destinationJid
-                    : null);
+                    : (msg?.key?.fromMe && msgId ? (state.outboundBotRecipients?.get(msgId) || null) : null));
             if (!remoteJid)
                 continue;
             const threadJid = canonicalSyncBotJid(remoteJid);
-            const msgId = msg?.key?.id;
             if (!threadJid || !msgId || !msg.message)
                 continue;
             if (msg.key.fromMe) {
@@ -757,6 +769,7 @@ function attachMetaAiHook(sock) {
                         sources: extracted.sources || [],
                         imageMessage: extracted.imageMessage || null,
                         imageUrls: extracted.imageUrls || [],
+                        targetPromptId: meta?.targetId || null,
                         fullMsg: msg,
                         ts: tsSec,
                         isFinal: !meta?.edit || FINAL_EDIT_TYPES.has(String(meta.edit)),
@@ -770,11 +783,23 @@ function attachMetaAiHook(sock) {
             if (!node || !node.attrs)
                 return;
             const from = node.attrs.from || '';
+            const recipient = node.attrs.recipient || '';
+            const stanzaId = node.attrs.id;
+            // Capture phone-sent companion sync stanzas targeting Meta AI BEFORE Baileys'
+            // decodeMessageNode rewrites remoteJid=from and strips deviceSentMessage.destinationJid!
+            if (stanzaId && isMetaAiJid(recipient)) {
+                state.outboundBotRecipients.set(stanzaId, canonicalSyncBotJid(recipient));
+                while (state.outboundBotRecipients.size > 250) {
+                    const oldest = state.outboundBotRecipients.keys().next().value;
+                    if (oldest === undefined)
+                        break;
+                    state.outboundBotRecipients.delete(oldest);
+                }
+            }
             const encNode = getChildNode(node, 'enc');
             const isMsmsg = encNode?.attrs?.type === 'msmsg';
             if (!isMsmsg && !isMetaAiJid(from))
                 return;
-            const stanzaId = node.attrs.id;
             const metaNode = getChildNode(node, 'meta');
             const botNode = getChildNode(node, 'bot');
             const meta = {
@@ -878,6 +903,7 @@ function attachMetaAiHook(sock) {
                                     sources: extracted.sources || [],
                                     imageMessage: extracted.imageMessage || null,
                                     imageUrls: extracted.imageUrls || [],
+                                    targetPromptId: meta.targetId || null,
                                     ts: tsSec,
                                     isFinal: !meta.edit || FINAL_EDIT_TYPES.has(String(meta.edit)),
                                 });
@@ -2953,4 +2979,4 @@ async function askMetaAi(sock, prompt, options = {}) {
     }
     return result;
 }
-export { META_AI_FBID_JID, META_AI_PN_JID, META_AI_CUS_JID, META_AI_LID_JID, META_AI_SIDECHAT_JID, META_AI_SIDECHAT_LEGACY_JID, META_AI_TEE_JID, HIDDEN_META_AI_JIDS, SHARED_PREKEY_BUNDLE_JID, META_AI_THREAD_REGISTER_DOC_ID, META_AI_THREAD_LIST_DOC_ID, META_AI_THREAD_DELETE_DOC_ID, WA_WEB_MEX_CACHED_TOKEN_DOC_ID, PEER_DATA_OP_CANONICAL_NONCE_FETCH, META_AI_THREAD_CAP_REACHED_CODE, META_AI_DEFAULT_THREAD_NAME, isMetaAiJid, isSideChatBotJid, isTeeBotJid, isHiddenMetaAiJid, probeHiddenMetaAiJids, normalizeBareUserJid, normalizeBotThreadJid, extractBotFbid, computeJazoest, extractCompanionDeviceId, extractCompanionNoiseCredentials, generateRsaOaepKeyPair, decryptRsaOaepAesGcmPayload, fetchCachedCanonicalTokenViaMex, requestCanonicalNonceFromPrimary, exchangeCanonicalAuthToken, authenticateWhatsAppWebCanonical, deriveBotMessageKey, aesGcmEncrypt, aesGcmDecrypt, decryptMsmsgPayload, extractMetaAiContent, parseRichResponseMessage, extractPrekeyBundleFromIq, wrapDeviceSentMessage, normalizeDeviceJid, resolveOwnCompanionDevices, authenticateWhatsAppWebNoise, executeMetaAiThreadGraphQL, listMetaAiThreads, createMetaAiThread, deleteMetaAiThread, getOrCreateMetaAiThread, deleteMetaAiExchangeForMe, attachMetaAiHook, handleIncomingMessage, askMetaAi, };
+export { META_AI_FBID_JID, META_AI_PN_JID, META_AI_CUS_JID, META_AI_LID_JID, META_AI_SIDECHAT_JID, META_AI_SIDECHAT_LEGACY_JID, META_AI_TEE_JID, HIDDEN_META_AI_JIDS, SHARED_PREKEY_BUNDLE_JID, META_AI_THREAD_REGISTER_DOC_ID, META_AI_THREAD_LIST_DOC_ID, META_AI_THREAD_DELETE_DOC_ID, WA_WEB_MEX_CACHED_TOKEN_DOC_ID, PEER_DATA_OP_CANONICAL_NONCE_FETCH, META_AI_THREAD_CAP_REACHED_CODE, META_AI_DEFAULT_THREAD_NAME, isMetaAiJid, isSideChatBotJid, isTeeBotJid, isHiddenMetaAiJid, probeHiddenMetaAiJids, normalizeBareUserJid, normalizeBotThreadJid, extractBotFbid, computeJazoest, extractCompanionDeviceId, extractCompanionNoiseCredentials, generateRsaOaepKeyPair, decryptRsaOaepAesGcmPayload, fetchCachedCanonicalTokenViaMex, requestCanonicalNonceFromPrimary, exchangeCanonicalAuthToken, authenticateWhatsAppWebCanonical, deriveBotMessageKey, aesGcmEncrypt, aesGcmDecrypt, decryptMsmsgPayload, extractMetaAiContent, parseRichResponseMessage, extractPrekeyBundleFromIq, wrapDeviceSentMessage, normalizeDeviceJid, resolveOwnCompanionDevices, authenticateWhatsAppWebNoise, executeMetaAiThreadGraphQL, listMetaAiThreads, createMetaAiThread, deleteMetaAiThread, getOrCreateMetaAiThread, deleteMetaAiExchangeForMe, getOutboundBotRecipient, attachMetaAiHook, handleIncomingMessage, askMetaAi, };
