@@ -4294,6 +4294,7 @@ test('21. Notifications & Presence: /sw.js served at root, visibility-driven ava
         bootSaved: false,
     });
     const base = `http://127.0.0.1:${srv.port}`;
+    let ac = null;
 
     try {
         // 1) Root /sw.js served with Service-Worker-Allowed: / for Android Chrome notifications
@@ -4325,7 +4326,7 @@ test('21. Notifications & Presence: /sw.js served at root, visibility-driven ava
 
         // 2) Opening /api/events?visible=0 (backgrounded tab) MUST NOT announce `available`
         //    so WhatsApp never silences primary phone notifications!
-        const ac = new AbortController();
+        ac = new AbortController();
         const sseRes = await fetch(`${base}/api/events?visible=0`, {
             headers: { cookie },
             signal: ac.signal,
@@ -4419,7 +4420,36 @@ test('21. Notifications & Presence: /sw.js served at root, visibility-driven ava
         assert.equal(stEvent.data.notify.sender, stSender);
         assert.equal(stEvent.data.notify.hidden, false);
 
-        // 6) Switching tab away (POST /api/presence/active { active: false }) sends `unavailable` after grace
+        // 6) Replying to a sticker after restart (in-memory store cleared) quotes real stickerMessage, NEVER '🩹 Sticker'
+        const sentQuotes = [];
+        const origSendMessage = sock.sendMessage;
+        sock.sendMessage = async (jid, content, opts) => {
+            sentQuotes.push({ jid, content, quoted: opts?.quoted || null });
+            return origSendMessage.call(sock, jid, content, opts);
+        };
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { id: 'STK_ORIG_1', remoteJid: friendJid, fromMe: false },
+                message: { stickerMessage: { mimetype: 'image/webp', isAnimated: false } },
+                messageTimestamp: nowSec,
+                pushName: 'Wifey',
+            }],
+        });
+        // Clear in-memory recent store to simulate a Worker restart
+        const userSess = srv.sessionManager.getSession(phone);
+        userSess?.store?.messages?.clear();
+        const replyRes = await reqJson(base, '/api/send', {
+            method: 'POST',
+            cookie,
+            body: { jid: friendJid, text: 'Chill', quotedMsgId: 'STK_ORIG_1' },
+        });
+        assert.equal(replyRes.status, 200);
+        const qSent = sentQuotes[sentQuotes.length - 1]?.quoted;
+        assert.ok(qSent?.message?.stickerMessage, 'Reply after restart recovers real stickerMessage from SQLite raw store');
+        assert.equal(qSent?.message?.conversation, undefined, 'Never falls back to { conversation: "🩹 Sticker" }');
+
+        // 7) Switching tab away (POST /api/presence/active { active: false }) sends `unavailable` after grace
         const actOff = await reqJson(base, '/api/presence/active', {
             method: 'POST',
             cookie,
@@ -4432,6 +4462,7 @@ test('21. Notifications & Presence: /sw.js served at root, visibility-driven ava
         ac.abort();
         await pump;
     } finally {
+        try { ac?.abort(); } catch (_) {}
         await srv.stop().catch(() => {});
         fs.rmSync(dataDir, { recursive: true, force: true });
     }

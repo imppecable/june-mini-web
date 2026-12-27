@@ -8075,7 +8075,14 @@ function attachChatUI(app, deps) {
                 if (msg) return { msg, chat: chatKey };
             }
         }
-        // After a restart the recent store is empty: quote from the SQLite index instead.
+        // After a restart the recent in-memory store is empty: recover the full raw
+        // protobuf from SQLite FIRST so replies to stickers/media quote the real message
+        // (never falling back to synthetic `{ conversation: '🩹 Sticker' }` text!).
+        for (const j of getJidMap().related(String(jid))) {
+            const raw = chatStore.getRaw?.(j, msgId);
+            if (raw && raw.message) return { msg: raw, chat: j };
+        }
+        // Last resort when no raw protobuf exists: synthesize a clean quote from the index.
         for (const j of getJidMap().related(String(jid))) {
             const row = chatStore.getIndexed(j, msgId);
             if (row) return { msg: quoteFromIndex(row), chat: row.chatJid };
@@ -8083,9 +8090,30 @@ function attachChatUI(app, deps) {
         return null;
     }
 
-    // Build the minimal WhatsApp message shape a quote needs (id, sender, text).
+    // Build the minimal WhatsApp message shape a quote needs (id, sender, text/media).
     function quoteFromIndex(row) {
         const isGroup = String(row.chatJid).endsWith('@g.us');
+        const rawText = String(row.text || '');
+        let message;
+        if (/^🩹\s*Sticker(?:\s+pack)?(?::\s*(.*))?$/iu.test(rawText)) {
+            message = { stickerMessage: {} };
+        } else if (/^🖼️\s*(?:Photo|Album)(?::\s*(.*))?$/iu.test(rawText)) {
+            const cap = rawText.replace(/^🖼️\s*(?:Photo|Album)(?::\s*)?/iu, '').trim();
+            message = { imageMessage: cap ? { caption: cap } : {} };
+        } else if (/^🎬\s*(?:Video note|Video)(?::\s*(.*))?$/iu.test(rawText)) {
+            const cap = rawText.replace(/^🎬\s*(?:Video note|Video)(?::\s*)?/iu, '').trim();
+            message = { videoMessage: cap ? { caption: cap } : {} };
+        } else if (/^🎵\s*(?:Voice message|Audio)(?::\s*(.*))?$/iu.test(rawText)) {
+            message = { audioMessage: { ptt: /Voice message/i.test(rawText) } };
+        } else if (/^📄\s*Document(?::\s*(.*))?$/iu.test(rawText)) {
+            const fn = rawText.replace(/^📄\s*Document(?::\s*)?/iu, '').trim();
+            message = { documentMessage: fn ? { fileName: fn } : {} };
+        } else {
+            const cleaned = rawText
+                .replace(/^(?:🩹|🖼️|🎬|🎵|📄|📍|👤|📊|①|◎)\s*/u, '')
+                .trim();
+            message = { conversation: cleaned || rawText };
+        }
         return {
             key: {
                 remoteJid: row.chatJid,
@@ -8093,7 +8121,7 @@ function attachChatUI(app, deps) {
                 fromMe: row.fromMe,
                 ...(isGroup && row.sender ? { participant: row.sender } : {}),
             },
-            message: { conversation: row.text },
+            message,
             messageTimestamp: Math.floor((row.ts || 0) / 1000),
             pushName: row.fromMe ? '' : (chatStore.phonebookName(row.sender) || ''),
         };

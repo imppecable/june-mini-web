@@ -205,3 +205,58 @@ export function renderComposerPreview(previewEl, text) {
   previewEl.appendChild(frag);
   return true;
 }
+
+const MEDIA_PREFIX_RULES = [
+  { re: /^①\s*(Opened|Photo|Video|Voice message|View once)(?::\s*)?/u, kind: 'viewonce', fallback: 'View once' },
+  { re: /^◎\s*/u, kind: 'statusMention', fallback: '@ Status mention' },
+  { re: /^📞\s*/u, kind: 'call', fallback: 'Voice call' },
+  { re: /^🖼️\s*(Photo|Album)(?::\s*)?/u, kind: 'image', fallback: 'Photo' },
+  { re: /^🎬\s*(Video note|Video)(?::\s*)?/u, kind: 'video', fallback: 'Video' },
+  { re: /^🎵\s*(Voice message|Audio)(?::\s*)?/u, kind: 'audio', fallback: 'Audio' },
+  { re: /^🩹\s*(Sticker(?:\s+pack)?)(?::\s*)?/u, kind: 'sticker', fallback: 'Sticker' },
+  { re: /^📄\s*Document(?::\s*)?/u, kind: 'document', fallback: 'Document' },
+  { re: /^📍\s*(Live location|Location)(?::\s*)?/u, kind: 'location', fallback: 'Location' },
+  { re: /^👤\s*(Contacts|Contact)(?::\s*)?/u, kind: 'contact', fallback: 'Contact' },
+  { re: /^📊\s*(Poll vote|Poll)(?::\s*)?/u, kind: 'poll', fallback: 'Poll' },
+];
+
+const MEDIA_KIND_TO_ICON = {
+  viewonce: 'viewOnce',
+  statusMention: 'mediaStatus',
+  call: 'mediaCall',
+  image: 'mediaPhoto',
+  video: 'mediaVideo',
+  audio: 'mediaVoice',
+  ptt: 'mediaVoice',
+  sticker: 'mediaSticker',
+  document: 'mediaDoc',
+  location: 'mediaLocation',
+  contact: 'mediaContact',
+  poll: 'mediaPoll',
+};
+
+/**
+ * Strips legacy raw media emoji prefixes (`🩹 Sticker`, `🖼️ Photo`, etc.) and maps
+ * either the explicit `mediaKind` or detected prefix to a clean WhatsApp SVG icon name.
+ */
+export function parseMediaPreview(rawText, mediaKind = null) {
+  let text = String(rawText || '').replace(/\r?\n+/g, ' ').replace(/\s+/g, ' ').trim();
+  let kind = mediaKind || null;
+  if (text) {
+    for (const rule of MEDIA_PREFIX_RULES) {
+      const m = rule.re.exec(text);
+      if (m) {
+        if (!kind) kind = rule.kind;
+        const rest = text.slice(m[0].length).trim();
+        text = rest || (m[1] || rule.fallback);
+        break;
+      }
+    }
+  }
+  return {
+    kind,
+    icon: kind ? (MEDIA_KIND_TO_ICON[kind] || '') : '',
+    text,
+  };
+}
+

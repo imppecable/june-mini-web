@@ -3,7 +3,7 @@
 import { api, postJson } from './api.js';
 import { $, el, fmtTime, fmtLastSeen, fmtWaLastSeen, fmtDuration, fmtBytes, dayLabel, senderColor, createAvatar, toast, isInteractiveTarget } from './dom.js';
 import { iconHtml } from './icons.js';
-import { appendInlineFormatted, setFormattedSingleLine } from './format.js';
+import { appendInlineFormatted, setFormattedSingleLine, parseMediaPreview } from './format.js';
 import { state, MY_EDIT_MS, MY_DELETE_MS, MEDIA_LABELS, saveLocalSet } from './state.js';
 
 let callbacks = {
@@ -858,8 +858,17 @@ export function renderPinnedBanner() {
     senderEl.hidden = !senderLabel;
     if (senderEl.textContent !== senderLabel) senderEl.textContent = senderLabel;
   }
-  const bodyText = pm.text || 'Pinned message';
-  setFormattedSingleLine(txt, bodyText);
+  const parsed = parseMediaPreview(pm.text || 'Pinned message');
+  if (parsed.icon) {
+    txt.textContent = '';
+    const ico = el('span', 'quote-media-ico');
+    ico.innerHTML = iconHtml(parsed.icon);
+    const body = el('span');
+    setFormattedSingleLine(body, parsed.text || 'Pinned message');
+    txt.append(ico, body);
+  } else {
+    setFormattedSingleLine(txt, parsed.text || 'Pinned message');
+  }
 }
 
 export function renderJoinRequestsBanner() {
@@ -1294,28 +1303,16 @@ function buildMessageRow(m, cont) {
     const qNameLabel = m.quoted.statusReply ? `${baseQName} • Status` : baseQName;
     q.appendChild(el('div', 'quote-name', qNameLabel));
     const qText = el('div', 'quote-text');
-    if (m.quoted.viewOnce) {
-      const voIco = el('span', 'quote-vo-ico');
-      voIco.innerHTML = iconHtml('viewOnce');
-      qText.appendChild(voIco);
-    } else if (m.quoted.mediaKind === 'audio' && !m.quoted.text) {
-      const micIco = el('span', 'quote-media-ico');
-      micIco.innerHTML = iconHtml('mediaVoice');
-      qText.appendChild(micIco);
-    } else if (m.quoted.mediaKind === 'document' && !m.quoted.text) {
-      const docIco = el('span', 'quote-media-ico');
-      docIco.innerHTML = iconHtml('mediaDoc');
-      qText.appendChild(docIco);
-    } else if (m.quoted.mediaKind === 'image' && !m.quoted.text) {
-      const phIco = el('span', 'quote-media-ico');
-      phIco.innerHTML = iconHtml('mediaPhoto');
-      qText.appendChild(phIco);
-    } else if (m.quoted.mediaKind === 'video' && !m.quoted.text) {
-      const vdIco = el('span', 'quote-media-ico');
-      vdIco.innerHTML = iconHtml('mediaVideo');
-      qText.appendChild(vdIco);
+    const parsedQ = parseMediaPreview(m.quoted.text || '', m.quoted.viewOnce ? 'viewonce' : m.quoted.mediaKind);
+    const qIconName = m.quoted.viewOnce
+      ? 'viewOnce'
+      : ((!m.quoted.text || parsedQ.text !== String(m.quoted.text || '').trim()) ? parsedQ.icon : (m.quoted.mediaKind ? parsedQ.icon : ''));
+    if (qIconName) {
+      const ico = el('span', m.quoted.viewOnce ? 'quote-vo-ico' : 'quote-media-ico');
+      ico.innerHTML = iconHtml(qIconName);
+      qText.appendChild(ico);
     }
-    const qBodyText = m.quoted.text
+    const qBodyText = parsedQ.text
       || (m.quoted.mediaKind === 'audio' && m.quoted.mediaSeconds > 0 ? fmtDuration(m.quoted.mediaSeconds) : '')
       || (m.quoted.mediaKind === 'document' && m.quoted.mediaFileName ? m.quoted.mediaFileName : '')
       || MEDIA_LABELS[m.quoted.mediaKind]

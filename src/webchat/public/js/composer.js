@@ -2,7 +2,7 @@
 
 import { api, postJson } from './api.js';
 import { $, el, fmtDuration, fmtBytes, createAvatar, toast } from './dom.js';
-import { setFormattedSingleLine, renderComposerPreview } from './format.js';
+import { setFormattedSingleLine, renderComposerPreview, parseMediaPreview } from './format.js';
 import { iconHtml } from './icons.js';
 import { openChatCamera, openChatMediaPreview } from './modals.js';
 import { state, MEDIA_LABELS, isTouchDevice, getEnterIsSend } from './state.js';
@@ -135,10 +135,26 @@ function updateReplyBar() {
       ? 'You'
       : ((!state.currentIsGroup && state.currentName) || m.pushName || (m.sender || '').split('@')[0] || 'Contact');
     $('reply-name').textContent = labelName;
-    const voText = m.viewOnce
-      ? (m.viewOnce.opened ? '① Opened' : `① ${MEDIA_LABELS[m.viewOnce.kind] || 'View once'}`)
+    const voLabel = m.viewOnce
+      ? (m.viewOnce.opened ? 'Opened' : (MEDIA_LABELS[m.viewOnce.kind] || 'View once'))
       : '';
-    setFormattedSingleLine($('reply-text'), voText || m.text || (m.media ? MEDIA_LABELS[m.media.kind] || 'Media' : ''), m.mentionMap);
+    const parsedR = parseMediaPreview(
+      voLabel || m.text || (m.media ? MEDIA_LABELS[m.media.kind] || 'Media' : ''),
+      m.viewOnce ? 'viewonce' : (m.media?.kind || null)
+    );
+    const rtEl = $('reply-text');
+    if (rtEl) {
+      if (parsedR.icon) {
+        rtEl.textContent = '';
+        const ico = el('span', 'quote-media-ico');
+        ico.innerHTML = iconHtml(parsedR.icon);
+        const body = el('span');
+        setFormattedSingleLine(body, parsedR.text || 'Media', m.mentionMap);
+        rtEl.append(ico, body);
+      } else {
+        setFormattedSingleLine(rtEl, parsedR.text, m.mentionMap);
+      }
+    }
   } else {
     bar.hidden = true;
   }

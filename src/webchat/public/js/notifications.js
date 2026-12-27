@@ -4,6 +4,7 @@
 // - Respects per-category toggles (Messages, Groups, Status, Calls), reactions, tones, previews, muted/archived/hidden chats
 
 import { state, getNotifPrefs } from './state.js';
+import { parseMediaPreview } from './format.js';
 
 export const MESSAGE_TONES = [
   { id: 'default', label: 'Default' },
@@ -531,7 +532,8 @@ export function handleIncomingMessageNotification(notify) {
     const title = notify.name || String(notify.jid).split('@')[0];
     let body = notify.isReaction ? 'New reaction' : 'New message';
     if (prefs.preview) {
-      const text = String(notify.preview || '').trim() || body;
+      const cleaned = parseMediaPreview(notify.preview || '').text;
+      const text = cleaned || body;
       body = (isGroup && notify.sender) ? `${notify.sender}: ${text}` : text;
     }
     showSystemNotification({
