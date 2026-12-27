@@ -858,6 +858,67 @@ test('4. Persistent LID<->PN seeding, live incoming/outgoing call cards, no stal
         assert.equal(evRow?.event?.location, 'Victoria Island');
         assert.equal(conRow?.contacts?.[0]?.name, 'Efe');
         assert.equal(conRow?.contacts?.[0]?.phone, '2348011122233');
+
+        // 7. Delete for me (incoming & outgoing, removes from memory+SQLite & syncs chatModify deleteForMe)
+        //    AND Delete for everyone (outgoing, revokes via { delete: key } & marks deleted)
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [
+                {
+                    key: { id: 'M_DEL_IN', remoteJid: peerPn, fromMe: false },
+                    message: { conversation: 'Incoming to delete for me' },
+                    messageTimestamp: t7 + 20,
+                },
+                {
+                    key: { id: 'M_DEL_OUT_ME', remoteJid: peerPn, fromMe: true },
+                    message: { conversation: 'Test delete from me' },
+                    messageTimestamp: t7 + 21,
+                },
+                {
+                    key: { id: 'M_DEL_OUT_ALL', remoteJid: peerPn, fromMe: true },
+                    message: { conversation: 'Test delete for everyone' },
+                    messageTimestamp: t7 + 22,
+                },
+            ],
+        });
+
+        // 7a. Delete incoming message for me
+        const modBeforeDel = modCalls.length;
+        const delInRes = await reqJson(base, '/api/delete', {
+            method: 'POST',
+            cookie,
+            body: { jid: peerPn, msgId: 'M_DEL_IN', everyone: false },
+        });
+        assert.equal(delInRes.status, 200);
+        assert.equal(delInRes.json.mode, 'me');
+        assert.ok(modCalls.slice(modBeforeDel).some((c) => c.mod?.deleteForMe?.key?.id === 'M_DEL_IN'), 'deleteForMe synced via chatModify');
+
+        // 7b. Delete own message for me
+        const delOutMeRes = await reqJson(base, '/api/delete', {
+            method: 'POST',
+            cookie,
+            body: { jid: peerPn, msgId: 'M_DEL_OUT_ME', everyone: false },
+        });
+        assert.equal(delOutMeRes.status, 200);
+        assert.equal(delOutMeRes.json.mode, 'me');
+
+        // 7c. Delete own message for everyone
+        const sentBeforeRevoke = sock.sent.length;
+        const delOutAllRes = await reqJson(base, '/api/delete', {
+            method: 'POST',
+            cookie,
+            body: { jid: peerPn, msgId: 'M_DEL_OUT_ALL', everyone: true },
+        });
+        assert.equal(delOutAllRes.status, 200);
+        assert.equal(delOutAllRes.json.mode, 'everyone');
+        assert.equal(sock.sent[sentBeforeRevoke]?.content?.delete?.id, 'M_DEL_OUT_ALL', 'sent protocol revoke for everyone');
+
+        const msgsAfterDel = await reqJson(base, `/api/messages?jid=${encodeURIComponent(peerPn)}`, { cookie });
+        const afterList = msgsAfterDel.json.messages || [];
+        assert.equal(afterList.some((m) => m.id === 'M_DEL_IN'), false, 'incoming deleted-for-me removed completely');
+        assert.equal(afterList.some((m) => m.id === 'M_DEL_OUT_ME'), false, 'outgoing deleted-for-me removed completely');
+        const revokedRow = afterList.find((m) => m.id === 'M_DEL_OUT_ALL');
+        assert.equal(revokedRow?.deleted, true, 'deleted-for-everyone shows deleted stub');
     } finally {
         await srv.stop();
         fs.rmSync(tmpDir, { recursive: true, force: true });

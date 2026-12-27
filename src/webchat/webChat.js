@@ -5420,13 +5420,39 @@ function attachChatUI(app, deps) {
         }
     });
 
-    // Delete for everyone (WhatsApp: own messages within ~48 h).
+    // Delete message: supports BOTH "Delete for everyone" (`everyone: true`, own messages
+    // within 48h) AND "Delete for me" (`everyone: false`, works on ANY message — incoming,
+    // outgoing, older than 48h, history, or already-deleted stub — and syncs via WhatsApp
+    // app-state `chatModify({ deleteForMe })`).
     app.post('/api/delete', requireAuth, jsonParser, async (req, res) => {
         try {
-            const { jid, msgId } = req.body || {};
+            const { jid, msgId, everyone } = req.body || {};
             if (typeof jid !== 'string' || !JID_RE.test(jid)) return res.status(400).json({ ok: false, error: 'invalid jid' });
             if (typeof msgId !== 'string' || !MSG_ID_RE.test(msgId)) return res.status(400).json({ ok: false, error: 'invalid msgId' });
+            const forEveryone = everyone !== false;
             const found = findStored(jid, msgId);
+
+            if (!forEveryone) {
+                const sock = getSock();
+                const targetJid = found?.msg?.key?.remoteJid || jid;
+                if (sock && typeof sock.chatModify === 'function' && found?.msg?.key) {
+                    const tsSec = Math.floor((msgTs(found.msg) || Date.now()) / 1000);
+                    try {
+                        await sock.chatModify({
+                            deleteForMe: {
+                                deleteMedia: true,
+                                key: found.msg.key,
+                                timestamp: tsSec,
+                            },
+                        }, targetJid);
+                    } catch (_) {
+                        // Still remove locally even if WhatsApp app-state sync fails for an old/stub msg.
+                    }
+                }
+                removeDeletedForMe(targetJid, msgId, [jid, found?.chat]);
+                return res.json({ ok: true, mode: 'me' });
+            }
+
             if (!found) return res.status(404).json({ ok: false, error: 'message not in recent store' });
             const hours = (Date.now() - msgTs(found.msg)) / 3600000;
             if (found.msg.key.fromMe && hours > 48) {
@@ -5436,7 +5462,10 @@ function attachChatUI(app, deps) {
             if (!sock) return res.status(503).json({ ok: false, error: 'bot is not connected' });
             await sock.sendMessage(found.msg.key.remoteJid, { delete: found.msg.key });
             markDeletedEverywhere(found.msg.key);
-            res.json({ ok: true });
+            const canon = canonicalChat(found.msg.key.remoteJid || jid);
+            emitEvent('message', { jid: canon });
+            emitEvent('chats', {});
+            res.json({ ok: true, mode: 'everyone' });
         } catch (e) {
             res.status(500).json({ ok: false, error: e.message });
         }
@@ -7898,6 +7927,25 @@ function attachChatUI(app, deps) {
         chatStore.markIndexDeleted(chat, String(key.id));
     }
 
+    function removeDeletedForMe(jid, msgId, extraJids = []) {
+        const id = String(msgId || '');
+        if (!id) return;
+        const addrs = addressesOf(jid, ...(Array.isArray(extraJids) ? extraJids : []));
+        if (store?.messages instanceof Map) {
+            for (const a of addrs) {
+                store.messages.get(a)?.delete?.(id);
+            }
+            // Fallback scan in case message lived under an alternate LID/PN key.
+            for (const byId of store.messages.values()) {
+                if (byId?.has?.(id)) byId.delete(id);
+            }
+        }
+        const canon = canonicalChat(jid);
+        chatStore.deleteMessageForMe?.(canon, id, addrs);
+        if (canon) emitEvent('message', { jid: canon });
+        emitEvent('chats', {});
+    }
+
     // Every address a chat can be keyed under (LID and phone number). Protocol keys
     // do not always use the address the message was stored under.
     function addressesOf(...jids) {
@@ -8025,7 +8073,9 @@ function attachChatUI(app, deps) {
     function handleMessagesDelete(payload) {
         try {
             if (payload && Array.isArray(payload.keys)) {
-                for (const k of payload.keys) markDeletedEverywhere(k);
+                for (const k of payload.keys) {
+                    if (k?.id && k?.remoteJid) removeDeletedForMe(k.remoteJid, k.id);
+                }
             }
         } catch (_) {}
     }

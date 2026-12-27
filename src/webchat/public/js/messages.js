@@ -135,6 +135,7 @@ export function initMessages(cbs) {
   bindJoinRequestsModal();
   bindPinnedBanner();
   bindSelectBar();
+  bindDeleteModal();
   bindReactionsModal();
   bindGlobalDismiss();
 }
@@ -233,27 +234,120 @@ function bindSelectBar() {
     if (first) callbacks.onForward(first);
   });
 
-  $('select-del')?.addEventListener('click', async () => {
+  $('select-del')?.addEventListener('click', () => {
     const ids = [...state.selectedMsgIds];
     if (!ids.length || !state.currentJid) return;
-    if (!confirm(`Delete ${ids.length} selected message${ids.length === 1 ? '' : 's'}?`)) return;
-    let ok = 0;
-    for (const id of ids) {
-      const m = findCurrentMsgById(id);
-      const canEvery = !!(m?.fromMe && (Date.now() - (m.ts || 0)) < MY_DELETE_MS);
-      try {
-        await postJson('/api/delete', { jid: state.currentJid, msgId: id, everyone: canEvery });
-        ok++;
-      } catch (_) {}
-    }
-    setSelectMode(false);
-    if (ok) {
-      toast(`Deleted ${ok} message${ok === 1 ? '' : 's'}`);
-      loadMessages(true);
-    } else {
-      toast('Could not delete selected messages');
-    }
+    const items = ids.map((id) => findCurrentMsgById(id) || { id });
+    openDeleteModal(items, () => setSelectMode(false));
   });
+}
+
+let pendingDeleteItems = [];
+let pendingDeleteAfter = null;
+
+function closeDeleteModal() {
+  const modal = $('delete-msg-modal');
+  if (modal) modal.hidden = true;
+  pendingDeleteItems = [];
+  pendingDeleteAfter = null;
+}
+
+function canDeleteMsgForEveryone(m) {
+  return !!(
+    m &&
+    m.id &&
+    m.fromMe &&
+    !m.deleted &&
+    !m.pending &&
+    (!m.ts || (Date.now() - m.ts < MY_DELETE_MS))
+  );
+}
+
+function openDeleteModal(items, onDone = null) {
+  const list = (Array.isArray(items) ? items : [items]).filter((x) => x && x.id);
+  if (!list.length || !state.currentJid) return;
+  pendingDeleteItems = list;
+  pendingDeleteAfter = typeof onDone === 'function' ? onDone : null;
+
+  const modal = $('delete-msg-modal');
+  const titleEl = $('del-modal-title');
+  const subEl = $('del-modal-sub');
+  const everyoneBtn = $('del-for-everyone');
+  const meBtn = $('del-for-me');
+  if (!modal) return;
+
+  const count = list.length;
+  const allEveryone = list.every(canDeleteMsgForEveryone);
+  if (titleEl) titleEl.textContent = count === 1 ? 'Delete message?' : `Delete ${count} messages?`;
+  if (everyoneBtn) {
+    everyoneBtn.hidden = !allEveryone;
+    everyoneBtn.disabled = false;
+  }
+  if (meBtn) meBtn.disabled = false;
+  if (subEl) {
+    subEl.textContent = allEveryone
+      ? 'You can delete this for everyone in the chat or just for yourself.'
+      : 'This will remove it from your chat only.';
+  }
+  modal.hidden = false;
+}
+
+async function runDeleteSelection(everyone) {
+  const jid = state.currentJid;
+  const items = pendingDeleteItems.slice();
+  const after = pendingDeleteAfter;
+  if (!jid || !items.length) {
+    closeDeleteModal();
+    return;
+  }
+  const everyoneBtn = $('del-for-everyone');
+  const meBtn = $('del-for-me');
+  if (everyoneBtn) everyoneBtn.disabled = true;
+  if (meBtn) meBtn.disabled = true;
+
+  let ok = 0;
+  let lastErr = '';
+  const removedIds = new Set();
+  for (const m of items) {
+    try {
+      await postJson('/api/delete', { jid, msgId: m.id, everyone: !!everyone });
+      ok++;
+      if (!everyone) removedIds.add(String(m.id));
+    } catch (err) {
+      lastErr = err?.message || 'Delete failed';
+    }
+  }
+  closeDeleteModal();
+  if (after) after();
+
+  if (removedIds.size && state.currentJid === jid) {
+    state.memory = state.memory.filter((x) => !removedIds.has(String(x.id)));
+    state.history = state.history.filter((x) => !removedIds.has(String(x.id)));
+    lastMemorySig = '';
+    setThreadCache(jid, state.memory, state.hasMore);
+    renderMessages({ stick: false, force: true });
+  }
+  if (ok) {
+    toast(
+      everyone
+        ? (ok === 1 ? 'Deleted for everyone' : `Deleted ${ok} messages for everyone`)
+        : (ok === 1 ? 'Deleted for you' : `Deleted ${ok} messages for you`)
+    );
+    loadMessages(true);
+  } else {
+    toast(lastErr || 'Could not delete message');
+  }
+}
+
+function bindDeleteModal() {
+  const modal = $('delete-msg-modal');
+  if (!modal) return;
+  $('del-cancel')?.addEventListener('click', closeDeleteModal);
+  modal.addEventListener('click', (ev) => {
+    if (ev.target === modal) closeDeleteModal();
+  });
+  $('del-for-everyone')?.addEventListener('click', () => runDeleteSelection(true));
+  $('del-for-me')?.addEventListener('click', () => runDeleteSelection(false));
 }
 
 export function resetThreadDom() {
@@ -2324,10 +2418,65 @@ export function closeMenus() {
 function openMessageContext(m, bubble) {
   closeMenus();
   const rect = bubble.getBoundingClientRect();
+  const rxBar = $('rx-bar');
+  const menu = $('msg-menu');
+  const showRx = !!(rxBar && !m.deleted && (!state.readOnly || state.currentIsChannel) && !state.currentBlocked && state.connected);
+
+  const positionMenus = () => {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const PAD = 8;
+    const GAP = 8;
+
+    menu.style.maxHeight = '';
+    const mw = menu.offsetWidth || 200;
+    const mh = menu.offsetHeight || 220;
+    const rw = showRx ? (rxBar.offsetWidth || 260) : 0;
+    const rh = showRx ? (rxBar.offsetHeight || 48) : 0;
+
+    const menuLeft = Math.max(PAD, Math.min(vw - mw - PAD, m.fromMe ? rect.right - mw : rect.left));
+    const rxLeft = Math.max(PAD, Math.min(vw - rw - PAD, rect.left + (rect.width - rw) / 2));
+
+    let menuTop;
+    let rxTop = PAD;
+
+    if (rect.bottom + mh + 12 <= vh) {
+      // Room below the bubble: reactions sit above the bubble, menu opens below it.
+      menuTop = rect.bottom + 6;
+      if (showRx) {
+        rxTop = Math.max(PAD, rect.top - rh - GAP);
+        if (rxTop + rh + 6 > menuTop) {
+          menuTop = Math.min(vh - mh - PAD, rxTop + rh + 6);
+        }
+      }
+    } else if (showRx) {
+      // Near bottom of screen: reactions sit just above the bubble, menu stacks cleanly ABOVE reactions
+      // so the reaction bar NEVER overlaps the bottom Delete button!
+      rxTop = Math.max(PAD, Math.min(vh - rh - PAD, rect.top - rh - GAP));
+      menuTop = rxTop - mh - GAP;
+      if (menuTop < PAD) {
+        // Very tall bubble (e.g., full-screen photo/video): pin reactions at top, menu below reactions.
+        rxTop = PAD;
+        menuTop = rxTop + rh + GAP;
+        const avail = Math.max(120, vh - menuTop - PAD);
+        if (mh > avail) menu.style.maxHeight = avail + 'px';
+      }
+    } else {
+      menuTop = Math.max(PAD, rect.top - mh - GAP);
+      const avail = Math.max(120, vh - menuTop - PAD);
+      if (mh > avail) menu.style.maxHeight = avail + 'px';
+    }
+
+    if (showRx) {
+      rxBar.style.left = rxLeft + 'px';
+      rxBar.style.top = rxTop + 'px';
+    }
+    menu.style.left = menuLeft + 'px';
+    menu.style.top = menuTop + 'px';
+  };
 
   // 1. Reaction pill bar (if message is active & not deleted; also allowed on Channels!)
-  if (!m.deleted && (!state.readOnly || state.currentIsChannel) && !state.currentBlocked && state.connected) {
-    const rxBar = $('rx-bar');
+  if (showRx) {
     rxBar.textContent = '';
     const fill = (emojis, expanded) => {
       rxBar.textContent = '';
@@ -2355,21 +2504,16 @@ function openMessageContext(m, bubble) {
         more.addEventListener('click', (ev) => {
           ev.stopPropagation();
           fill([...QUICK_REACTIONS, ...EXTRA_REACTIONS], true);
+          positionMenus();
         });
         rxBar.appendChild(more);
       }
     };
     fill(QUICK_REACTIONS, false);
     rxBar.hidden = false;
-    const rw = rxBar.offsetWidth || 260;
-    const left = Math.max(8, Math.min(window.innerWidth - rw - 8, rect.left + (rect.width - rw) / 2));
-    const top = Math.max(12, rect.top - 52);
-    rxBar.style.left = left + 'px';
-    rxBar.style.top = top + 'px';
   }
 
   // 2. Context action menu
-  const menu = $('msg-menu');
   menu.textContent = '';
   const addItem = (ico, label, fn, danger = false) => {
     const btn = el('button', danger ? 'danger' : '');
@@ -2412,24 +2556,14 @@ function openMessageContext(m, bubble) {
     });
   }
   addItem('info', 'Message info', () => callbacks.onInfo(m));
-  const canDelete = m.fromMe && !m.deleted && !m.history && m.ts && (Date.now() - m.ts < MY_DELETE_MS);
-  if (canDelete) {
-    addItem('trash', 'Delete for everyone', async () => {
-      try {
-        await postJson('/api/delete', { jid: state.currentJid, msgId: m.id });
-        toast('Message deleted');
-        loadMessages(true);
-      } catch (err) { toast(err.message || 'Delete failed'); }
-    }, true);
+  // ALWAYS show Delete on every message (incoming, outgoing, old, history, or deleted stub):
+  // opens WhatsApp-style modal with "Delete for everyone" (when eligible) + "Delete for me".
+  if (m.id && !m.pending) {
+    addItem('trash', 'Delete', () => openDeleteModal([m]), true);
   }
 
   menu.hidden = false;
-  const mw = menu.offsetWidth || 200;
-  const mh = menu.offsetHeight || 220;
-  const left = Math.max(8, Math.min(window.innerWidth - mw - 8, m.fromMe ? rect.right - mw : rect.left));
-  const top = rect.bottom + mh + 12 < window.innerHeight ? rect.bottom + 6 : Math.max(66, rect.top - mh - 6);
-  menu.style.left = left + 'px';
-  menu.style.top = top + 'px';
+  positionMenus();
 }
 
 function bindGlobalDismiss() {
@@ -2439,6 +2573,7 @@ function bindGlobalDismiss() {
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
       closeMenus();
+      closeDeleteModal();
       closeLightbox();
     }
   });

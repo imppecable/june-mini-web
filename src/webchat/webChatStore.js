@@ -613,6 +613,22 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         try { markDeletedStmt.run(chatJid, String(msgId)); } catch (_) {}
     }
 
+    function deleteMessageForMe(chatJid, msgId, relatedJids = []) {
+        const id = String(msgId || '');
+        if (!id) return;
+        const jids = new Set([String(chatJid || ''), ...(Array.isArray(relatedJids) ? relatedJids : [])].filter(Boolean));
+        const delMsg = db.prepare('DELETE FROM webchat_messages WHERE chat_jid = ? AND msg_id = ?');
+        const delRaw = db.prepare('DELETE FROM webchat_raw WHERE chat_jid = ? AND msg_id = ?');
+        const delMeta = db.prepare('DELETE FROM webchat_meta WHERE chat_jid = ? AND msg_id = ?');
+        const delPin = db.prepare('DELETE FROM webchat_pinned_msgs WHERE chat_jid = ? AND msg_id = ?');
+        for (const j of jids) {
+            try { delMsg.run(j, id); } catch (_) {}
+            try { delRaw.run(j, id); } catch (_) {}
+            try { delMeta.run(j, id); } catch (_) {}
+            try { delPin.run(j, id); } catch (_) {}
+        }
+    }
+
     // Saved contact name from WhatsApp's address book (contacts.upsert / contacts.update).
     function setContactName(jid, name) {
         const num = digits(jid);
@@ -1650,6 +1666,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         getBestStatusesByMsgIds,
         updateIndexText,
         markIndexDeleted,
+        deleteMessageForMe,
         setRead,
         getRead,
         setArchived,

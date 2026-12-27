@@ -347,6 +347,19 @@
 <div id="rx-bar" class="rx-bar" hidden></div>
 <div id="msg-menu" class="msg-menu" hidden></div>
 
+<!-- WhatsApp-style Delete Message Modal (Delete for everyone / Delete for me) -->
+<div id="delete-msg-modal" class="modal" hidden>
+  <div class="modal-card del-card" role="dialog" aria-modal="true" aria-labelledby="del-modal-title">
+    <h3 id="del-modal-title" class="del-title">Delete message?</h3>
+    <p id="del-modal-sub" class="del-sub"></p>
+    <div class="del-actions">
+      <button id="del-for-everyone" class="del-btn del-btn-danger" type="button" hidden>Delete for everyone</button>
+      <button id="del-for-me" class="del-btn del-btn-outline" type="button">Delete for me</button>
+      <button id="del-cancel" class="del-btn del-btn-ghost" type="button">Cancel</button>
+    </div>
+  </div>
+</div>
+
 <!-- Media Lightbox -->
 <div id="lightbox" class="lightbox" hidden>
   <div class="lb-top">
