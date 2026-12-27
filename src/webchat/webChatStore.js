@@ -1872,6 +1872,17 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         } catch (_) {}
     }
 
+    function deleteChannel(jid) {
+        if (!jid) return;
+        const clean = String(jid);
+        purgeChat(clean);
+        try { db.prepare('DELETE FROM webchat_channels WHERE chat_jid = ?').run(clean); } catch (_) {}
+        try { db.prepare('DELETE FROM webchat_flags WHERE chat_jid = ?').run(clean); } catch (_) {}
+        try {
+            db.prepare("DELETE FROM webchat_messages WHERE chat_jid = 'channel_status@broadcast' AND sender = ?").run(clean);
+        } catch (_) {}
+    }
+
     function listChannelMetas() {
         try {
             return db.prepare(
@@ -2161,6 +2172,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         getChannelMeta,
         setChannelMeta,
         setChannelUnread,
+        deleteChannel,
         listChannelMetas,
         upsertMetaAiThread,
         listMetaAiThreads,

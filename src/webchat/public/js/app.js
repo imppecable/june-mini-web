@@ -536,6 +536,7 @@ initChatInfo({
   onJumpToMessage: jumpToMessage,
   onOpenLightbox: openLightbox,
   onChatsChanged: () => loadChats(true),
+  onUpdatesChanged: () => loadUpdates(true),
   onMessagesChanged: () => loadMessages(true),
 });
 

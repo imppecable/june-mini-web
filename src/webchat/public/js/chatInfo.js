@@ -125,6 +125,22 @@ async function exitGroup(jid, name) {
   }
 }
 
+async function unfollowChannel(jid, name) {
+  if (!confirm(`Unfollow "${name || 'this channel'}"? You will no longer receive updates from this channel.`)) {
+    return;
+  }
+  try {
+    await postJson('/api/channel/unfollow', { jid });
+    toast('Unfollowed channel');
+    closeChatInfo();
+    callbacks.onCloseChat?.();
+    callbacks.onChatsChanged?.();
+    callbacks.onUpdatesChanged?.();
+  } catch (err) {
+    toast(err?.message || 'Could not unfollow channel');
+  }
+}
+
 export function openChatHeadMenu() {
   if (!state.currentJid) return;
   const menu = $('chat-head-menu');
@@ -180,7 +196,9 @@ export function openChatHeadMenu() {
   }
   if (isGroup) {
     items.push({ label: 'Exit group', icon: 'exitGroup', danger: true, fn: () => exitGroup(jid, name) });
-  } else if (!isChannel) {
+  } else if (isChannel) {
+    items.push({ label: 'Unfollow', icon: 'exitGroup', danger: true, fn: () => unfollowChannel(jid, name) });
+  } else {
     items.push({
       label: isBlocked ? `Unblock ${name}` : `Block ${name}`,
       icon: 'block',
@@ -879,7 +897,14 @@ function renderInfoBody() {
       danger: true,
       onClick: () => exitGroup(d.jid, d.name),
     }));
-  } else if (!d.isChannel) {
+  } else if (d.isChannel) {
+    actSec.appendChild(makeInfoRow({
+      icon: 'exitGroup',
+      label: 'Unfollow channel',
+      danger: true,
+      onClick: () => unfollowChannel(d.jid, d.name),
+    }));
+  } else {
     actSec.appendChild(makeInfoRow({
       icon: 'block',
       label: d.blocked ? `Unblock ${d.name}` : `Block ${d.name}`,

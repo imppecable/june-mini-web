@@ -2654,7 +2654,10 @@ function attachChatUI(app, deps) {
                 const isGroup = Boolean(groupJid);
 
                 let outgoing = false;
-                if (typeof rec.isIncoming === 'boolean') {
+                const hasOwnIsIncoming = Object.prototype.hasOwnProperty.call(rec, 'isIncoming') && typeof rec.isIncoming === 'boolean';
+                if (rec.callCreatorJid && isOwnCallJid(rec.callCreatorJid)) {
+                    outgoing = true;
+                } else if (hasOwnIsIncoming) {
                     outgoing = !rec.isIncoming;
                 } else if (rec.callCreatorJid) {
                     outgoing = isOwnCallJid(rec.callCreatorJid);
@@ -2793,6 +2796,36 @@ function attachChatUI(app, deps) {
             _fallbackTs: value.timestamp || 0,
             _indexPeerJids: indexPeerJids,
         };
+    }
+
+    async function handleCallLogSync(ev) {
+        try {
+            const rawRec = ev?.record;
+            if (!rawRec) return 0;
+            const idx = Array.isArray(ev?.index) ? ev.index : [];
+            const idxStrings = idx.slice(1).map((x) => (x != null ? String(x).trim() : '')).filter(Boolean);
+            const indexPeerJids = idxStrings.filter((s) => s.includes('@'));
+            const fallbackCallId = !rawRec.callId
+                ? (idxStrings.find((s) => !s.includes('@') && s.length >= 6) || String(ev?.id || '').trim())
+                : '';
+            const rec = {
+                ...rawRec,
+                callId: rawRec.callId || fallbackCallId || '',
+                _fallbackTs: ev?.timestamp || 0,
+                _indexPeerJids: indexPeerJids,
+            };
+            const sock = getSock();
+            const unmappedLids = collectUnmappedCallLids([rec]).slice(0, 10);
+            if (unmappedLids.length && sock?.signalRepository?.lidMapping) {
+                await Promise.race([
+                    Promise.allSettled(unmappedLids.map((lid) => getJidMap().enrich(lid, sock))),
+                    new Promise((r) => setTimeout(r, 1500)),
+                ]);
+            }
+            return handleHistoryCalls([rec], { live: true });
+        } catch (_) {
+            return 0;
+        }
     }
 
     function collectUnmappedCallLids(records) {
@@ -9510,6 +9543,19 @@ function attachChatUI(app, deps) {
                 : (dur > 0 ? Date.now() + dur * 1000 : null);
             const sock = getSock();
             if (!sock) return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            if (canon.endsWith('@newsletter')) {
+                if (muteEndMs) {
+                    if (typeof sock.newsletterMute === 'function') {
+                        await withTimeout(sock.newsletterMute(canon), 12000);
+                    }
+                } else if (typeof sock.newsletterUnmute === 'function') {
+                    await withTimeout(sock.newsletterUnmute(canon), 12000);
+                }
+                chatStore.setChatMute?.(canon, muteEndMs || 0);
+                emitEvent('chats', { jid: canon, action: muteEndMs ? 'mute' : 'unmute' });
+                emitEvent('updates', { jid: canon, action: muteEndMs ? 'mute' : 'unmute' });
+                return res.json({ ok: true, jid: canon, muted: !!muteEndMs, muteEnd: muteEndMs || 0 });
+            }
             if (typeof sock.chatModify !== 'function') {
                 return res.status(501).json({ ok: false, error: 'muting chats is not supported by this bot version' });
             }
@@ -9594,6 +9640,45 @@ function attachChatUI(app, deps) {
             emitEvent('message', { jid });
             emitEvent('chats', { jid });
             res.json({ ok: true, result });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e?.message || String(e) });
+        }
+    });
+
+    // Unfollow (leave) a WhatsApp Channel (@newsletter).
+    app.post('/api/channel/unfollow', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { jid } = req.body || {};
+            if (typeof jid !== 'string' || !JID_RE.test(jid) || !jid.endsWith('@newsletter')) {
+                return res.status(400).json({ ok: false, error: 'invalid channel jid' });
+            }
+            const sock = getSock();
+            if (!sock) return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            if (typeof sock.newsletterUnfollow === 'function') {
+                await withTimeout(sock.newsletterUnfollow(jid), 15000);
+            } else if (typeof sock.query === 'function') {
+                const tag = typeof sock.generateMessageTag === 'function' ? sock.generateMessageTag() : `ch_unfollow_${Date.now()}`;
+                await withTimeout(sock.query({
+                    tag: 'iq',
+                    attrs: { id: tag, type: 'get', to: 's.whatsapp.net', xmlns: 'w:mex' },
+                    content: [{
+                        tag: 'query',
+                        attrs: { query_id: '9767147403369991' },
+                        content: Buffer.from(JSON.stringify({ variables: { newsletter_id: jid } }), 'utf8'),
+                    }],
+                }), 15000);
+            } else {
+                return res.status(501).json({ ok: false, error: 'unfollowing channels is not supported by this bot version' });
+            }
+            channelMeta.delete(jid);
+            channelMetaInFlight.delete(jid);
+            channelNames.delete(jid);
+            store?.messages?.delete?.(jid);
+            chatStore.deleteChannel?.(jid);
+            subscribedChannelsSyncedAt = 0;
+            emitEvent('updates', { jid, action: 'unfollow' });
+            emitEvent('chats', { jid, action: 'unfollow' });
+            res.json({ ok: true, jid });
         } catch (e) {
             res.status(500).json({ ok: false, error: e?.message || String(e) });
         }
@@ -11567,6 +11652,7 @@ function attachChatUI(app, deps) {
         handleHistorySync,
         handleHistoryStatuses,
         handleHistoryCalls,
+        handleCallLogSync,
         handleSyncAction,
         handleHistoryStatus,
         handleMemberTagUpdate,

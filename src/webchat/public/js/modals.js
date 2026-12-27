@@ -2,7 +2,7 @@
 
 import { api, postJson } from './api.js';
 import { $, el, fmtTime, fmtLastSeen, createAvatar, toast } from './dom.js';
-import { ICONS } from './icons.js';
+import { ICONS, iconHtml } from './icons.js';
 import { state, MEDIA_LABELS, isTouchDevice } from './state.js';
 
 let callbacks = {

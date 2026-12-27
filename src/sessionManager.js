@@ -648,6 +648,16 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             }
         });
 
+        sock.ev.on('call-log.sync', (ev) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleCallLogSync?.(ev); } catch (_) {}
+        });
+
+        sock.ev.on('status-mute.update', (ev) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleUserStatusMute?.(ev); } catch (_) {}
+        });
+
         sock.ev.on('newsletter.reaction', (ev) => {
             if (!isCurrent()) return;
             try { sess.webChatHandle?.handleNewsletterReaction?.(ev); } catch (_) {}

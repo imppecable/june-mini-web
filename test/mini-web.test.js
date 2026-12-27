@@ -5158,6 +5158,133 @@ test('24. Channel (@newsletter) read/view/unread parity: HistorySync unreadCount
     }
 });
 
+test('25. Channel Unfollow (/api/channel/unfollow), Channel Mute via newsletterMute, Status Viewer iconHtml import & native call-log.sync / status-mute.update', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-ch-unfollow-'));
+    const mock = createMockSocketFactory();
+    const phone = '2348158109977';
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        socketFactory: mock.factory,
+        silent: true,
+        bootSaved: false,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        const pairRes = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'chan-unfollow-pass-123' },
+        });
+        assert.equal(pairRes.status, 200);
+        const cookie = pairRes.cookie;
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock);
+        sock.user = { id: `${phone}:5@s.whatsapp.net`, lid: '111222333444@lid', name: 'Owner' };
+        sock.authState.creds.me = sock.user;
+        sock.authState.creds.registered = true;
+
+        const unfollowed = [];
+        const mutedChannels = [];
+        const unmutedChannels = [];
+        sock.newsletterUnfollow = async (jid) => { unfollowed.push(jid); return { ok: true }; };
+        sock.newsletterMute = async (jid) => { mutedChannels.push(jid); return { ok: true }; };
+        sock.newsletterUnmute = async (jid) => { unmutedChannels.push(jid); return { ok: true }; };
+
+        sock.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 60));
+
+        // 1) Status Viewer asset sanity: modals.js imports iconHtml and chatInfo.js includes Unfollow
+        const modalsRes = await fetch(`${base}/webchat-assets/js/modals.js`);
+        assert.equal(modalsRes.status, 200);
+        const modalsText = await modalsRes.text();
+        assert.match(modalsText, /import\s*\{[^}]*\biconHtml\b[^}]*\}\s*from\s*['"]\.\/icons\.js(?:\?[^'"]+)?['"]/, 'modals.js imports iconHtml so Status Viewer never throws ReferenceError');
+        const chatInfoText = await (await fetch(`${base}/webchat-assets/js/chatInfo.js`)).text();
+        assert.ok(chatInfoText.includes('/api/channel/unfollow'), 'chatInfo.js wires /api/channel/unfollow');
+
+        // 2) Seed a channel + post + channel status, test mute/unmute & unfollow
+        const CH_TEST = '120363999000111222@newsletter';
+        const nowSec = Math.floor(Date.now() / 1000);
+        sock.ev.emit('messaging-history.set', {
+            chats: [{ id: CH_TEST, name: 'Test 400', unreadCount: 1, conversationTimestamp: nowSec }],
+            contacts: [],
+            messages: [{
+                key: { remoteJid: CH_TEST, fromMe: false, id: 'T400_1', server_id: '400' },
+                message: { conversation: 'Test post' },
+                messageTimestamp: nowSec,
+            }],
+            isLatest: true,
+        });
+        await new Promise((r) => setTimeout(r, 50));
+
+        const updBefore = await reqJson(base, '/api/updates', { cookie });
+        assert.ok(updBefore.json.channels.some((c) => c.jid === CH_TEST), 'Test 400 present before unfollow');
+
+        // Channel mute / unmute must call newsletterMute / newsletterUnmute (not chatModify)
+        const muteRes = await reqJson(base, '/api/chat/mute', { method: 'POST', cookie, body: { jid: CH_TEST, durationSec: -1 } });
+        assert.equal(muteRes.status, 200);
+        assert.deepEqual(mutedChannels, [CH_TEST]);
+        const unmuteRes = await reqJson(base, '/api/chat/mute', { method: 'POST', cookie, body: { jid: CH_TEST, durationSec: 0 } });
+        assert.equal(unmuteRes.status, 200);
+        assert.deepEqual(unmutedChannels, [CH_TEST]);
+
+        // Unfollow rejects non-newsletter JIDs
+        const badUnfollow = await reqJson(base, '/api/channel/unfollow', { method: 'POST', cookie, body: { jid: '2348011112222@s.whatsapp.net' } });
+        assert.equal(badUnfollow.status, 400);
+
+        // Unfollow calls sock.newsletterUnfollow and removes channel from /api/updates
+        const unfRes = await reqJson(base, '/api/channel/unfollow', { method: 'POST', cookie, body: { jid: CH_TEST } });
+        assert.equal(unfRes.status, 200);
+        assert.deepEqual(unfollowed, [CH_TEST]);
+        const updAfter = await reqJson(base, '/api/updates', { cookie });
+        assert.equal(updAfter.json.channels.some((c) => c.jid === CH_TEST), false, 'Test 400 removed from /api/updates after unfollow');
+
+        // 3) Native JuneX-baileys call-log.sync & status-mute.update events work directly
+        const PEER = '2349127747465@s.whatsapp.net';
+        sock.ev.emit('call-log.sync', {
+            id: 'CALL_NATIVE_29S',
+            timestamp: nowSec * 1000,
+            index: ['call_log', `${phone}@s.whatsapp.net`, 'CALL_NATIVE_29S', '1'],
+            record: {
+                callId: 'CALL_NATIVE_29S',
+                callCreatorJid: `${phone}@s.whatsapp.net`,
+                isIncoming: false,
+                isVideo: false,
+                callResult: 0,
+                duration: 29,
+                startTime: nowSec,
+                participants: [{ userJid: PEER, callResult: 0 }],
+            },
+        });
+        await new Promise((r) => setTimeout(r, 80));
+        const callsRes = await reqJson(base, '/api/calls', { cookie });
+        assert.equal(callsRes.status, 200);
+        const syncedCall = (callsRes.json.calls || []).find((c) => c.callId === 'CALL_NATIVE_29S' || c.id === 'CALL_NATIVE_29S');
+        assert.ok(syncedCall, 'Native call-log.sync recorded the call');
+        assert.equal(syncedCall.durationSecs, 29, 'Native call-log.sync preserved 29s duration');
+
+        // Native status-mute.update hides contact status updates
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { remoteJid: 'status@broadcast', participant: PEER, fromMe: false, id: 'ST_HIDE_1' },
+                message: { conversation: 'Status to hide' },
+                messageTimestamp: nowSec,
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 50));
+        sock.ev.emit('status-mute.update', { jid: PEER, muted: true, timestamp: nowSec * 1000 });
+        await new Promise((r) => setTimeout(r, 50));
+        const updMuted = await reqJson(base, '/api/updates', { cookie });
+        assert.ok((updMuted.json.hiddenStatuses || []).some((s) => s.sender === PEER), 'Native status-mute.update moved poster to hiddenStatuses[]');
+        assert.equal((updMuted.json.statuses || []).some((s) => s.sender === PEER), false, 'Native status-mute.update removed poster from visible statuses[]');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 
