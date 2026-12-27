@@ -824,10 +824,167 @@ function attachChatUI(app, deps) {
 
     /* ── message status (ticks), reactions, read receipts ───────────────── */
 
-    // Opening a chat marks its incoming messages read → the sender's app
-    // shows blue ticks. Keys are deduped for the lifetime of this session.
-    function markChatRead(jid, msgs) {
+    const channelViewedMarked = new Set(); // "jid|serverId"
+
+    function markNewsletterRead(rawJid, readTsMs, { emit = true } = {}) {
+        const jid = String(rawJid || '').trim();
+        if (!jid || !jid.endsWith('@newsletter')) return false;
+        const prevRead = chatStore.getRead(jid) || 0;
+        const tsNum = Number(readTsMs) || Date.now();
+        const nextTs = Math.max(prevRead, tsNum);
+        chatStore.setRead(jid, nextTs);
+        chatStore.setChannelUnread?.(jid, 0);
+        chatStore.setFlag(jid, 'manual_unread', false);
+        const cached = channelMeta.get(jid);
+        if (cached) cached.unreadCount = 0;
+        if (emit) emitEvent('updates', { channel: jid, action: 'read' });
+        return true;
+    }
+
+    function markNewsletterReadByIds(rawJid, msgIds = [], fallbackTs = 0) {
+        const jid = String(rawJid || '').trim();
+        if (!jid || !jid.endsWith('@newsletter')) return false;
+        const idSet = new Set((Array.isArray(msgIds) ? msgIds : [msgIds]).filter(Boolean).map(String));
+        let maxFoundTs = 0;
+        const memBucket = store?.messages?.get(jid);
+        if (memBucket && idSet.size) {
+            for (const [mid, m] of memBucket.entries()) {
+                const sid = String(m?.key?.server_id || (m?.newsletterServerId ? toLongNumber(m.newsletterServerId) : '') || '');
+                if (idSet.has(mid) || (sid && idSet.has(sid))) {
+                    const t = msgTs(m) || 0;
+                    if (t > maxFoundTs) maxFoundTs = t;
+                }
+            }
+        }
         try {
+            const rows = chatStore.pageBefore([jid], Number.MAX_SAFE_INTEGER, 80);
+            if (rows.length) {
+                const metas = chatStore.getMsgMetas(jid, rows.map((r) => r.id));
+                for (const r of rows) {
+                    const sid = String(metas.get(r.id)?.serverId || '');
+                    if (idSet.has(r.id) || (sid && idSet.has(sid))) {
+                        if ((r.ts || 0) > maxFoundTs) maxFoundTs = r.ts || 0;
+                    }
+                }
+                const newestRowTs = rows[rows.length - 1]?.ts || 0;
+                const fbTs = toTsMs(fallbackTs) || 0;
+                // When the phone sends read-self for a channel, WhatsApp marks up to the latest viewed post.
+                const targetTs = Math.max(maxFoundTs, fbTs || Date.now(), maxFoundTs > 0 ? maxFoundTs : newestRowTs);
+                return markNewsletterRead(jid, targetTs, { emit: true });
+            }
+        } catch (_) {}
+        return markNewsletterRead(jid, Math.max(maxFoundTs, toTsMs(fallbackTs) || Date.now()), { emit: true });
+    }
+
+    // Send WhatsApp's exact 2-step Channel read + view receipts:
+    //  1) <receipt to="@newsletter" type="read-self" id="..." t="..."> (clears unread badge on phone & linked devices)
+    //  2) <receipt to="@newsletter" type="view" id="..."><list><item server_id="..."/></list></receipt> (view counter)
+    function sendNewsletterReadAndView(jid, msgs = [], { dbRows = [], metas = null } = {}) {
+        try {
+            let maxMsgTs = 0;
+            const readIds = [];
+            const viewServerIds = [];
+            if (readMarked.size > 5000) readMarked.clear();
+            if (channelViewedMarked.size > 5000) channelViewedMarked.clear();
+
+            const consider = (id, ts, fromMe, serverId) => {
+                if ((ts || 0) > maxMsgTs) maxMsgTs = ts || 0;
+                if (!id || fromMe) return;
+                const rk = `${jid}|${id}`;
+                if (!readMarked.has(rk)) {
+                    readMarked.add(rk);
+                    readIds.push(String(id));
+                }
+                const sid = String(serverId || '').trim();
+                if (sid && /^[0-9]+$/.test(sid)) {
+                    const vk = `${jid}|${sid}`;
+                    if (!channelViewedMarked.has(vk)) {
+                        channelViewedMarked.add(vk);
+                        viewServerIds.push(sid);
+                    }
+                }
+            };
+
+            for (const m of (Array.isArray(msgs) ? msgs : [])) {
+                if (!m?.key?.id || m.message?.reactionMessage) continue;
+                const id = String(m.key.id);
+                const sid = m.key.server_id
+                    || (m.newsletterServerId ? String(toLongNumber(m.newsletterServerId)) : '')
+                    || metas?.get?.(id)?.serverId
+                    || '';
+                consider(id, msgTs(m) || 0, !!m.key.fromMe, sid);
+            }
+            for (const r of (Array.isArray(dbRows) ? dbRows : [])) {
+                if (!r?.id) continue;
+                const id = String(r.id);
+                const sid = metas?.get?.(id)?.serverId || '';
+                consider(id, r.ts || 0, !!r.fromMe, sid);
+            }
+
+            // Always advance local read cursor + clear synced unread immediately.
+            markNewsletterRead(jid, Math.max(Date.now(), maxMsgTs), { emit: true });
+
+            const sock = getSock();
+            if (!sock) return;
+
+            const recentReadIds = readIds.slice(-30);
+            if (recentReadIds.length) {
+                if (typeof sock.sendNode === 'function') {
+                    const readNode = {
+                        tag: 'receipt',
+                        attrs: {
+                            id: recentReadIds[0],
+                            type: 'read-self',
+                            to: jid,
+                            t: String(Math.floor(Date.now() / 1000)),
+                        },
+                        ...(recentReadIds.length > 1
+                            ? {
+                                content: [{
+                                    tag: 'list',
+                                    attrs: {},
+                                    content: recentReadIds.slice(1).map((id) => ({ tag: 'item', attrs: { id } })),
+                                }],
+                            }
+                            : {}),
+                    };
+                    Promise.resolve(sock.sendNode(readNode)).catch(() => {});
+                } else if (typeof sock.sendReceipt === 'function') {
+                    Promise.resolve(sock.sendReceipt(jid, undefined, recentReadIds, 'read-self')).catch(() => {});
+                }
+            }
+
+            const recentServerIds = viewServerIds.slice(-30);
+            if (recentServerIds.length && typeof sock.sendNode === 'function') {
+                const reqId = typeof sock.generateMessageTag === 'function'
+                    ? sock.generateMessageTag()
+                    : `nlview_${Date.now()}`;
+                const viewNode = {
+                    tag: 'receipt',
+                    attrs: {
+                        to: jid,
+                        type: 'view',
+                        id: reqId,
+                    },
+                    content: [{
+                        tag: 'list',
+                        attrs: {},
+                        content: recentServerIds.map((server_id) => ({ tag: 'item', attrs: { server_id } })),
+                    }],
+                };
+                Promise.resolve(sock.sendNode(viewNode)).catch(() => {});
+            }
+        } catch (_) {}
+    }
+
+    // Opening a chat marks its incoming messages read → the sender's app
+    // shows blue ticks (or for @newsletter, sends read-self + view receipts).
+    function markChatRead(jid, msgs, opts = null) {
+        try {
+            if (String(jid || '').endsWith('@newsletter')) {
+                sendNewsletterReadAndView(String(jid), msgs, opts || {});
+                return;
+            }
             // Read state is keyed across all LID/PN aliases so twins stay 100% in sync.
             const canon = getJidMap().canonical(jid);
             markChatReadAllAliases(canon, Date.now(), { emit: false });
@@ -1173,6 +1330,9 @@ function attachChatUI(app, deps) {
     function markChatReadByIds(rawJid, msgIds = [], fallbackTs = 0) {
         const ids = (Array.isArray(msgIds) ? msgIds : [msgIds]).filter(Boolean).map(String);
         let targetJid = rawJid ? stripDeviceJid(String(rawJid)) : '';
+        if (targetJid.endsWith('@newsletter')) {
+            return markNewsletterReadByIds(targetJid, ids, fallbackTs);
+        }
         if (targetJid && isOwnCallJid(canonicalChat(targetJid) || targetJid)) {
             targetJid = '';
         }
@@ -1271,9 +1431,11 @@ function attachChatUI(app, deps) {
                 const { chatJid, targets } = resolveReceiptTargets(key.remoteJid, msgId);
                 const st = normalizeStatus(update?.status);
                 const hasReactions = Array.isArray(update?.reactions) || (update?.reaction && typeof update.reaction === 'object');
-                // Baileys decodes 1:1 DM <receipt type="read-self"> (read on primary phone) as
-                // messages.update with key.fromMe === false and status === READ / PLAYED.
-                if (!key.fromMe && st != null && st >= STATUS.READ) {
+                // Baileys decodes 1:1 DM & @newsletter <receipt type="read-self"> (read on primary phone)
+                // as messages.update with status === READ / PLAYED (for @newsletter Baileys sets fromMe=true).
+                if (st != null && st >= STATUS.READ && String(key.remoteJid || '').endsWith('@newsletter')) {
+                    markNewsletterReadByIds(key.remoteJid, [msgId], update?.messageTimestamp);
+                } else if (!key.fromMe && st != null && st >= STATUS.READ) {
                     if (key.remoteJid === 'status@broadcast') {
                         markStatusesViewedFromPhone([msgId], key.participant || '', update?.messageTimestamp);
                     } else {
@@ -1491,7 +1653,8 @@ function attachChatUI(app, deps) {
                     collectNlIds(node.content, 0);
                     const since = Date.now() - STATUS_WINDOW_MS;
                     const chItems = chatStore.channelStatusItems?.(rawFrom, since) || [];
-                    const matched = attrs.class === 'status' || chItems.some((item) => {
+                    const isStatusClass = attrs.class === 'status';
+                    const matchedStatus = isStatusClass || chItems.some((item) => {
                         if (nlIds.has(String(item.id))) return true;
                         const raw = store?.messages?.get('channel_status@broadcast')?.get(item.id)
                             || chatStore.getRaw?.('channel_status@broadcast', item.id);
@@ -1499,12 +1662,16 @@ function attachChatUI(app, deps) {
                         const stId = String(raw?.key?.stanza_id || '');
                         return (sid && nlIds.has(sid)) || (stId && nlIds.has(stId));
                     });
-                    if (matched && chItems.length > 0) {
+                    if (matchedStatus && chItems.length > 0) {
                         const prev = chatStore.getRead('chstatus:' + rawFrom) || 0;
                         const nextTs = Math.max(prev, receiptTsMs, chItems[chItems.length - 1]?.ts || 0);
                         chatStore.setRead('chstatus:' + rawFrom, nextTs);
                         emitEvent('updates', { sender: rawFrom, channelStatusViewed: true });
                         return 1;
+                    }
+                    // Regular Channel feed read-self / played-self from primary phone!
+                    if (!isStatusClass && (type === 'read-self' || type === 'played-self')) {
+                        return markNewsletterReadByIds(rawFrom, Array.from(nlIds), receiptTsMs) ? 1 : 0;
                     }
                 }
                 return 0;
@@ -2145,6 +2312,7 @@ function attachChatUI(app, deps) {
             // 3. Chat directory entries (names, timestamps, unread counts, archived, pinned, muted).
             const isBootstrap = syncType === 0;
             const explicitUnread = new Map();
+            const explicitNewsletterUnread = new Map();
             let syncedChats = 0;
             for (const c of (Array.isArray(chats) ? chats : [])) {
                 if (!c?.id) continue;
@@ -2154,10 +2322,22 @@ function attachChatUI(app, deps) {
                 if (rawId === 'status@broadcast' || rawId.endsWith('@broadcast')) continue;
                 const displayName = cleanDisplayName(c.name || c.displayName || c.username || '');
                 if (rawId.endsWith('@newsletter')) {
+                    const nlTs = toTsMs(c.conversationTimestamp || c.lastMessageRecvTimestamp || c.t || c.lastMsgTimestamp || 0);
+                    const hasNlUnread = typeof c.unreadCount === 'number' && Number.isFinite(c.unreadCount) && c.unreadCount >= 0;
+                    const nlUnread = hasNlUnread ? Math.floor(c.unreadCount) : -1;
                     recordDiscoveredChannel(rawId, {
                         name: displayName,
-                        createdTs: toTsMs(c.conversationTimestamp || c.t || c.lastMsgTimestamp || 0),
+                        createdTs: nlTs,
+                        ...(hasNlUnread ? { unreadCount: nlUnread } : {}),
                     });
+                    if (hasNlUnread) {
+                        explicitNewsletterUnread.set(rawId, nlUnread);
+                        if (nlTs > 0) {
+                            chatStore.setRead(rawId, Math.max(chatStore.getRead(rawId), nlTs));
+                        }
+                        if (nlUnread === 0) chatStore.setFlag(rawId, 'manual_unread', false);
+                    }
+                    if (c.markedAsUnread === true) chatStore.setFlag(rawId, 'manual_unread', true);
                     continue;
                 }
                 const canon = canonicalChat(rawId);
@@ -2264,6 +2444,7 @@ function attachChatUI(app, deps) {
 
             // 4. Messages — index silently and coalesce SSE updates once at the end.
             const newest = new Map();
+            const newestNewsletterTs = new Map();
             let syncedMessages = 0;
             for (const m of (Array.isArray(messages) ? messages : [])) {
                 if (!m?.key) continue;
@@ -2271,7 +2452,14 @@ function attachChatUI(app, deps) {
                 syncedMessages++;
                 if (isSilentRow(m)) continue;
                 const rawJid = String(m.key.remoteJid || '');
-                if (!rawJid || rawJid === 'status@broadcast' || rawJid.endsWith('@newsletter') || rawJid.endsWith('@broadcast')) continue;
+                if (!rawJid || rawJid === 'status@broadcast' || rawJid.endsWith('@broadcast')) continue;
+                if (rawJid.endsWith('@newsletter')) {
+                    const nlMsgTs = msgTs(m) || 0;
+                    if (nlMsgTs > (newestNewsletterTs.get(rawJid) || 0)) {
+                        newestNewsletterTs.set(rawJid, nlMsgTs);
+                    }
+                    continue;
+                }
                 const canon = canonicalChat(rawJid);
                 const ts = msgTs(m) || 0;
                 const txt = String(messageText(m, { resolveName: resolveStubActorName }) || '').slice(0, 120);
@@ -2336,6 +2524,19 @@ function attachChatUI(app, deps) {
                         // while preserving any unread count already set by INITIAL_BOOTSTRAP.
                         chatStore.setRead(canon, nextRead, { keepSyncedUnread: true });
                     }
+                }
+            }
+
+            // Anchor @newsletter read cursors to the newest history-synced post so historical
+            // channel posts never inflate unread into 99+ while preserving WhatsApp's exact unreadCount.
+            for (const [nlJid, nlTs] of newestNewsletterTs) {
+                if (nlTs > 0) {
+                    chatStore.setRead(nlJid, Math.max(chatStore.getRead(nlJid), nlTs));
+                }
+                if (explicitNewsletterUnread.get(nlJid) === 0) {
+                    chatStore.setChannelUnread?.(nlJid, 0);
+                    const cachedNl = channelMeta.get(nlJid);
+                    if (cachedNl) cachedNl.unreadCount = 0;
                 }
             }
 
@@ -4573,6 +4774,7 @@ function attachChatUI(app, deps) {
                 role: cm.role || '',
                 canPost: !!cm.canPost,
                 createdTs: Number(cm.createdTs) || 0,
+                unreadCount: Math.max(0, Number(cm.unreadCount) || 0),
                 ts: Number(cm.ts) || 0,
             });
             if (cm.name) channelNames.set(cm.jid, cm.name);
@@ -4596,6 +4798,7 @@ function attachChatUI(app, deps) {
             role: '',
             canPost: false,
             createdTs: 0,
+            unreadCount: 0,
             ts: 0,
         };
     }
@@ -4612,6 +4815,7 @@ function attachChatUI(app, deps) {
         const role = typeof info.role === 'string' && info.role.trim()
             ? info.role.trim().toUpperCase()
             : (prev.role || '');
+        const hasUnread = typeof info.unreadCount === 'number' && Number.isFinite(info.unreadCount) && info.unreadCount >= 0;
         const entry = {
             name: cleanName,
             pictureUrl: info.pictureUrl || prev.pictureUrl || '',
@@ -4622,10 +4826,13 @@ function attachChatUI(app, deps) {
             role,
             canPost: role ? (role === 'OWNER' || role === 'ADMIN') : !!prev.canPost,
             createdTs,
+            unreadCount: hasUnread ? Math.floor(info.unreadCount) : Math.max(0, Number(prev.unreadCount) || 0),
             ts: Number(info.ts) > 0 ? Number(info.ts) : (prev.ts || 0),
         };
         channelMeta.set(jid, entry);
-        try { chatStore.setChannelMeta?.(jid, entry); } catch (_) {}
+        try {
+            chatStore.setChannelMeta?.(jid, hasUnread ? entry : { ...entry, unreadCount: undefined });
+        } catch (_) {}
     }
 
     function parseMexJsonPayload(node) {
@@ -5170,6 +5377,7 @@ function attachChatUI(app, deps) {
                 role: cached?.role || '',
                 canPost: !!cached?.canPost,
                 createdTs: cached?.createdTs || 0,
+                unreadCount: Math.max(0, Number(cached?.unreadCount) || 0),
                 ts: Date.now(),
             };
             const sock = getSock();
@@ -5211,7 +5419,7 @@ function attachChatUI(app, deps) {
                 entry.subscribers !== (cached?.subscribers || 0);
             channelMeta.set(jid, entry);
             if (entry.name || entry.role || entry.subscribers > 0 || entry.pictureUrl) {
-                chatStore.setChannelMeta?.(jid, entry);
+                chatStore.setChannelMeta?.(jid, { ...entry, unreadCount: undefined });
             }
             if (changed) {
                 emitEvent('message', { jid });
@@ -5508,6 +5716,7 @@ function attachChatUI(app, deps) {
                         } catch (_) {}
                     }
 
+                    const isRevoked = String(attrs.edit || '') === '8' || String(attrs.type || '') === 'revoke';
                     const isEdited = Boolean(attrs.edit && String(attrs.edit) !== '0' && String(attrs.edit) !== '8');
 
                     // Match to an existing row (ID -> serverId -> close timestamp ±6s)
@@ -5531,6 +5740,14 @@ function attachChatUI(app, deps) {
                     }
 
                     const targetId = matchedId || rawId || serverId;
+                    if (isRevoked) {
+                        if (matchedId) {
+                            try { store?.messages?.get(jid)?.delete(matchedId); } catch (_) {}
+                            try { chatStore.markIndexDeleted?.(jid, matchedId); } catch (_) {}
+                            changed = true;
+                        }
+                        continue;
+                    }
                     if (serverId) {
                         rememberChannelServerId(jid, serverId, targetId);
                         existingByServerId.set(serverId, targetId);
@@ -5928,12 +6145,17 @@ function attachChatUI(app, deps) {
             const statusUnread = chStatuses.filter((s) => (s.ts || 0) > chCutoff).length;
             const lastStatusTs = chStatuses.length ? (chStatuses[chStatuses.length - 1].ts || 0) : 0;
             const previewText = String(last?.text || '').trim();
+            const chanReadTs = chatStore.getRead(c.jid);
+            const liveUnread = chatStore.countSince([c.jid], chanReadTs);
+            const syncedUnread = Math.max(0, Number(meta.unreadCount) || 0);
+            const manualUnread = chatStore.getFlag(c.jid, 'manual_unread');
+            const totalUnread = liveUnread + syncedUnread;
             return {
                 jid: c.jid,
                 name,
                 lastTs: c.lastTs || meta.createdTs || lastStatusTs || 0,
                 preview: (previewText || (name ? `The channel "${name}" was created.` : 'Channel created')).slice(0, 120),
-                unread: chatStore.countSince([c.jid], chatStore.getRead(c.jid)),
+                unread: totalUnread > 0 ? totalUnread : (manualUnread ? 1 : 0),
                 canPost: !!meta.canPost,
                 role: meta.role || '',
                 subscribers: meta.subscribers || 0,
@@ -7813,6 +8035,14 @@ function attachChatUI(app, deps) {
             );
             const metaTask = loadChannelMeta(jid).catch(() => cachedCm);
             const feedTask = syncChannelFeed(jid).catch(() => false);
+            // If feedTask finishes after our fast-path timeout and pulls newer posts for the
+            // currently opened channel, immediately mark them read + viewed too.
+            feedTask.then((changed) => {
+                if (!changed) return;
+                const latest = chatStore.pageBefore([jid], Number.MAX_SAFE_INTEGER, 30);
+                const latestMetas = chatStore.getMsgMetas(jid, latest.map((r) => r.id));
+                markChatRead(jid, [], { dbRows: latest, metas: latestMetas });
+            }).catch(() => {});
             if (cachedCm?.name && cachedCm?.role && hasLocalChan) {
                 // Already cached + local posts exist: allow a tiny fast-path race (200ms) for
                 // instant updates, never blocking chat render on slow upstream network IQs!
@@ -7916,8 +8146,9 @@ function attachChatUI(app, deps) {
                 if (mergedSt !== prev.status) metas.set(id, { ...prev, status: mergedSt });
             }
         }
-        // Opening a chat marks it read → the sender sees blue ticks.
-        markChatRead(jid, all);
+        // Opening a chat marks it read → the sender sees blue ticks (and for @newsletter,
+        // sends read-self + view receipts using both RAM and SQLite rows).
+        markChatRead(jid, all, { dbRows: dbFill, metas });
         const mine = myDigits();
         const memDtos = list.map((m) => {
             const dto = slimMessage(m, metas.get(m?.key?.id), mine, { resolveName: resolveStubActorName });
@@ -10151,10 +10382,30 @@ function attachChatUI(app, deps) {
                 if (rawId === 'status@broadcast' || rawId.endsWith('@broadcast')) continue;
                 const displayName = cleanDisplayName(c.name || c.displayName || c.username || '');
                 if (rawId.endsWith('@newsletter')) {
+                    const nlTs = toTsMs(c.conversationTimestamp || c.lastMessageRecvTimestamp || c.t || c.lastMsgTimestamp || 0);
                     recordDiscoveredChannel(rawId, {
                         name: displayName,
-                        createdTs: toTsMs(c.conversationTimestamp || c.t || c.lastMsgTimestamp || 0),
+                        createdTs: nlTs,
                     });
+                    if (typeof c.unreadCount === 'number' && Number.isFinite(c.unreadCount)) {
+                        if (c.unreadCount === 0) {
+                            markNewsletterRead(rawId, Math.max(Date.now(), nlTs), { emit: true });
+                        } else if (c.unreadCount < 0) {
+                            chatStore.setFlag(rawId, 'manual_unread', true);
+                            emitEvent('updates', { channel: rawId, action: 'unread' });
+                        } else if (source !== 'chats.update') {
+                            const cnt = Math.floor(c.unreadCount);
+                            chatStore.setChannelUnread?.(rawId, cnt);
+                            const cachedNl = channelMeta.get(rawId);
+                            if (cachedNl) cachedNl.unreadCount = cnt;
+                            if (nlTs > 0) chatStore.setRead(rawId, Math.max(chatStore.getRead(rawId), nlTs));
+                            emitEvent('updates', { channel: rawId });
+                        }
+                    }
+                    if (c.markedAsUnread === true) {
+                        chatStore.setFlag(rawId, 'manual_unread', true);
+                        emitEvent('updates', { channel: rawId, action: 'unread' });
+                    }
                     continue;
                 }
                 const canon = canonicalChat(rawId);

@@ -135,6 +135,10 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
     const chanSummary = state.currentIsChannel
       ? (state.updates?.channels || []).find((c) => c.jid === jid)
       : null;
+    if (chanSummary && chanSummary.unread > 0) {
+      chanSummary.unread = 0;
+      if (state.tab === 'updates') renderUpdates();
+    }
     state.channelCanPost = !!chanSummary?.canPost;
     state.channelSubscribers = Number(chanSummary?.subscribers) || 0;
     const chatSummary = state.chats.find((c) => c.jid === jid);

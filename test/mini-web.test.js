@@ -4982,6 +4982,183 @@ test('23. Call Log App-State Sync (regular): encrypted callLogAction snapshot + 
     }
 });
 
+test('24. Channel (@newsletter) read/view/unread parity: HistorySync unreadCount without 99+ inflation, read-self + view receipts on open (even post-restart), phone read-self & markChatAsRead sync, and admin revoke (edit=8)', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-chan-read-'));
+    const mock = createMockSocketFactory();
+    const phone = '2348088223344';
+    const CH_GRANT = '120363111111111111@newsletter';
+    const CH_JXO2 = '120363222222222222@newsletter';
+    const CH_HACKER = '120363333333333333@newsletter';
+
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        socketFactory: mock.factory,
+        silent: true,
+        bootSaved: false,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'chan-read-pass-123' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
+        sock.authState.creds.me = sock.user;
+        sock.authState.creds.registered = true;
+
+        const sentNodes = [];
+        sock.sendNode = async (node) => { sentNodes.push(node); };
+        let revokeFlag = false;
+        sock.query = async (node) => {
+            if (node?.attrs?.xmlns === 'newsletter' && node.content?.[0]?.tag === 'messages') {
+                const target = node.content[0].attrs?.jid;
+                if (target === CH_HACKER && revokeFlag) {
+                    return {
+                        tag: 'iq',
+                        attrs: { type: 'result' },
+                        content: [{
+                            tag: 'messages',
+                            attrs: {},
+                            content: [{
+                                tag: 'message',
+                                attrs: { id: 'HACK_POST_2', server_id: '502', t: String(Math.floor(Date.now() / 1000) - 60), edit: '8' },
+                            }],
+                        }],
+                    };
+                }
+            }
+            return { tag: 'iq', attrs: { type: 'result' }, content: [] };
+        };
+
+        sock.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 60));
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        const grantHistMsgs = [];
+        for (let i = 1; i <= 25; i++) {
+            grantHistMsgs.push({
+                key: { remoteJid: CH_GRANT, fromMe: false, id: `GRANT_H_${i}`, server_id: String(100 + i) },
+                messageTimestamp: nowSec - (30 - i) * 60,
+                message: { conversation: `Grant historical post ${i}` },
+            });
+        }
+        const jxo2HistMsgs = [];
+        for (let i = 1; i <= 15; i++) {
+            jxo2HistMsgs.push({
+                key: { remoteJid: CH_JXO2, fromMe: false, id: `JXO2_H_${i}`, server_id: String(200 + i) },
+                messageTimestamp: nowSec - (25 - i) * 60,
+                message: { conversation: `JXO2 historical post ${i}` },
+            });
+        }
+        const hackerHistMsgs = [
+            {
+                key: { remoteJid: CH_HACKER, fromMe: false, id: 'HACK_POST_1', server_id: '501' },
+                messageTimestamp: nowSec - 86400,
+                message: { conversation: 'Yesterday post' },
+            },
+            {
+                key: { remoteJid: CH_HACKER, fromMe: false, id: 'HACK_POST_2', server_id: '502' },
+                messageTimestamp: nowSec - 120,
+                message: { conversation: 'Soon revoked post' },
+            },
+        ];
+
+        // 1) HistorySync carries 25 posts for GRANT (unreadCount=2), 15 for JXO2 (unreadCount=0),
+        //    and 2 for HACKER (unreadCount=5). Must NOT inflate into 25/15/99+!
+        sock.ev.emit('messaging-history.set', {
+            syncType: 0,
+            progress: 100,
+            chats: [
+                { id: CH_GRANT, name: 'GRANT CHINGII', unreadCount: 2, conversationTimestamp: nowSec - 300 },
+                { id: CH_JXO2, name: 'J.X.O²', unreadCount: 0, conversationTimestamp: nowSec - 600 },
+                { id: CH_HACKER, name: 'Mr Unique Hacker', unreadCount: 5, conversationTimestamp: nowSec - 120 },
+            ],
+            contacts: [],
+            messages: [...grantHistMsgs, ...jxo2HistMsgs, ...hackerHistMsgs],
+        });
+
+        const upd1 = await reqJson(base, '/api/updates', { cookie });
+        assert.equal(upd1.status, 200);
+        const byJid1 = new Map(upd1.json.channels.map((c) => [c.jid, c]));
+        assert.equal(byJid1.get(CH_GRANT)?.unread, 2, 'GRANT CHINGII keeps exact WhatsApp unreadCount=2 (not 25!)');
+        assert.equal(byJid1.get(CH_JXO2)?.unread, 0, 'J.X.O² stays 0 unread (not 15!)');
+        assert.equal(byJid1.get(CH_HACKER)?.unread, 5, 'Mr Unique Hacker keeps exact WhatsApp unreadCount=5');
+
+        // 2) Live post arrives in GRANT CHINGII after HistorySync -> increments 2 -> 3
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { remoteJid: CH_GRANT, fromMe: false, id: 'GRANT_LIVE_1', server_id: '199' },
+                messageTimestamp: nowSec + 10,
+                message: { conversation: 'Brand new live channel post' },
+            }],
+        });
+
+        const upd2 = await reqJson(base, '/api/updates', { cookie });
+        assert.equal(upd2.json.channels.find((c) => c.jid === CH_GRANT)?.unread, 3, 'Live post increments 2 -> 3');
+
+        // 3) Simulate Worker restart (clear RAM store), then open GRANT CHINGII in June Web ->
+        //    must clear local unread to 0, send <receipt type="read-self"> (NOT "read"!), and send <receipt type="view">!
+        const userSess = srv.sessionManager.getSession(phone);
+        userSess.store.messages.clear();
+        sentNodes.length = 0;
+
+        const openGrant = await reqJson(base, `/api/messages?jid=${encodeURIComponent(CH_GRANT)}&limit=30`, { cookie });
+        assert.equal(openGrant.status, 200);
+
+        const upd3 = await reqJson(base, '/api/updates', { cookie });
+        assert.equal(upd3.json.channels.find((c) => c.jid === CH_GRANT)?.unread, 0, 'Opening channel clears unread to 0');
+
+        const readSelfNode = sentNodes.find((n) => n.tag === 'receipt' && n.attrs?.to === CH_GRANT && n.attrs?.type === 'read-self');
+        assert.ok(readSelfNode, 'Sent <receipt type="read-self"> to @newsletter so primary phone marks it read');
+        assert.equal(
+            sentNodes.some((n) => n.tag === 'receipt' && n.attrs?.to === CH_GRANT && n.attrs?.type === 'read'),
+            false,
+            'Never sends invalid type="read" to @newsletter'
+        );
+        const viewNode = sentNodes.find((n) => n.tag === 'receipt' && n.attrs?.to === CH_GRANT && n.attrs?.type === 'view');
+        assert.ok(viewNode, 'Sent <receipt type="view"> with server_id list for channel post view counts');
+        const viewedSids = (viewNode.content?.[0]?.content || []).map((it) => it.attrs?.server_id);
+        assert.ok(viewedSids.includes('199'), 'Live post server_id=199 included in view receipt even post-restart');
+
+        // 4) Primary phone reads Mr Unique Hacker via raw <receipt from="@newsletter" type="read-self"> -> clears to 0
+        sock.ws.emit('CB:receipt', {
+            tag: 'receipt',
+            attrs: { from: CH_HACKER, type: 'read-self', id: 'HACK_POST_2', t: String(nowSec + 20) },
+        });
+        const upd4 = await reqJson(base, '/api/updates', { cookie });
+        assert.equal(upd4.json.channels.find((c) => c.jid === CH_HACKER)?.unread, 0, 'Phone read-self clears channel unread to 0');
+
+        // 5) App-State markChatAsReadAction (chats.update unreadCount: -1 then 0) syncs channel unread state
+        sock.ev.emit('chats.update', [{ id: CH_JXO2, unreadCount: -1 }]);
+        const upd5 = await reqJson(base, '/api/updates', { cookie });
+        assert.equal(upd5.json.channels.find((c) => c.jid === CH_JXO2)?.unread, 1, 'markChatAsReadAction(false) marks channel unread');
+        sock.ev.emit('chats.update', [{ id: CH_JXO2, unreadCount: 0 }]);
+        const upd6 = await reqJson(base, '/api/updates', { cookie });
+        assert.equal(upd6.json.channels.find((c) => c.jid === CH_JXO2)?.unread, 0, 'markChatAsReadAction(true) clears channel unread');
+
+        // 6) Admin revokes HACK_POST_2 (edit="8") -> opening channel removes revoked post & preview falls back to Yesterday post
+        revokeFlag = true;
+        const openHacker = await reqJson(base, `/api/messages?jid=${encodeURIComponent(CH_HACKER)}&limit=20`, { cookie });
+        assert.equal(openHacker.status, 200);
+        assert.equal(openHacker.json.messages.some((m) => m.id === 'HACK_POST_2'), false, 'Revoked edit="8" post removed');
+        const upd7 = await reqJson(base, '/api/updates', { cookie });
+        assert.equal(upd7.json.channels.find((c) => c.jid === CH_HACKER)?.preview, 'Yesterday post', 'Preview falls back cleanly after admin revoke');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+
 
 
 

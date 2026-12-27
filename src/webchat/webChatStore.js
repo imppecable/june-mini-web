@@ -126,15 +126,16 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             expires_ts INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS webchat_channels (
-            chat_jid    TEXT PRIMARY KEY,
-            name        TEXT NOT NULL DEFAULT '',
-            description TEXT NOT NULL DEFAULT '',
-            picture_url TEXT NOT NULL DEFAULT '',
-            subscribers INTEGER NOT NULL DEFAULT 0,
-            role        TEXT NOT NULL DEFAULT '',
-            can_post    INTEGER NOT NULL DEFAULT 0,
-            created_ts  INTEGER NOT NULL DEFAULT 0,
-            updated_ts  INTEGER NOT NULL DEFAULT 0
+            chat_jid     TEXT PRIMARY KEY,
+            name         TEXT NOT NULL DEFAULT '',
+            description  TEXT NOT NULL DEFAULT '',
+            picture_url  TEXT NOT NULL DEFAULT '',
+            subscribers  INTEGER NOT NULL DEFAULT 0,
+            role         TEXT NOT NULL DEFAULT '',
+            can_post     INTEGER NOT NULL DEFAULT 0,
+            created_ts   INTEGER NOT NULL DEFAULT 0,
+            unread_count INTEGER NOT NULL DEFAULT 0,
+            updated_ts   INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS webchat_meta_ai_threads (
             thread_jid  TEXT PRIMARY KEY,
@@ -236,6 +237,22 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     ]) {
         try { db.exec(sql); } catch (_) {}
     }
+    // One-time upgrade migration for existing DBs: add webchat_channels.unread_count and
+    // anchor legacy @newsletter read cursors (earlier builds blocked webchat_read for
+    // @newsletter, leaving every historical channel post counted as unread / 99+).
+    try {
+        const chCols = db.prepare('PRAGMA table_info(webchat_channels)').all().map((c) => c.name);
+        if (!chCols.includes('unread_count')) {
+            db.exec('ALTER TABLE webchat_channels ADD COLUMN unread_count INTEGER NOT NULL DEFAULT 0');
+            db.exec(`
+                INSERT OR IGNORE INTO webchat_read (chat_jid, last_read_ts)
+                SELECT chat_jid, MAX(ts)
+                  FROM webchat_messages
+                 WHERE chat_jid LIKE '%@newsletter' AND deleted = 0
+                 GROUP BY chat_jid
+            `);
+        }
+    } catch (_) {}
 
     const insertStmt = db.prepare(
         'INSERT OR REPLACE INTO webchat_messages (chat_jid, msg_id, from_me, sender, push_name, text, ts, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, 0)'
@@ -1789,7 +1806,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         if (!jid) return null;
         try {
             const r = db.prepare(
-                `SELECT chat_jid, name, description, picture_url, subscribers, role, can_post, created_ts, updated_ts
+                `SELECT chat_jid, name, description, picture_url, subscribers, role, can_post, created_ts, unread_count, updated_ts
                    FROM webchat_channels WHERE chat_jid = ?`
             ).get(String(jid));
             if (!r) return null;
@@ -1802,6 +1819,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 role: r.role || '',
                 canPost: !!r.can_post,
                 createdTs: Number(r.created_ts) || 0,
+                unreadCount: Math.max(0, Number(r.unread_count) || 0),
                 ts: Number(r.updated_ts) || 0,
             };
         } catch (_) { return null; }
@@ -1810,9 +1828,11 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     function setChannelMeta(jid, meta) {
         if (!jid || !meta) return;
         try {
+            const hasUnread = typeof meta.unreadCount === 'number' && Number.isFinite(meta.unreadCount) && meta.unreadCount >= 0;
+            const unreadVal = hasUnread ? Math.floor(meta.unreadCount) : -1;
             db.prepare(
-                `INSERT INTO webchat_channels (chat_jid, name, description, picture_url, subscribers, role, can_post, created_ts, updated_ts)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                `INSERT INTO webchat_channels (chat_jid, name, description, picture_url, subscribers, role, can_post, created_ts, unread_count, updated_ts)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(chat_jid) DO UPDATE SET
                    name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE name END,
                    description = CASE WHEN excluded.description <> '' THEN excluded.description ELSE description END,
@@ -1821,6 +1841,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                    role = CASE WHEN excluded.role <> '' THEN excluded.role ELSE role END,
                    can_post = CASE WHEN excluded.role <> '' THEN excluded.can_post ELSE can_post END,
                    created_ts = CASE WHEN excluded.created_ts > 0 THEN excluded.created_ts ELSE created_ts END,
+                   unread_count = CASE WHEN ? >= 0 THEN ? ELSE unread_count END,
                    updated_ts = CASE WHEN excluded.updated_ts > 0 THEN excluded.updated_ts ELSE updated_ts END`
             ).run(
                 String(jid),
@@ -1831,15 +1852,30 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 String(meta.role || ''),
                 meta.canPost ? 1 : 0,
                 Math.max(0, Number(meta.createdTs) || 0),
-                Math.max(0, Number(meta.ts) || 0)
+                hasUnread ? unreadVal : 0,
+                Math.max(0, Number(meta.ts) || 0),
+                unreadVal,
+                hasUnread ? unreadVal : 0
             );
+        } catch (_) {}
+    }
+
+    function setChannelUnread(jid, count) {
+        if (!jid) return;
+        try {
+            const n = Math.max(0, Math.floor(Number(count) || 0));
+            db.prepare(
+                `INSERT INTO webchat_channels (chat_jid, unread_count, updated_ts)
+                 VALUES (?, ?, ?)
+                 ON CONFLICT(chat_jid) DO UPDATE SET unread_count = excluded.unread_count`
+            ).run(String(jid), n, Date.now());
         } catch (_) {}
     }
 
     function listChannelMetas() {
         try {
             return db.prepare(
-                `SELECT chat_jid, name, description, picture_url, subscribers, role, can_post, created_ts, updated_ts
+                `SELECT chat_jid, name, description, picture_url, subscribers, role, can_post, created_ts, unread_count, updated_ts
                    FROM webchat_channels`
             ).all().map((r) => ({
                 jid: r.chat_jid,
@@ -1850,6 +1886,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 role: r.role || '',
                 canPost: !!r.can_post,
                 createdTs: Number(r.created_ts) || 0,
+                unreadCount: Math.max(0, Number(r.unread_count) || 0),
                 ts: Number(r.updated_ts) || 0,
             }));
         } catch (_) { return []; }
@@ -2123,6 +2160,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         channelStatusSummary,
         getChannelMeta,
         setChannelMeta,
+        setChannelUnread,
         listChannelMetas,
         upsertMetaAiThread,
         listMetaAiThreads,
