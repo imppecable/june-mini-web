@@ -16,6 +16,7 @@ export function initChatList(cbs) {
   callbacks = { ...callbacks, ...cbs };
   bindSearch();
   bindFilters();
+  bindHiddenUpdatesModal();
 }
 
 /* ── Keyed DOM Reconciliation for Chat Rows (zero flicker / zero scroll jump) ── */
@@ -680,7 +681,80 @@ export async function loadUpdates() {
     }
     prewarmUpdatesAvatars(r);
     if (state.tab === 'updates') renderUpdates();
+    const huModal = $('hidden-updates-modal');
+    if (huModal && !huModal.hidden) renderHiddenUpdatesModal();
   } catch (_) {}
+}
+
+function closeHiddenUpdatesModal() {
+  const modal = $('hidden-updates-modal');
+  if (modal) modal.hidden = true;
+}
+
+function bindHiddenUpdatesModal() {
+  $('hu-close')?.addEventListener('click', closeHiddenUpdatesModal);
+  $('hidden-updates-modal')?.addEventListener('click', (ev) => {
+    if (ev.target === $('hidden-updates-modal')) closeHiddenUpdatesModal();
+  });
+}
+
+function fmtStatusRelative(ts) {
+  if (!ts) return '';
+  const diffMs = Date.now() - ts;
+  if (diffMs >= 0 && diffMs < 60 * 1000) return 'Just now';
+  if (diffMs >= 60 * 1000 && diffMs < 60 * 60 * 1000) {
+    const mins = Math.floor(diffMs / 60000);
+    return mins === 1 ? '1 minute ago' : `${mins} minutes ago`;
+  }
+  return fmtChatTime(ts);
+}
+
+function renderHiddenUpdatesModal() {
+  const list = $('hu-list');
+  const countEl = $('hu-count');
+  if (!list) return;
+  const hidden = [...(state.updates?.hiddenStatuses || [])];
+  if (countEl) countEl.textContent = hidden.length ? String(hidden.length) : '';
+  list.textContent = '';
+  if (!hidden.length) {
+    list.appendChild(el('div', 'list-empty', 'No hidden status updates in the last 24 hours.'));
+    return;
+  }
+  for (const s of hidden) {
+    const row = el('div', 'hu-row');
+    const ring = el('span', 'hu-ring' + ((s.unread || 0) > 0 ? ' unread' : ''));
+    const displayName = s.name || s.sender.split('@')[0];
+    ring.appendChild(createAvatar(s.sender, displayName));
+    const meta = el('div', 'hu-meta');
+    meta.append(
+      el('div', 'hu-name', displayName),
+      el('div', 'hu-sub', fmtStatusRelative(s.lastTs))
+    );
+    const unhideBtn = el('button', 'hu-unhide-btn', 'Unhide');
+    unhideBtn.type = 'button';
+    unhideBtn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      if (unhideBtn.disabled) return;
+      unhideBtn.disabled = true;
+      try {
+        await postJson('/api/updates/mute', { sender: s.sender, muted: false });
+        await loadUpdates();
+        if (!(state.updates?.hiddenStatuses || []).length) closeHiddenUpdatesModal();
+      } catch (err) {
+        unhideBtn.disabled = false;
+        toast(err.message || 'Could not unhide status');
+      }
+    });
+    row.append(ring, meta, unhideBtn);
+    row.addEventListener('click', () => callbacks.onOpenStatus(s));
+    list.appendChild(row);
+  }
+}
+
+function openHiddenUpdatesModal() {
+  renderHiddenUpdatesModal();
+  const modal = $('hidden-updates-modal');
+  if (modal) modal.hidden = false;
 }
 
 export function renderUpdates(force = false) {
@@ -697,6 +771,7 @@ export function renderUpdates(force = false) {
   const sig = JSON.stringify([
     state.currentJid || '',
     (data.statuses || []).map((s) => [s.sender, s.name, s.unread, s.lastTs, s.count]),
+    (data.hiddenStatuses || []).map((s) => [s.sender, s.name, s.unread, s.lastTs, s.count]),
     (data.channels || []).map((c) => [c.jid, c.name, c.lastTs, c.preview, c.unread, c.canPost, c.statusCount || 0, c.statusUnread || 0]),
   ]);
   if (!force && sig === lastUpdatesSig && box.childNodes.length > 0) {
@@ -714,7 +789,8 @@ export function renderUpdates(force = false) {
     if (aUnread !== bUnread) return bUnread - aUnread;
     return (b.lastTs || 0) - (a.lastTs || 0);
   });
-  if (!statuses.length) {
+  const hiddenStatuses = [...(data.hiddenStatuses || [])];
+  if (!statuses.length && !hiddenStatuses.length) {
     box.appendChild(el('div', 'list-empty', 'No recent status updates in the last 24 hours.'));
   } else {
     const strip = el('div', 'status-strip');
@@ -726,6 +802,19 @@ export function renderUpdates(force = false) {
       btn.append(ring, el('span', 'status-name', s.name || s.sender.split('@')[0]));
       btn.addEventListener('click', () => callbacks.onOpenStatus(s));
       strip.appendChild(btn);
+    }
+    if (hiddenStatuses.length > 0) {
+      const hidBtn = el('button', 'status-item status-item-hidden');
+      hidBtn.type = 'button';
+      hidBtn.title = `Hidden updates (${hiddenStatuses.length})`;
+      const ring = el('span', 'status-ring');
+      const disc = el('span', 'status-hidden-disc');
+      disc.innerHTML = iconHtml('eyeOff');
+      ring.appendChild(disc);
+      ring.appendChild(el('span', 'status-hidden-count', hiddenStatuses.length > 99 ? '99+' : String(hiddenStatuses.length)));
+      hidBtn.append(ring, el('span', 'status-name', 'Hidden'));
+      hidBtn.addEventListener('click', () => openHiddenUpdatesModal());
+      strip.appendChild(hidBtn);
     }
     box.appendChild(strip);
   }

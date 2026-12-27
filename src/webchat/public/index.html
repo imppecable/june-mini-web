@@ -580,6 +580,18 @@
   <div id="lb-stage" class="lb-stage"></div>
 </div>
 
+<!-- Hidden Status Updates Modal -->
+<div id="hidden-updates-modal" class="modal" hidden>
+  <div class="modal-card hu-card">
+    <div class="hu-head">
+      <button id="hu-close" class="icon-btn" type="button" aria-label="Back" data-icon="back"></button>
+      <div class="hu-title">Hidden updates</div>
+      <span id="hu-count" class="hu-count"></span>
+    </div>
+    <div id="hu-list" class="hu-list"></div>
+  </div>
+</div>
+
 <!-- Status Story Viewer -->
 <div id="status-viewer" hidden>
   <div id="sv-progress" aria-label="Status progress"></div>
@@ -591,6 +603,7 @@
       <div id="sv-name"></div>
       <div id="sv-time"></div>
     </div>
+    <button id="sv-hide-btn" class="icon-btn lb-btn sv-hide-btn" type="button" hidden title="Hide status updates" aria-label="Hide status updates" data-icon="eyeOff"></button>
   </div>
   <div id="sv-stage">
     <div id="sv-content"></div>

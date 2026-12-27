@@ -149,6 +149,11 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         );
         CREATE INDEX IF NOT EXISTS idx_meta_ai_msg_thread_ts
             ON webchat_meta_ai_messages (thread_jid, ts);
+        CREATE TABLE IF NOT EXISTS webchat_status_mutes (
+            jid        TEXT PRIMARY KEY,
+            muted      INTEGER NOT NULL DEFAULT 1,
+            updated_ts INTEGER NOT NULL DEFAULT 0
+        );
     `);
     // Reaction rows and silent-control "· Unsupported message ·" rows written by earlier builds
     // show up as ghost bubbles that do not exist on WhatsApp. Remove them.
@@ -932,6 +937,60 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             } catch (_) {}
         }
         return maxEnd;
+    }
+
+    function setStatusMute(jid, muted, updatedTs = Date.now()) {
+        if (!jid) return false;
+        const key = String(jid);
+        const val = muted ? 1 : 0;
+        const ts = Math.max(0, Number(updatedTs) || 0);
+        try {
+            const cur = db.prepare('SELECT muted, updated_ts FROM webchat_status_mutes WHERE jid = ?').get(key);
+            if (cur && Number(cur.updated_ts || 0) > ts && ts > 0) {
+                return false; // Newer record already stored — never regress on stale replay.
+            }
+            const changed = !cur || Number(cur.muted) !== val;
+            db.prepare(
+                `INSERT INTO webchat_status_mutes (jid, muted, updated_ts)
+                 VALUES (?, ?, ?)
+                 ON CONFLICT(jid) DO UPDATE SET
+                   muted = excluded.muted,
+                   updated_ts = CASE WHEN excluded.updated_ts >= webchat_status_mutes.updated_ts
+                                     THEN excluded.updated_ts ELSE webchat_status_mutes.updated_ts END`
+            ).run(key, val, ts || Date.now());
+            return changed;
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function getStatusMuteRows(jids) {
+        const list = Array.from(new Set((Array.isArray(jids) ? jids : [jids]).filter(Boolean).map(String)));
+        const rows = [];
+        for (const j of list) {
+            try {
+                const r = db.prepare('SELECT jid, muted, updated_ts FROM webchat_status_mutes WHERE jid = ?').get(j);
+                if (r) rows.push({ jid: r.jid, muted: !!r.muted, updatedTs: Number(r.updated_ts || 0) });
+            } catch (_) {}
+        }
+        return rows;
+    }
+
+    function isStatusMuted(jids) {
+        const rows = getStatusMuteRows(jids);
+        if (!rows.length) return false;
+        // Newest update across PN & LID aliases wins so an unhide on LID isn't undone by an older hide on PN.
+        rows.sort((a, b) => (b.updatedTs || 0) - (a.updatedTs || 0));
+        return Boolean(rows[0].muted);
+    }
+
+    function listStatusMutes() {
+        try {
+            return db.prepare('SELECT jid, muted, updated_ts FROM webchat_status_mutes').all()
+                .map((r) => ({ jid: r.jid, muted: !!r.muted, updatedTs: Number(r.updated_ts || 0) }));
+        } catch (_) {
+            return [];
+        }
     }
 
     function chatCount() {
@@ -2021,6 +2080,10 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         clearChatMessages,
         setChatMute,
         getChatMuteEnd,
+        setStatusMute,
+        getStatusMuteRows,
+        isStatusMuted,
+        listStatusMutes,
         chatCount,
         clearSyncedUnread,
         lastIncomingName,

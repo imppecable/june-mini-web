@@ -4049,6 +4049,239 @@ test('19. Live SSE Notification Metadata (incoming messages, muted/archived, gro
     }
 });
 
+test('20. Hidden/Muted Statuses: real regular_high App State Sync (encrypted userStatusMute), LID<->PN resolution, /api/updates filtering, /api/updates/mute & live server_sync', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-hidden-st-'));
+    const mock = createMockSocketFactory();
+    const baileys = require('@whiskeysockets/baileys');
+    const phone = '2348158109977';
+    const visiblePn = '2348011112222@s.whatsapp.net';
+    const hiddenPn = '2348033334444@s.whatsapp.net';
+    const lidMutedPn = '2348055556666@s.whatsapp.net';
+    const lidMutedLid = '998877665544@lid';
+
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        socketFactory: mock.factory,
+        silent: true,
+        bootSaved: false,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'hidden-st-pass-123' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
+        sock.authState.creds.me = sock.user;
+        sock.authState.creds.registered = true;
+
+        // Provision a real 32-byte WhatsApp AppStateSyncKey inside sock.authState.keys
+        const nodeCrypto = require('crypto');
+        const keyIdBuf = Buffer.from([1, 2, 3, 4, 5, 6]);
+        const keyIdB64 = keyIdBuf.toString('base64');
+        const syncKeyData = { keyData: nodeCrypto.randomBytes(32) };
+        const keyStore = new Map([[keyIdB64, syncKeyData]]);
+        const origGet = sock.authState.keys?.get ? sock.authState.keys.get.bind(sock.authState.keys) : async () => ({});
+        sock.authState.keys = {
+            ...(sock.authState.keys || {}),
+            get: async (type, ids) => {
+                if (type === 'app-state-sync-key') {
+                    const out = {};
+                    for (const id of ids) {
+                        if (keyStore.has(id)) out[id] = keyStore.get(id);
+                    }
+                    return out;
+                }
+                return origGet(type, ids);
+            },
+        };
+        const getKeyForEncode = async (id) => (
+            keyStore.has(id) ? baileys.proto.Message.AppStateSyncKeyData.fromObject(keyStore.get(id)) : undefined
+        );
+
+        // Helper: encrypt real WhatsApp `regular_high` SyncdPatch records for a list of userStatusMute entries
+        const buildRegularHighResponse = async (entries, versionNum = 1) => {
+            let st = baileys.newLTHashState();
+            const patchNodes = [];
+            let ver = versionNum;
+            for (const entry of entries) {
+                const enc = await baileys.encodeSyncdPatch(
+                    {
+                        syncAction: {
+                            userStatusMuteAction: { muted: !!entry.muted },
+                            timestamp: entry.ts || Date.now(),
+                        },
+                        index: ['userStatusMute', entry.jid],
+                        type: 'regular_high',
+                        apiVersion: 7,
+                        operation: baileys.proto.SyncdMutation.SyncdOperation.SET,
+                    },
+                    keyIdB64,
+                    st,
+                    getKeyForEncode
+                );
+                st = enc.state;
+                const patchObj = { ...enc.patch, version: { version: ver++ } };
+                patchNodes.push({
+                    tag: 'patch',
+                    attrs: {},
+                    content: baileys.proto.SyncdPatch.encode(patchObj).finish(),
+                });
+            }
+            return {
+                tag: 'iq',
+                attrs: { type: 'result' },
+                content: [{
+                    tag: 'sync',
+                    attrs: {},
+                    content: [{
+                        tag: 'collection',
+                        attrs: { name: 'regular_high', version: String(ver), has_more_patches: 'false' },
+                        content: [{ tag: 'patches', attrs: {}, content: patchNodes }],
+                    }],
+                }],
+            };
+        };
+
+        const t0 = Date.now() - 30_000;
+        let currentServerMutes = [
+            { jid: hiddenPn, muted: true, ts: t0 },
+            { jid: lidMutedLid, muted: true, ts: t0 },
+        ];
+        const origQuery = sock.query ? sock.query.bind(sock) : async () => ({ tag: 'iq', attrs: { type: 'result' }, content: [] });
+        sock.query = async (node) => {
+            if (node?.attrs?.xmlns === 'w:sync:app:state') {
+                return buildRegularHighResponse(currentServerMutes, 1);
+            }
+            return origQuery(node);
+        };
+
+        const sentAppPatches = [];
+        sock.appPatch = async (patchCreate) => {
+            sentAppPatches.push(patchCreate);
+        };
+
+        sock.ev.emit('connection.update', { connection: 'open' });
+        sock.ev.emit('lid-mapping.update', { lid: lidMutedLid, pn: lidMutedPn });
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        // Seed normal DM chats + 24h status updates for all 3 contacts
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [
+                {
+                    key: { remoteJid: visiblePn, id: 'DM_VIS_1', fromMe: false },
+                    pushName: 'Visible Friend',
+                    messageTimestamp: nowSec,
+                    message: { conversation: 'Hi there' },
+                },
+                {
+                    key: { remoteJid: hiddenPn, id: 'DM_HID_1', fromMe: false },
+                    pushName: 'Hidden Hope',
+                    messageTimestamp: nowSec,
+                    message: { conversation: 'Hey' },
+                },
+                {
+                    key: { remoteJid: 'status@broadcast', participant: visiblePn, id: 'ST_VIS_1', fromMe: false },
+                    pushName: 'Visible Friend',
+                    messageTimestamp: nowSec - 10,
+                    message: { extendedTextMessage: { text: 'Visible status!' } },
+                },
+                {
+                    key: { remoteJid: 'status@broadcast', participant: hiddenPn, id: 'ST_HID_1', fromMe: false },
+                    pushName: 'Hidden Hope',
+                    messageTimestamp: nowSec - 5,
+                    message: { extendedTextMessage: { text: 'Muted contact status!' } },
+                },
+                {
+                    key: { remoteJid: 'status@broadcast', participant: lidMutedLid, id: 'ST_LID_1', fromMe: false },
+                    pushName: 'Mary LID',
+                    messageTimestamp: nowSec - 3,
+                    message: { extendedTextMessage: { text: 'Muted via LID!' } },
+                },
+            ],
+        });
+
+        // 1) GET /api/updates triggers read-only `regular_high` app-state sync and filters hidden statuses apart!
+        const upd1 = await reqJson(base, '/api/updates', { cookie });
+        assert.equal(upd1.status, 200);
+        const visSenders1 = (upd1.json.statuses || []).map((s) => s.sender);
+        const hidSenders1 = (upd1.json.hiddenStatuses || []).map((s) => s.sender);
+        assert.deepEqual(visSenders1, [visiblePn], 'Only unmuted contacts appear in main visible Status strip');
+        assert.ok(hidSenders1.includes(hiddenPn), 'PN-muted contact moved to hiddenStatuses[]');
+        assert.ok(hidSenders1.includes(lidMutedPn), 'LID-muted contact resolved to canonical PN and moved to hiddenStatuses[]');
+
+        // 2) Chats list suppresses green status ring for hidden contacts
+        const chatsRes = await reqJson(base, '/api/chats', { cookie });
+        const visChat = (chatsRes.json.chats || []).find((c) => c.jid === visiblePn);
+        const hidChat = (chatsRes.json.chats || []).find((c) => c.jid === hiddenPn);
+        assert.equal(visChat?.hasStatus, true, 'Visible contact retains status ring in Chats list');
+        assert.equal(hidChat?.hasStatus, false, 'Hidden contact does not show green status ring in Chats list');
+
+        // 3) Status Viewer detail reports `hidden: true` for hidden contact
+        const stDetail = await reqJson(base, `/api/updates/status?sender=${encodeURIComponent(hiddenPn)}`, { cookie });
+        assert.equal(stDetail.status, 200);
+        assert.equal(stDetail.json.hidden, true);
+
+        // 4) Unhide `lidMutedPn` via POST /api/updates/mute -> sends WhatsApp Web `userStatusMute` patch for BOTH PN & LID!
+        const unhideRes = await reqJson(base, '/api/updates/mute', {
+            method: 'POST',
+            cookie,
+            body: { sender: lidMutedPn, muted: false },
+        });
+        assert.equal(unhideRes.status, 200);
+        assert.equal(unhideRes.json.muted, false);
+        assert.ok(
+            sentAppPatches.some((p) => p.type === 'regular_high' && p.apiVersion === 7 && p.index?.[0] === 'userStatusMute' && p.index?.[1] === lidMutedLid && p.syncAction?.userStatusMuteAction?.muted === false),
+            'Unhiding sends regular_high v7 userStatusMute=false patch for linked LID address'
+        );
+        const upd2 = await reqJson(base, '/api/updates', { cookie });
+        assert.ok((upd2.json.statuses || []).some((s) => s.sender === lidMutedPn), 'Unhidden contact immediately returns to main Status strip');
+        assert.ok(!(upd2.json.hiddenStatuses || []).some((s) => s.sender === lidMutedPn), 'Unhidden contact removed from hiddenStatuses[]');
+
+        // 5) Hide `visiblePn` via POST /api/updates/mute -> sends regular_high v7 patch and moves to hiddenStatuses[]
+        const hideRes = await reqJson(base, '/api/updates/mute', {
+            method: 'POST',
+            cookie,
+            body: { sender: visiblePn, muted: true },
+        });
+        assert.equal(hideRes.status, 200);
+        assert.equal(hideRes.json.muted, true);
+        assert.ok(
+            sentAppPatches.some((p) => p.type === 'regular_high' && p.apiVersion === 7 && p.index?.[0] === 'userStatusMute' && p.index?.[1] === visiblePn && p.syncAction?.userStatusMuteAction?.muted === true),
+            'Hiding sends regular_high v7 userStatusMute=true patch'
+        );
+        const upd3 = await reqJson(base, '/api/updates', { cookie });
+        assert.ok(!(upd3.json.statuses || []).some((s) => s.sender === visiblePn), 'Newly hidden contact removed from main Status strip');
+        assert.ok((upd3.json.hiddenStatuses || []).some((s) => s.sender === visiblePn), 'Newly hidden contact appears in hiddenStatuses[]');
+
+        // 6) Live phone unhide via `CB:notification,type:server_sync` (collection regular_high) updates June Web automatically!
+        currentServerMutes = [
+            { jid: hiddenPn, muted: false, ts: Date.now() + 5000 },
+            { jid: visiblePn, muted: true, ts: Date.now() + 5000 },
+        ];
+        sock.ws.emit('CB:notification,type:server_sync', {
+            tag: 'notification',
+            attrs: { type: 'server_sync', from: 's.whatsapp.net' },
+            content: [{ tag: 'collection', attrs: { name: 'regular_high', version: '9' } }],
+        });
+        await new Promise((r) => setTimeout(r, 950));
+        const upd4 = await reqJson(base, '/api/updates', { cookie });
+        assert.ok((upd4.json.statuses || []).some((s) => s.sender === hiddenPn), 'Live server_sync unhide from phone moves contact back to visible Status strip');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

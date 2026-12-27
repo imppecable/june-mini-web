@@ -626,6 +626,11 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             try { sess.webChatHandle?.handleRawNewsletterNotification?.(node); } catch (_) {}
         });
 
+        sock.ws?.on?.('CB:notification,type:server_sync', (node) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleRawServerSyncNotification?.(node); } catch (_) {}
+        });
+
         sock.ws?.on?.('CB:notification,type:account_sync', (node) => {
             if (!isCurrent()) return;
             try {

@@ -60,7 +60,17 @@ const {
     isForwardedMsg, isViewOnceMsg, viewOnceInfo, viewOnceLabel, toLongNumber,
 } = require('./webChatText');
 const { decryptEdit } = require('./msgSecret');
-const { proto: waProto, getBinaryNodeChild, getBinaryNodeChildren, generateMessageIDV2 } = require('@whiskeysockets/baileys');
+const {
+    proto: waProto,
+    getBinaryNodeChild,
+    getBinaryNodeChildren,
+    generateMessageIDV2,
+    extractSyncdPatches,
+    decodeSyncdSnapshot,
+    decodeSyncdMutations,
+    downloadExternalPatch,
+    newLTHashState,
+} = require('@whiskeysockets/baileys');
 const { createWebChatStore } = require('./webChatStore');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -2497,11 +2507,19 @@ function attachChatUI(app, deps) {
         try {
             const value = syncAction?.syncAction?.value;
             if (!value) return 0;
+            const idx = Array.isArray(syncAction.index) ? syncAction.index : [];
+            if (value.userStatusMuteAction != null || idx[0] === 'userStatusMute') {
+                const targetJid = stripDeviceJid(idx[1] || '');
+                if (targetJid) {
+                    const muted = Boolean(value.userStatusMuteAction?.muted);
+                    const ts = toTsMs(value.timestamp) || Date.now();
+                    return handleUserStatusMute({ jid: targetJid, muted, timestamp: ts }) ? 1 : 0;
+                }
+            }
             const callAction = value.callLogAction;
             const rec = callAction?.callLogRecord;
             if (!rec) return 0;
 
-            const idx = Array.isArray(syncAction.index) ? syncAction.index : [];
             const idxStrings = idx.slice(1).map((x) => (x != null ? String(x).trim() : '')).filter(Boolean);
             const indexPeerJids = idxStrings.filter((s) => s.includes('@'));
             const fallbackCallId = !rec.callId
@@ -2518,6 +2536,245 @@ function attachChatUI(app, deps) {
         } catch (_) {
             return 0;
         }
+    }
+
+    /* ── Hidden / Muted Statuses (WhatsApp App State `userStatusMute` in `regular_high`) ── */
+    let statusMutesSyncedAt = 0;
+    let statusMutesSyncPromise = null;
+    let serverSyncDebounceTimer = null;
+
+    function statusMuteAliasesFor(senderJids) {
+        const list = Array.isArray(senderJids) ? senderJids : [senderJids];
+        const out = new Set();
+        for (const raw of list) {
+            if (!raw) continue;
+            const s = stripDeviceJid(String(raw));
+            if (!s) continue;
+            out.add(s);
+            const canon = canonicalChat(s);
+            if (canon) {
+                out.add(canon);
+                for (const r of getJidMap().related(canon)) {
+                    if (r) out.add(stripDeviceJid(r));
+                }
+            }
+            for (const r of getJidMap().related(s)) {
+                if (r) out.add(stripDeviceJid(r));
+            }
+        }
+        return Array.from(out);
+    }
+
+    function isStatusHiddenFor(senderJids) {
+        const aliases = statusMuteAliasesFor(senderJids);
+        if (!aliases.length) return false;
+        if (aliases.some((j) => isOwnCallJid(j))) return false;
+        return Boolean(chatStore.isStatusMuted?.(aliases));
+    }
+
+    function handleUserStatusMute({ jid, muted, timestamp = Date.now(), emit = true } = {}) {
+        const clean = stripDeviceJid(jid || '');
+        if (!clean || isOwnCallJid(clean)) return false;
+        const ts = toTsMs(timestamp) || Date.now();
+        const canon = canonicalChat(clean) || clean;
+        const changedRaw = chatStore.setStatusMute?.(clean, !!muted, ts);
+        const changedCanon = canon !== clean ? chatStore.setStatusMute?.(canon, !!muted, ts) : false;
+        // When unhiding, reconcile every known PN/LID alias so a hide stored under the other address never sticks.
+        let changedAlias = false;
+        if (!muted) {
+            for (const alias of statusMuteAliasesFor([clean, canon])) {
+                if (alias !== clean && alias !== canon) {
+                    if (chatStore.setStatusMute?.(alias, false, ts)) changedAlias = true;
+                }
+            }
+        }
+        const changed = Boolean(changedRaw || changedCanon || changedAlias);
+        if (changed && emit) {
+            emitEvent('updates', { statusMuteChanged: true, sender: canon, muted: !!muted });
+            emitEvent('chats', { statusMuteChanged: true, jid: canon });
+        }
+        return changed;
+    }
+
+    async function syncStatusMutesFromWhatsApp(sockOverride = null, { force = false } = {}) {
+        const sock = sockOverride || getSock();
+        if (!sock || typeof sock.query !== 'function' || !sock.authState?.keys?.get) return { ok: false, count: 0 };
+        if (!force && statusMutesSyncedAt && (Date.now() - statusMutesSyncedAt) < 120000) {
+            return { ok: true, cached: true, count: 0 };
+        }
+        if (statusMutesSyncPromise) return statusMutesSyncPromise;
+
+        statusMutesSyncPromise = (async () => {
+            const syncStartedAt = Date.now();
+            const keyCache = new Map();
+            const getAppStateSyncKey = async (base64Key) => {
+                if (keyCache.has(base64Key)) return keyCache.get(base64Key) || undefined;
+                try {
+                    const res = await sock.authState.keys.get('app-state-sync-key', [base64Key]);
+                    const rawKey = res?.[base64Key];
+                    if (!rawKey) {
+                        keyCache.set(base64Key, null);
+                        return undefined;
+                    }
+                    const keyObj = waProto.Message.AppStateSyncKeyData.fromObject(rawKey);
+                    keyCache.set(base64Key, keyObj);
+                    return keyObj;
+                } catch (_) {
+                    keyCache.set(base64Key, null);
+                    return undefined;
+                }
+            };
+
+            let totalDecoded = 0;
+            let skippedRecords = 0;
+            let changedAny = false;
+            const seenMutedAliases = new Set();
+
+            const recordMutation = (mutation) => {
+                totalDecoded += 1;
+                const idx = Array.isArray(mutation?.index) ? mutation.index : [];
+                const val = mutation?.syncAction?.value;
+                if (!val) return;
+                if (idx[0] !== 'userStatusMute' && val.userStatusMuteAction == null) return;
+                const targetJid = stripDeviceJid(idx[1] || '');
+                if (!targetJid || isOwnCallJid(targetJid)) return;
+                const muted = Boolean(val.userStatusMuteAction?.muted);
+                const ts = toTsMs(val.timestamp) || syncStartedAt;
+                if (muted) {
+                    for (const a of statusMuteAliasesFor(targetJid)) seenMutedAliases.add(a);
+                }
+                if (handleUserStatusMute({ jid: targetJid, muted, timestamp: ts, emit: false })) {
+                    changedAny = true;
+                }
+            };
+
+            const decodeRecordListDefensively = async (records) => {
+                for (const rec of (records || [])) {
+                    try {
+                        await decodeSyncdMutations([rec], newLTHashState(), getAppStateSyncKey, recordMutation, false);
+                    } catch (_) {
+                        skippedRecords += 1;
+                    }
+                }
+            };
+
+            try {
+                let version = 0;
+                let returnSnapshot = true;
+                let pages = 0;
+                let hadCollection = false;
+
+                while (pages < 8) {
+                    pages += 1;
+                    const resNode = await withTimeout(sock.query({
+                        tag: 'iq',
+                        attrs: {
+                            to: 's.whatsapp.net',
+                            xmlns: 'w:sync:app:state',
+                            type: 'set',
+                        },
+                        content: [{
+                            tag: 'sync',
+                            attrs: {},
+                            content: [{
+                                tag: 'collection',
+                                attrs: {
+                                    name: 'regular_high',
+                                    version: String(version),
+                                    return_snapshot: returnSnapshot ? 'true' : 'false',
+                                },
+                            }],
+                        }],
+                    }), 10000);
+
+                    const decoded = await extractSyncdPatches(resNode, {});
+                    const col = decoded?.regular_high;
+                    if (!col) break;
+                    hadCollection = true;
+
+                    if (col.snapshot) {
+                        const snapVer = toLongNumber(col.snapshot.version?.version) || 0;
+                        if (snapVer > version) version = snapVer;
+                        try {
+                            const { mutationMap } = await decodeSyncdSnapshot(
+                                'regular_high',
+                                col.snapshot,
+                                getAppStateSyncKey,
+                                undefined,
+                                false
+                            );
+                            for (const k of Object.keys(mutationMap || {})) recordMutation(mutationMap[k]);
+                        } catch (_) {
+                            await decodeRecordListDefensively(col.snapshot.records || []);
+                        }
+                    }
+
+                    for (const patch of (col.patches || [])) {
+                        const pVer = toLongNumber(patch.version?.version) || 0;
+                        if (pVer > version) version = pVer;
+                        const muts = Array.isArray(patch.mutations) ? [...patch.mutations] : [];
+                        if (patch.externalMutations) {
+                            try {
+                                const ext = await downloadExternalPatch(patch.externalMutations, {});
+                                if (Array.isArray(ext?.mutations)) muts.push(...ext.mutations);
+                            } catch (_) {
+                                skippedRecords += 1;
+                            }
+                        }
+                        try {
+                            await decodeSyncdMutations(muts, newLTHashState(), getAppStateSyncKey, recordMutation, false);
+                        } catch (_) {
+                            await decodeRecordListDefensively(muts);
+                        }
+                    }
+
+                    if (!col.hasMorePatches) break;
+                    returnSnapshot = false;
+                }
+
+                // If a complete snapshot decoded cleanly with zero skipped records, clear any stale local
+                // mute whose record no longer exists in WhatsApp's snapshot (e.g. pruned REMOVE mutation).
+                if (hadCollection && skippedRecords === 0 && totalDecoded > 0) {
+                    for (const row of (chatStore.listStatusMutes?.() || [])) {
+                        if (!row.muted) continue;
+                        if (row.updatedTs >= syncStartedAt - 5000) continue;
+                        const aliases = statusMuteAliasesFor(row.jid);
+                        if (!aliases.some((a) => seenMutedAliases.has(a))) {
+                            if (chatStore.setStatusMute?.(row.jid, false, syncStartedAt)) changedAny = true;
+                        }
+                    }
+                }
+
+                if (hadCollection && (totalDecoded > 0 || skippedRecords === 0)) {
+                    statusMutesSyncedAt = Date.now();
+                }
+                if (changedAny) {
+                    emitEvent('updates', { statusMuteChanged: true });
+                    emitEvent('chats', { statusMuteChanged: true });
+                }
+                return { ok: hadCollection, totalDecoded, skippedRecords, mutedCount: seenMutedAliases.size };
+            } catch (_) {
+                return { ok: false, count: 0 };
+            } finally {
+                statusMutesSyncPromise = null;
+            }
+        })();
+
+        return statusMutesSyncPromise;
+    }
+
+    function handleRawServerSyncNotification(node) {
+        try {
+            const cols = getBinaryNodeChildren(node, 'collection');
+            const hasRegularHigh = cols.some((c) => c?.attrs?.name === 'regular_high');
+            if (!hasRegularHigh) return;
+            clearTimeout(serverSyncDebounceTimer);
+            serverSyncDebounceTimer = setTimeout(() => {
+                serverSyncDebounceTimer = null;
+                syncStatusMutesFromWhatsApp(getSock(), { force: true }).catch(() => {});
+            }, 700);
+            serverSyncDebounceTimer.unref?.();
+        } catch (_) {}
     }
 
     function handleHistoryStatus(st) {
@@ -2644,6 +2901,18 @@ function attachChatUI(app, deps) {
                 }).catch(() => {});
             }, 4000);
             timer.unref?.();
+            // Pull hidden/muted statuses (`userStatusMute` in `regular_high`) shortly after connect,
+            // plus one automatic fallback retry if app-state sync keys were still arriving.
+            const muteTimer = setTimeout(() => {
+                if (getSock() !== sock) return;
+                syncStatusMutesFromWhatsApp(sock, { force: true }).catch(() => {});
+            }, 2500);
+            muteTimer.unref?.();
+            const muteRetryTimer = setTimeout(() => {
+                if (getSock() !== sock || statusMutesSyncedAt > 0) return;
+                syncStatusMutesFromWhatsApp(sock, { force: true }).catch(() => {});
+            }, 15000);
+            muteRetryTimer.unref?.();
         } catch (_) {}
     }
 
@@ -5146,6 +5415,7 @@ function attachChatUI(app, deps) {
                 entry.lastTs = cleanItems[cleanItems.length - 1].ts || entry.lastTs;
                 entry.readTs = readTs;
                 entry.unread = cleanItems.filter((it) => (it.ts || 0) > cutoff).length;
+                entry.hidden = !isOwnCallJid(canon) && isStatusHiddenFor(allJids);
             }
         } catch (_) {}
         return byCanon;
@@ -5288,6 +5558,13 @@ function attachChatUI(app, deps) {
 
     app.get('/api/updates', requireAuth, async (req, res) => {
         const since = Date.now() - STATUS_WINDOW_MS;
+        // Sync hidden/muted status list from WhatsApp's `regular_high` app-state collection.
+        // On first load, await briefly so hidden contacts are already filtered out on initial render.
+        if (!statusMutesSyncedAt) {
+            await withTimeout(syncStatusMutesFromWhatsApp(), 2200).catch(() => {});
+        } else {
+            syncStatusMutesFromWhatsApp().catch(() => {});
+        }
         const statusMap = buildActiveStatusMap(since);
         // Discover subscribed/owned/admin channels (e.g. brand-new channels with no posts yet like "Test 400").
         // On the very first load, await up to 2.5s so missing channels appear immediately; afterwards refresh in background.
@@ -5338,15 +5615,28 @@ function attachChatUI(app, deps) {
 
         // Include active 24h Channel Statuses right alongside normal contact statuses in the Status strip
         // (sorted identically: My status -> unviewed newest-first -> viewed newest-first).
-        const statuses = [
-            ...Array.from(statusMap.values()).map((p) => ({
-                sender: p.sender,
-                name: statusNameFor(p.sender, p.pushName),
-                count: p.count,
-                lastTs: p.lastTs,
-                unread: p.unread,
-                fromMe: isOwnCallJid(p.sender),
-            })),
+        // Separate muted/hidden contacts into `hiddenStatuses` matching WhatsApp Web & Android.
+        const sortStatuses = (a, b) => {
+            if (a.fromMe !== b.fromMe) return a.fromMe ? -1 : 1;
+            const aUnread = (a.unread || 0) > 0 ? 1 : 0;
+            const bUnread = (b.unread || 0) > 0 ? 1 : 0;
+            if (aUnread !== bUnread) return bUnread - aUnread;
+            return (b.lastTs || 0) - (a.lastTs || 0);
+        };
+        const allStatuses = [
+            ...Array.from(statusMap.values()).map((p) => {
+                const fromMe = isOwnCallJid(p.sender);
+                const hidden = !fromMe && Boolean(p.hidden);
+                return {
+                    sender: p.sender,
+                    name: statusNameFor(p.sender, p.pushName),
+                    count: p.count,
+                    lastTs: p.lastTs,
+                    unread: p.unread,
+                    fromMe,
+                    hidden,
+                };
+            }),
             ...channels
                 .filter((ch) => (ch.statusCount || 0) > 0)
                 .map((ch) => ({
@@ -5357,15 +5647,12 @@ function attachChatUI(app, deps) {
                     unread: ch.statusUnread,
                     fromMe: false,
                     isChannelStatus: true,
+                    hidden: isStatusHiddenFor([ch.jid]),
                 })),
-        ].sort((a, b) => {
-            if (a.fromMe !== b.fromMe) return a.fromMe ? -1 : 1;
-            const aUnread = (a.unread || 0) > 0 ? 1 : 0;
-            const bUnread = (b.unread || 0) > 0 ? 1 : 0;
-            if (aUnread !== bUnread) return bUnread - aUnread;
-            return (b.lastTs || 0) - (a.lastTs || 0);
-        });
-        res.json({ ok: true, statuses, channels });
+        ];
+        const statuses = allStatuses.filter((s) => !s.hidden).sort(sortStatuses);
+        const hiddenStatuses = allStatuses.filter((s) => s.hidden).sort(sortStatuses);
+        res.json({ ok: true, statuses, hiddenStatuses, channels });
     });
 
     function hydrateChannelStatusItem(item) {
@@ -5426,6 +5713,7 @@ function attachChatUI(app, deps) {
                 isChannelStatus: true,
                 name: meta.name || channelNames.get(sender) || sender.split('@')[0],
                 firstUnreadIndex: firstUnread >= 0 ? firstUnread : 0,
+                hidden: isStatusHiddenFor([sender]),
                 items: rawItems.map(hydrateChannelStatusItem),
             });
         }
@@ -5439,8 +5727,56 @@ function attachChatUI(app, deps) {
             sender: canon,
             name: statusNameFor(canon, rawItems[rawItems.length - 1]?.pushName),
             firstUnreadIndex: firstUnread >= 0 ? firstUnread : 0,
+            hidden: !isOwnCallJid(canon) && isStatusHiddenFor(related),
             items: rawItems.map(hydrateStatusItem),
         });
+    });
+
+    app.post('/api/updates/mute', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { sender, muted } = req.body || {};
+            if (typeof sender !== 'string' || !JID_RE.test(sender)) {
+                return res.status(400).json({ ok: false, error: 'invalid sender' });
+            }
+            const canon = canonicalChat(sender) || stripDeviceJid(sender);
+            if (!canon || isOwnCallJid(canon)) {
+                return res.status(400).json({ ok: false, error: 'cannot hide your own status updates' });
+            }
+            const nextMuted = Boolean(muted);
+            const nowTs = Date.now();
+            const sock = getSock();
+            if (!sock) return res.status(503).json({ ok: false, error: 'bot is not connected' });
+
+            // Send WhatsApp Web's official `userStatusMute` app-state patch (`regular_high`, apiVersion 7).
+            // When unhiding, also clear any alternate LID/PN address that previously held a mute record.
+            if (typeof sock.appPatch === 'function') {
+                const aliases = statusMuteAliasesFor([canon, sender]);
+                const existingMutedRows = (chatStore.getStatusMuteRows?.(aliases) || []).filter((r) => r.muted);
+                const targets = nextMuted
+                    ? [canon]
+                    : Array.from(new Set([canon, ...existingMutedRows.map((r) => r.jid)].filter(Boolean)));
+                for (const targetJid of targets) {
+                    await withTimeout(sock.appPatch({
+                        syncAction: {
+                            userStatusMuteAction: { muted: nextMuted },
+                            timestamp: nowTs,
+                        },
+                        index: ['userStatusMute', targetJid],
+                        type: 'regular_high',
+                        apiVersion: 7,
+                        operation: waProto.SyncdMutation.SyncdOperation.SET,
+                    }), 12000);
+                }
+            }
+
+            handleUserStatusMute({ jid: canon, muted: nextMuted, timestamp: nowTs, emit: true });
+            if (sender !== canon) {
+                handleUserStatusMute({ jid: sender, muted: nextMuted, timestamp: nowTs, emit: false });
+            }
+            res.json({ ok: true, sender: canon, muted: nextMuted });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e?.message || String(e) });
+        }
     });
 
     app.post('/api/updates/viewed', requireAuth, jsonParser, async (req, res) => {
@@ -6071,7 +6407,7 @@ function attachChatUI(app, deps) {
                 ? (c.lastSender || null)
                 : null;
             const statusEntry = (!c.isGroup && !isBlocked) ? activeStatusMap.get(c.jid) : null;
-            const hasStatus = !!statusEntry;
+            const hasStatus = !!statusEntry && !statusEntry.hidden;
             const statusViewed = hasStatus && statusEntry.unread === 0;
             return {
                 jid: c.jid,
@@ -10567,6 +10903,9 @@ function attachChatUI(app, deps) {
         handleNewsletterView,
         handleNewsletterStatus,
         handleRawNewsletterNotification,
+        handleRawServerSyncNotification,
+        handleUserStatusMute,
+        syncStatusMutesFromWhatsApp,
         handleMetaAiSync,
         invalidateJoinRequests,
         bootstrapChats,

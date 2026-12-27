@@ -221,6 +221,8 @@ let svActiveFill = null;
 let svMedia = null;
 let svSender = null;
 let svDidView = false;
+let svHidden = false;
+let svCanHide = false;
 const svPausedReasons = new Set();
 
 function svAvatarFallbackDataUri(name) {
@@ -532,8 +534,49 @@ async function svReshareStatus() {
   }
 }
 
+function svSyncHideButton() {
+  const btn = $('sv-hide-btn');
+  if (!btn) return;
+  btn.hidden = !svCanHide;
+  if (!svCanHide) return;
+  btn.innerHTML = iconHtml(svHidden ? 'eye' : 'eyeOff');
+  const label = svHidden ? 'Unhide status updates' : 'Hide status updates';
+  btn.title = label;
+  btn.setAttribute('aria-label', label);
+}
+
+async function svToggleHideStatus() {
+  const btn = $('sv-hide-btn');
+  if (!svSender || !svCanHide || !btn || btn.disabled) return;
+  const nextMuted = !svHidden;
+  btn.disabled = true;
+  svAddPause('hide');
+  try {
+    await postJson('/api/updates/mute', { sender: svSender, muted: nextMuted });
+    svHidden = nextMuted;
+    svSyncHideButton();
+    if (nextMuted) {
+      svDidView = true;
+      closeStatusViewer();
+    } else {
+      callbacks.onStatusViewed?.();
+    }
+  } catch (err) {
+    toast(err.message || (nextMuted ? 'Could not hide status updates' : 'Could not unhide status updates'));
+  } finally {
+    btn.disabled = false;
+    svRemovePause('hide');
+  }
+}
+
 function bindStatusViewer() {
   $('sv-close')?.addEventListener('click', closeStatusViewer);
+  const hideBtn = $('sv-hide-btn');
+  hideBtn?.addEventListener('pointerdown', (ev) => ev.preventDefault());
+  hideBtn?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    svToggleHideStatus();
+  });
 
   // Unified pointer gestures on stage: quick tap left/right, press-and-hold to pause, drag to seek
   const stage = $('sv-stage');
@@ -771,6 +814,11 @@ export async function openStatusViewer(poster) {
     if (!svItems.length) { toast('No active status items'); return; }
     svSender = r.sender || rawSender;
     svDidView = false;
+    svHidden = Boolean(r.hidden ?? poster?.hidden);
+    const isOwnPoster = Boolean(poster?.fromMe) || svItems.every((it) => it.fromMe);
+    const isChanPoster = Boolean(r.isChannelStatus || poster?.isChannelStatus || String(svSender).endsWith('@newsletter'));
+    svCanHide = !isOwnPoster && !isChanPoster;
+    svSyncHideButton();
     const startIdx = Number(r.firstUnreadIndex);
     svIdx = (Number.isInteger(startIdx) && startIdx >= 0 && startIdx < svItems.length) ? startIdx : 0;
     const displayName = poster?.name || r.name || svSender.split('@')[0];
