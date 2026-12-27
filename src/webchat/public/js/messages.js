@@ -174,7 +174,7 @@ function updateSelectBarUI() {
   const n = state.selectedMsgIds.size;
   const countEl = $('select-count');
   if (countEl) countEl.textContent = `${n} selected`;
-  for (const id of ['select-star', 'select-fwd', 'select-del']) {
+  for (const id of ['select-copy', 'select-star', 'select-fwd', 'select-del']) {
     const b = $(id);
     if (b) b.disabled = n === 0;
   }
@@ -210,8 +210,107 @@ function findCurrentMsgById(id) {
   return state.memory.find((m) => String(m.id) === k) || state.history.find((m) => String(m.id) === k) || null;
 }
 
+async function copyToClipboard(text) {
+  const str = String(text ?? '');
+  if (!str) return false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(str);
+      return true;
+    } catch (_) {}
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = str;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return !!ok;
+  } catch (_) {
+    return false;
+  }
+}
+
+function formatCopyStamp(ts) {
+  const d = ts ? new Date(ts) : new Date();
+  const mon = d.getMonth() + 1;
+  const day = d.getDate();
+  let h = d.getHours();
+  const ampm = h >= 12 ? 'PM' : 'AM';
+  h = h % 12 || 12;
+  const min = String(d.getMinutes()).padStart(2, '0');
+  return `${mon}/${day}, ${h}:${min} ${ampm}`;
+}
+
+function copySenderOf(m) {
+  if (m.fromMe) {
+    return state.meName || (state.myNumber ? '+' + state.myNumber : 'You');
+  }
+  if (!state.currentIsGroup && state.currentName) {
+    return state.currentName;
+  }
+  if (m.pushName) return m.pushName;
+  const num = String(m.sender || state.currentJid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+  return num ? '+' + num : 'Unknown';
+}
+
+function copyBodyOf(m) {
+  if (m.deleted) return 'This message was deleted';
+  const txt = typeof m.text === 'string' ? m.text.trim() : '';
+  if (txt) return txt;
+  if (m.media) {
+    if (m.media.kind === 'video' && m.media.ptv) return '[Video note]';
+    if (m.media.kind === 'document' && m.media.fileName) return `[Document: ${m.media.fileName}]`;
+    return `[${MEDIA_LABELS[m.media.kind] || 'Media'}]`;
+  }
+  if (m.poll?.name) return `[Poll: ${m.poll.name}]`;
+  if (m.event?.name) return `[Event: ${m.event.name}]`;
+  if (m.contacts?.length) {
+    const names = m.contacts.map((c) => c.name || (c.phone ? '+' + c.phone : 'Contact')).join(', ');
+    return `[Contact: ${names}]`;
+  }
+  if (m.callLog) return m.text || '[Call]';
+  return '';
+}
+
+function formatSelectedMessagesForCopy(ids) {
+  const idSet = new Set(ids.map(String));
+  // Preserve exact chronological chat order (history -> memory)
+  const ordered = [];
+  const seen = new Set();
+  for (const m of [...state.history, ...state.memory]) {
+    const k = m?.id != null ? String(m.id) : '';
+    if (!k || !idSet.has(k) || seen.has(k)) continue;
+    seen.add(k);
+    ordered.push(m);
+  }
+  ordered.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  return ordered
+    .map((m) => `[${formatCopyStamp(m.ts)}] ${copySenderOf(m)}: ${copyBodyOf(m)}`)
+    .join('\n');
+}
+
 function bindSelectBar() {
   $('select-cancel')?.addEventListener('click', () => setSelectMode(false));
+
+  $('select-copy')?.addEventListener('click', async () => {
+    const ids = [...state.selectedMsgIds];
+    if (!ids.length) return;
+    const text = formatSelectedMessagesForCopy(ids);
+    if (!text) {
+      toast('Nothing to copy');
+      return;
+    }
+    const ok = await copyToClipboard(text);
+    setSelectMode(false);
+    toast(ok ? (ids.length === 1 ? 'Message copied' : `Copied ${ids.length} messages`) : 'Copy unavailable');
+  });
 
   $('select-star')?.addEventListener('click', async () => {
     const ids = [...state.selectedMsgIds];
@@ -2619,8 +2718,9 @@ function openMessageContext(m, bubble) {
     addItem('reply', 'Reply', () => callbacks.onReply(m));
   }
   if (m.text && !m.deleted) {
-    addItem('copy', 'Copy', () => {
-      navigator.clipboard?.writeText(m.text).then(() => toast('Copied to clipboard')).catch(() => toast('Copy unavailable'));
+    addItem('copy', 'Copy', async () => {
+      const ok = await copyToClipboard(m.text);
+      toast(ok ? 'Copied to clipboard' : 'Copy unavailable');
     });
   }
   if (showRx && expandReactions) {

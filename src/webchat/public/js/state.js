@@ -36,6 +36,7 @@ export const state = {
   connected: false,
   botState: 'connecting',
   myNumber: null,
+  meName: '',
   sseConnected: false,
   syncing: false,
   syncInfo: null,
