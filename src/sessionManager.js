@@ -608,7 +608,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
 
         sock.ev.on('newsletter.status', (cs) => {
             if (!isCurrent()) return;
-            try { sess.webChatHandle?.handleNewsletterStatus?.(cs); } catch (_) {}
+            try { sess.webChatHandle?.handleNewsletterStatus?.(cs, { fromLive: true }); } catch (_) {}
         });
 
         sock.ws?.on?.('CB:receipt', (node) => {

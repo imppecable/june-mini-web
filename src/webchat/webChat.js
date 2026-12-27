@@ -4119,9 +4119,10 @@ function attachChatUI(app, deps) {
         return task;
     }
 
-    function handleNewsletterStatus(cs) {
+    function handleNewsletterStatus(cs, { fromLive = false } = {}) {
         try {
             if (!cs || !cs.channelJid || !String(cs.channelJid).endsWith('@newsletter')) return false;
+            if (cs.type === 'reaction') return false;
             const channelJid = String(cs.channelJid);
             const realStanzaId = String(cs.id || '').trim();
             const serverId = String(cs.serverId || '').trim();
@@ -4130,6 +4131,18 @@ function attachChatUI(app, deps) {
             const rawTs = Number(cs.messageTimestamp || 0);
             const tsMs = rawTs > 1e12 ? rawTs : (rawTs > 0 ? rawTs * 1000 : Date.now());
             if (Date.now() - tsMs > STATUS_WINDOW_MS) return false;
+
+            // Step 0 (matches WAWebHandleNewsletterStatus / WASmaxOutStatusDeliverStatusAckMixin):
+            // junexbaileys@1.5.x omits the delivery ack on incoming newsletter <status> stanzas.
+            if (fromLive && realStanzaId) {
+                const sock = getSock();
+                if (sock && typeof sock.sendNode === 'function') {
+                    const ackAttrs = { to: channelJid, class: 'status', id: realStanzaId };
+                    if (typeof cs.type === 'string' && cs.type.trim()) ackAttrs.type = cs.type.trim();
+                    Promise.resolve(sock.sendNode({ tag: 'ack', attrs: ackAttrs })).catch(() => {});
+                }
+            }
+
             const msg = cs.message || (cs.text ? {
                 extendedTextMessage: {
                     text: cs.text,
@@ -4150,6 +4163,7 @@ function attachChatUI(app, deps) {
                     participant: channelJid,
                     ...(serverId ? { server_id: serverId } : {}),
                     ...(realStanzaId ? { stanza_id: realStanzaId } : {}),
+                    ...(cs.type ? { status_type: String(cs.type) } : {}),
                 },
                 message: msg,
                 messageTimestamp: Math.floor(tsMs / 1000),
@@ -4166,23 +4180,65 @@ function attachChatUI(app, deps) {
         }
     }
 
-    function genNewsletterStanzaId(sock) {
-        try {
-            if (typeof generateMessageIDV2 === 'function') {
-                return generateMessageIDV2(sock?.authState?.creds?.me?.id || sock?.user?.id);
-            }
-        } catch (_) {}
+    function genChannelStatusStanzaId() {
+        // Matches WAWebMsgKey.newId() (3EB0 + 18 uppercase hex chars = 22-char stanza ID).
         return '3EB0' + crypto.randomBytes(9).toString('hex').toUpperCase();
+    }
+
+    function parsePositiveServerId(value) {
+        const s = String(value || '').trim();
+        return /^[1-9]\d*$/.test(s) ? s : '';
+    }
+
+    function waitForWsAck(sock, predicate, timeoutMs = 2500) {
+        const ws = sock?.ws;
+        if (!ws || typeof ws.on !== 'function' || typeof ws.off !== 'function') {
+            return { promise: Promise.resolve(null), cancel: () => {} };
+        }
+        let settled = false;
+        let timer = null;
+        let onAck = null;
+        let resolveFn = null;
+        const cleanup = () => {
+            if (timer) { clearTimeout(timer); timer = null; }
+            if (onAck) {
+                try { ws.off('CB:ack', onAck); } catch (_) {}
+                onAck = null;
+            }
+        };
+        const finish = (res) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (resolveFn) resolveFn(res);
+        };
+        const promise = new Promise((resolve) => {
+            resolveFn = resolve;
+            onAck = (node) => {
+                const attrs = node?.attrs || {};
+                if (predicate(attrs, node)) {
+                    finish({
+                        matched: true,
+                        error: attrs.error !== undefined ? String(attrs.error) : null,
+                        attrs,
+                    });
+                }
+            };
+            timer = setTimeout(() => finish({ matched: false, error: null, attrs: null }), timeoutMs);
+            timer.unref?.();
+            ws.on('CB:ack', onAck);
+        });
+        return { promise, cancel: () => finish(null) };
     }
 
     async function resolveChannelStatusIds(channelJid, itemId, { refresh = false } = {}) {
         const lookup = () => {
             const raw = store?.messages?.get('channel_status@broadcast')?.get(itemId)
                 || chatStore.getRaw?.('channel_status@broadcast', itemId);
-            let serverId = String(raw?.key?.server_id || '').trim();
+            let serverId = parsePositiveServerId(raw?.key?.server_id);
             if (!serverId) {
                 const m = /^CS_(\d+)$/.exec(String(itemId || ''));
-                if (m) serverId = m[1];
+                if (m) serverId = parsePositiveServerId(m[1]);
             }
             const rawStanzaId = String(raw?.key?.stanza_id || '').trim();
             const stanzaId = rawStanzaId || (itemId && !String(itemId).startsWith('CS_') ? String(itemId) : '');
@@ -4196,193 +4252,174 @@ function attachChatUI(app, deps) {
         return found;
     }
 
+    // Matches WhatsApp Web's exact 2-step channel status view pipeline (verified live in wdp-web):
+    // 1. Multi-device read-self sync (WAWebSendReadReceiptJob.markStatusRead, no participant):
+    //    <receipt to="@newsletter" type="read-self" class="status" id="<stanzaId>" t="<unixSec>"/>
+    // 2. PublishView RPC (WAWebNewsletterStatusViewReceiptUtils / WASmaxReceiptPublishViewRPC):
+    //    <receipt to="@newsletter" class="status" type="view" id="<stanzaId>">
+    //      <list><item server_id="<serverId>"/></list>
+    //    </receipt>
     async function sendChannelStatusViewReceipts(sock, channelJid, targetItems = []) {
         if (!sock || !channelJid || !targetItems.length) return { viewSent: false, readSelfSent: false };
-        const serverIds = [];
-        const readSelfIds = [];
+        const entries = [];
         for (const item of targetItems) {
-            const { serverId, stanzaId } = await resolveChannelStatusIds(channelJid, item.id, { refresh: false });
-            if (serverId && /^\d+$/.test(serverId) && !serverIds.includes(serverId)) serverIds.push(serverId);
-            const readId = stanzaId || serverId;
-            if (readId && !readSelfIds.includes(readId)) readSelfIds.push(readId);
+            const { serverId, stanzaId } = await resolveChannelStatusIds(channelJid, item.id, { refresh: true });
+            const receiptId = stanzaId || serverId;
+            if (!receiptId && !serverId) continue;
+            entries.push({ receiptId, stanzaId, serverId });
         }
-        if (!serverIds.length && targetItems.length) {
-            await fetchOneChannelStatus(channelJid, { force: true }).catch(() => {});
-            for (const item of targetItems) {
-                const { serverId, stanzaId } = await resolveChannelStatusIds(channelJid, item.id, { refresh: false });
-                if (serverId && /^\d+$/.test(serverId) && !serverIds.includes(serverId)) serverIds.push(serverId);
-                const readId = stanzaId || serverId;
-                if (readId && !readSelfIds.includes(readId)) readSelfIds.push(readId);
-            }
-        }
+        if (!entries.length) return { viewSent: false, readSelfSent: false };
 
         let viewSent = false;
         let readSelfSent = false;
+        const send = typeof sock.sendNode === 'function'
+            ? (node) => sock.sendNode(node)
+            : (typeof sock.query === 'function' ? (node) => withTimeout(sock.query(node, 4000), 4500) : null);
+        if (!send) return { viewSent: false, readSelfSent: false };
 
-        // 1) Official WhatsApp newsletter view-count receipt (increments owner's view count):
-        //    <receipt to="...@newsletter" type="view" id="..."><list><item server_id="..."/></list></receipt>
-        if (serverIds.length) {
-            const buildViewNode = (withStatusClass) => ({
+        const nowSec = String(Math.floor(Date.now() / 1000));
+        for (const entry of entries) {
+            const readSelfNode = entry.receiptId ? {
                 tag: 'receipt',
                 attrs: {
-                    ...(withStatusClass ? { class: 'status' } : {}),
                     to: channelJid,
+                    type: 'read-self',
+                    class: 'status',
+                    id: entry.receiptId,
+                    t: nowSec,
+                },
+            } : null;
+
+            const viewNode = entry.serverId ? {
+                tag: 'receipt',
+                attrs: {
+                    to: channelJid,
+                    class: 'status',
                     type: 'view',
-                    id: genNewsletterStanzaId(sock),
+                    id: entry.stanzaId || genChannelStatusStanzaId(),
                 },
                 content: [{
                     tag: 'list',
                     attrs: {},
-                    content: serverIds.map((sid) => ({
+                    content: [{
                         tag: 'item',
-                        attrs: { server_id: String(sid) },
-                    })),
+                        attrs: { server_id: entry.serverId },
+                    }],
                 }],
-            });
-            if (typeof sock.query === 'function') {
-                try {
-                    const ack1 = await withTimeout(sock.query(buildViewNode(false), 4500), 5000);
-                    if (!ack1?.attrs?.error) {
-                        viewSent = true;
-                    } else {
-                        log(`[ WEB ] Channel status view receipt rejected (${ack1.attrs.error}), retrying with class=status`, 'yellow');
-                        const ack2 = await withTimeout(sock.query(buildViewNode(true), 4500), 5000);
-                        if (!ack2?.attrs?.error) viewSent = true;
-                        else log(`[ WEB ] Channel status class=status view receipt rejected (${ack2.attrs.error})`, 'yellow');
+            } : null;
+
+            let ackWaiter = null;
+            try {
+                if (readSelfNode) {
+                    if (viewNode && typeof sock.sendNode === 'function') {
+                        ackWaiter = waitForWsAck(
+                            sock,
+                            (attrs) => attrs.class === 'receipt'
+                                && attrs.type === 'read-self'
+                                && attrs.id === readSelfNode.attrs.id
+                                && (attrs.from === channelJid || !attrs.from),
+                            1500
+                        );
                     }
-                } catch (err) {
-                    if (typeof sock.sendNode === 'function') {
-                        try {
-                            await sock.sendNode(buildViewNode(false));
-                            viewSent = true;
-                        } catch (_) {}
-                    } else {
-                        log(`[ WEB ] Channel status view receipt error: ${err?.message || err}`, 'yellow');
+                    await send(readSelfNode);
+                    readSelfSent = true;
+                    if (ackWaiter) {
+                        await ackWaiter.promise;
+                        ackWaiter = null;
                     }
                 }
-            } else if (typeof sock.sendNode === 'function') {
-                await sock.sendNode(buildViewNode(false));
-                viewSent = true;
-            } else if (typeof sock.newsletterSendStatusViewReceipt === 'function') {
-                const last = targetItems[targetItems.length - 1];
-                const lastSid = Number(serverIds[serverIds.length - 1]);
-                if (last && Number.isFinite(lastSid) && lastSid > 0) {
-                    await sock.newsletterSendStatusViewReceipt(channelJid, readSelfIds[readSelfIds.length - 1] || last.id, lastSid);
+                if (viewNode) {
+                    await send(viewNode);
                     viewSent = true;
                 }
+            } catch (err) {
+                if (ackWaiter) ackWaiter.cancel();
+                log(`[ WEB ] Channel status view receipt error: ${err?.message || err}`, 'yellow');
             }
         }
 
-        // 2) Linked-device read-self receipt so WhatsApp Web & Primary Phone clear the green ring too!
-        if (readSelfIds.length) {
-            const buildReadSelfNode = (withStatusClass) => ({
-                tag: 'receipt',
-                attrs: {
-                    ...(withStatusClass ? { class: 'status' } : {}),
-                    to: channelJid,
-                    type: 'read-self',
-                    id: readSelfIds[0],
-                    t: String(Math.floor(Date.now() / 1000)),
-                },
-                ...(readSelfIds.length > 1 ? {
-                    content: [{
-                        tag: 'list',
-                        attrs: {},
-                        content: readSelfIds.slice(1).map((rid) => ({
-                            tag: 'item',
-                            attrs: { id: rid },
-                        })),
-                    }],
-                } : {}),
-            });
-            if (typeof sock.query === 'function') {
-                try {
-                    const rack1 = await withTimeout(sock.query(buildReadSelfNode(true), 4500), 5000);
-                    if (!rack1?.attrs?.error) {
-                        readSelfSent = true;
-                    } else {
-                        const rack2 = await withTimeout(sock.query(buildReadSelfNode(false), 4500), 5000);
-                        if (!rack2?.attrs?.error) readSelfSent = true;
-                    }
-                } catch (_) {
-                    if (typeof sock.sendReceipt === 'function') {
-                        try {
-                            await sock.sendReceipt(channelJid, undefined, readSelfIds, 'read-self', 'status');
-                            readSelfSent = true;
-                        } catch (_) {}
-                    } else if (typeof sock.sendNode === 'function') {
-                        try {
-                            await sock.sendNode(buildReadSelfNode(true));
-                            readSelfSent = true;
-                        } catch (_) {}
-                    }
-                }
-            } else if (typeof sock.sendReceipt === 'function') {
-                await sock.sendReceipt(channelJid, undefined, readSelfIds, 'read-self', 'status');
-                readSelfSent = true;
-            } else if (typeof sock.sendNode === 'function') {
-                await sock.sendNode(buildReadSelfNode(true));
-                readSelfSent = true;
-            }
-        }
-
-        return { viewSent, readSelfSent, serverIds, readSelfIds };
+        return { viewSent, readSelfSent };
     }
 
-    async function sendChannelStatusReaction(sock, channelJid, serverId, reactionText) {
-        const cleanCode = String(reactionText || '').trim();
-        const buildNode = (tag) => ({
-            tag,
-            attrs: {
-                to: channelJid,
-                ...(cleanCode ? {} : { edit: '7' }),
-                type: 'reaction',
-                server_id: String(serverId),
-                id: genNewsletterStanzaId(sock),
-            },
-            content: [{
-                tag: 'reaction',
-                attrs: cleanCode ? { code: cleanCode } : {},
-            }],
-        });
+    // Matches WhatsApp Web's WAWebNewsletterSendStatusReactionAction ->
+    // WASmaxStatusPublishPostNewsletterStatusRPC (verified live in wdp-web):
+    //   <status to="<jid>" id="<reactionId>" server_id="<serverId>" type="reaction">
+    //     <reaction code="💚"/>
+    //   </status>
+    // WhatsApp's channel-status endpoint ONLY accepts "💚" (STATUS_LIKE_EMOJI)
+    // and returns <ack class="status" error="405"/> for any other emoji.
+    async function sendChannelStatusReaction(sock, channelJid, serverId, isLike) {
+        const validServerId = parsePositiveServerId(serverId);
+        if (!validServerId) {
+            const err = new Error('Channel status server ID unavailable');
+            err.statusCode = 400;
+            throw err;
+        }
+        const buildNode = (withEdit7) => {
+            const reactionId = genChannelStatusStanzaId();
+            return {
+                tag: 'status',
+                attrs: {
+                    to: channelJid,
+                    id: reactionId,
+                    server_id: validServerId,
+                    type: 'reaction',
+                    ...(withEdit7 ? { edit: '7' } : {}),
+                },
+                content: [{
+                    tag: 'reaction',
+                    attrs: isLike ? { code: '💚' } : {},
+                }],
+            };
+        };
 
-        // Preferred path: send directly via sock.query with a proper WA message stanza ID (3EB0...)
-        // and inspect <ack error="..."> (JuneX-baileys channelStatus.reactChannelStatus wrongly used
-        // generateMessageTag() IQ tags causing 479 smax-invalid and silently ignored <ack error>).
-        if (typeof sock.query === 'function') {
-            let lastErrCode = null;
-            let lastErr = null;
-            for (const tag of ['message', 'status']) {
+        const sendAndCheck = async (node) => {
+            if (typeof sock.sendNode === 'function') {
+                const waiter = waitForWsAck(
+                    sock,
+                    (attrs) => attrs.id === node.attrs.id && (attrs.from === channelJid || !attrs.from),
+                    3000
+                );
                 try {
-                    const ack = await withTimeout(sock.query(buildNode(tag), 8000), 9000);
-                    if (ack?.attrs?.error) {
-                        lastErrCode = String(ack.attrs.error);
-                        log(`[ WEB ] Channel status reaction via <${tag}> rejected by WhatsApp (error=${lastErrCode})`, 'yellow');
-                        continue;
+                    await sock.sendNode(node);
+                    const ack = await waiter.promise;
+                    if (ack?.matched && ack.error) {
+                        const err = new Error(`WhatsApp rejected reaction (code ${ack.error})`);
+                        err.statusCode = 502;
+                        err.waError = ack.error;
+                        throw err;
                     }
-                    return { ok: true, tag };
+                    return { ok: true, acked: Boolean(ack?.matched) };
                 } catch (err) {
-                    lastErr = err;
-                    const code = err?.output?.statusCode || err?.data?.attrs?.error || err?.statusCode || '';
-                    log(`[ WEB ] Channel status reaction via <${tag}> failed (${code || err?.message || err})`, 'yellow');
+                    waiter.cancel();
+                    throw err;
                 }
             }
-            const errMsg = lastErrCode
-                ? `WhatsApp rejected reaction (code ${lastErrCode})`
-                : (lastErr?.message || 'WhatsApp rejected channel status reaction');
-            const outErr = new Error(errMsg);
-            outErr.statusCode = 502;
-            throw outErr;
+            if (typeof sock.query === 'function') {
+                const ack = await withTimeout(sock.query(node, 6000), 7000);
+                if (ack?.attrs?.error) {
+                    const err = new Error(`WhatsApp rejected reaction (code ${ack.attrs.error})`);
+                    err.statusCode = 502;
+                    err.waError = String(ack.attrs.error);
+                    throw err;
+                }
+                return { ok: true, acked: true };
+            }
+            throw new Error('Socket does not support channel status reactions');
+        };
+
+        if (isLike) {
+            return sendAndCheck(buildNode(false));
         }
-        if (typeof sock.newsletterReactMessage === 'function') {
-            await sock.newsletterReactMessage(channelJid, String(serverId), cleanCode || undefined);
-            return { ok: true, tag: 'newsletterReactMessage' };
+        // Unlike: try edit="7" with empty <reaction/> first; fall back to plain empty <reaction/> if rejected.
+        try {
+            return await sendAndCheck(buildNode(true));
+        } catch (err) {
+            if (err?.waError) {
+                return sendAndCheck(buildNode(false));
+            }
+            throw err;
         }
-        if (typeof sock.newsletterReactStatus === 'function') {
-            await sock.newsletterReactStatus(channelJid, String(serverId), cleanCode || null);
-            return { ok: true, tag: 'newsletterReactStatus' };
-        }
-        throw new Error('Socket does not support channel reactions');
     }
 
     async function fetchOneChannelStatus(jid, { force = false } = {}) {
@@ -5516,18 +5553,12 @@ function attachChatUI(app, deps) {
                 return res.status(400).json({ ok: false, error: 'Channel status server ID unavailable' });
             }
             const isLikeAction = typeof like === 'boolean';
-            // WhatsApp Channels default to BASIC reaction allowlist (👍 ❤️ 😂 😮 😢 🙏);
-            // use ❤️ instead of 💚 so channel status likes are accepted on every channel.
-            const reactionText = isLikeAction ? (like ? '❤️' : '') : String(emoji || '').trim().slice(0, 16);
+            // WhatsApp's channel-status endpoint ONLY accepts STATUS_LIKE_EMOJI ("💚")
+            // and returns <ack class="status" error="405"/> for any other emoji.
+            const nextLiked = isLikeAction ? Boolean(like) : Boolean(String(emoji || '').trim());
+            const nextReaction = nextLiked ? '💚' : '';
             try {
-                await sendChannelStatusReaction(sock, sender, serverId, reactionText);
-                const prevMeta = chatStore.getMsgMeta('channel_status@broadcast', id) || {};
-                const nextLiked = isLikeAction
-                    ? Boolean(like)
-                    : (reactionText === '❤️' || reactionText === '💚' ? true : Boolean(prevMeta.statusLiked));
-                const nextReaction = isLikeAction
-                    ? (like ? '❤️' : '')
-                    : reactionText;
+                await sendChannelStatusReaction(sock, sender, serverId, nextLiked);
                 chatStore.setMsgMeta('channel_status@broadcast', id, {
                     statusLiked: nextLiked,
                     statusReaction: nextReaction,

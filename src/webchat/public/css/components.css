@@ -3352,11 +3352,6 @@ html.kb-open .rec-bar {
 .sv-circle-btn:hover { background: rgba(42, 57, 66, 0.94); }
 .sv-circle-btn:active { transform: scale(0.9); }
 .sv-circle-btn:disabled { opacity: 0.55; }
-#sv-react-toggle.active {
-  color: #fff;
-  border-color: rgba(0, 168, 132, 0.72);
-  background: rgba(0, 168, 132, 0.22);
-}
 #sv-like-btn.liked {
   color: #25d366;
   border-color: rgba(37, 211, 102, 0.48);
