@@ -3,7 +3,7 @@
 import { api, postJson, createEventStream } from './api.js';
 import { $, createAvatar, toast } from './dom.js';
 import { hydrateIcons, iconHtml } from './icons.js';
-import { state, getTheme, setTheme, isTouchDevice } from './state.js';
+import { state, getTheme, setTheme, isTouchDevice, getNotifPrefs } from './state.js';
 import { initChatList, loadChats, renderChats, highlightActiveChat, loadUpdates, renderUpdates, loadCalls, renderCalls, applyLiveChatStatus } from './chatList.js';
 import { initMessages, loadMessages, renderMessages, renderPresence, renderHeaderAbout, applyLivePresence, triggerBusinessIntro, resetBusinessIntro, resetThreadDom, hydrateCachedThread, renderThreadSkeleton, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup, applyLiveStatusUpdate } from './messages.js';
 import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
@@ -11,7 +11,7 @@ import { initModals, openForwardModal, openInfoModal, openStatusViewer, closeNew
 import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
 import { initSettings, openSettings, handleSettingsBack, isSettingsOpen } from './settings.js';
 import { initMetaAi, closeMetaAi, isMetaAiOpen, handleMetaAiProgress, handleMetaAiDone, handleMetaAiError, handleMetaAiSync } from './metaAi.js';
-import { initNotifications, handleIncomingMessageNotification, handleIncomingCallNotification, playOutgoingSound } from './notifications.js';
+import { initNotifications, handleIncomingMessageNotification, handleIncomingStatusNotification, handleIncomingCallNotification, playOutgoingSound } from './notifications.js';
 
 hydrateIcons(document);
 syncThemeIcons();
@@ -509,6 +509,10 @@ initComposer({
 
 initNotifications({
   onOpenChat: openChat,
+  onSwitchTab: (tab) => {
+    const btn = document.querySelector(`.rail-btn[data-tab="${tab}"], .tab-btn[data-tab="${tab}"]`);
+    if (btn) btn.click();
+  },
 });
 
 initModals({
@@ -595,7 +599,10 @@ const sse = createEventStream({
     if (payload?.notify) handleIncomingCallNotification(payload.notify);
     loadCalls();
   },
-  updates: () => scheduleUpdatesRefresh(),
+  updates: (payload) => {
+    if (payload?.notify) handleIncomingStatusNotification(payload.notify);
+    scheduleUpdatesRefresh();
+  },
   status: () => loadStatus(),
   meta_ai_progress: (payload) => handleMetaAiProgress(payload),
   meta_ai_done: (payload) => handleMetaAiDone(payload),
@@ -604,10 +611,10 @@ const sse = createEventStream({
 });
 sse.connect();
 
-// Adaptive background sync: quiet when SSE is healthy, fast if SSE drops
+// Adaptive background sync: respects "Background sync" setting and pauses when tab is hidden
 let bgTick = 0;
 setInterval(() => {
-  if (document.hidden) return;
+  if (document.hidden || !getNotifPrefs().backgroundSync) return;
   bgTick++;
   loadStatus();
   loadChats();
@@ -620,9 +627,28 @@ setInterval(() => {
   if (!state.sseConnected || state.pending.length > 0) loadMessages();
 }, 2500);
 
+// Foreground/background presence sync matching official WhatsApp Web:
+// switching away marks our companion session `unavailable` so WhatsApp never
+// silences notifications on the user's primary phone!
+let lastSentPresenceActive = !document.hidden;
+function reportPresenceActive(active, { useBeacon = false } = {}) {
+  const next = Boolean(active);
+  if (!useBeacon && next === lastSentPresenceActive) return;
+  lastSentPresenceActive = next;
+  if (useBeacon && typeof navigator.sendBeacon === 'function') {
+    try {
+      const blob = new Blob([JSON.stringify({ active: next })], { type: 'application/json' });
+      navigator.sendBeacon('/api/presence/active', blob);
+      return;
+    } catch (_) {}
+  }
+  postJson('/api/presence/active', { active: next }).catch(() => {});
+}
+
 let lastResumeAt = 0;
 function triggerResumeSync(forceSse = true) {
   if (document.hidden) return;
+  reportPresenceActive(true);
   const now = Date.now();
   if (now - lastResumeAt < 600) return;
   lastResumeAt = now;
@@ -635,7 +661,14 @@ function triggerResumeSync(forceSse = true) {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) triggerResumeSync(true);
+  if (document.hidden) {
+    reportPresenceActive(false);
+  } else {
+    triggerResumeSync(true);
+  }
+});
+window.addEventListener('pagehide', () => {
+  reportPresenceActive(false, { useBeacon: true });
 });
 window.addEventListener('pageshow', (ev) => {
   if (ev.persisted || !document.hidden) triggerResumeSync(true);

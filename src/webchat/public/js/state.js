@@ -158,11 +158,20 @@ export function setEnterIsSend(val) {
 
 const DEFAULT_NOTIF_PREFS = {
   messages: true,
+  messageReactions: true,
+  messageTone: 'default',
   groups: true,
+  groupReactions: true,
+  groupTone: 'default',
+  status: true,
+  statusTone: 'default',
   calls: true,
+  callTone: 'default',
   sounds: true,
-  outgoingSounds: true,
+  outgoingSounds: false,
+  backgroundSync: true,
   preview: true,
+  tipDismissed: false,
 };
 
 export function getNotifPrefs() {

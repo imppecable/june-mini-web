@@ -192,6 +192,15 @@ function createApp(overrides = {}) {
                 res.sendFile(fullPath);
             });
         }
+        const swPath = path.join(WEBCHAT_ASSETS_DIR, 'sw.js');
+        if (fs.existsSync(swPath)) {
+            app.get('/sw.js', (_req, res) => {
+                res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+                res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+                res.setHeader('Service-Worker-Allowed', '/');
+                res.sendFile(swPath);
+            });
+        }
     }
 
     // Lightweight health check (Pterodactyl / VPS / Uptime monitors).

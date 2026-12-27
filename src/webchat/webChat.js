@@ -632,7 +632,7 @@ function attachChatUI(app, deps) {
         return st === 'connected' || st === 'open';
     }
 
-    function syncWebOnlinePresence(active) {
+    function syncWebOnlinePresence(active, { graceMs = 4500 } = {}) {
         const sock = getSock();
         if (active) {
             if (webOfflineTimer) { clearTimeout(webOfflineTimer); webOfflineTimer = null; }
@@ -645,17 +645,24 @@ function attachChatUI(app, deps) {
             return;
         }
         if (webOfflineTimer) clearTimeout(webOfflineTimer);
-        webOfflineTimer = setTimeout(() => {
+        const goOffline = () => {
             webOfflineTimer = null;
-            if (sseClients.size > 0) return;
+            if (activeVisibleTabs > 0) return;
             webPresenceOnline = false;
             const s = getSock();
             if (s && typeof s.sendPresenceUpdate === 'function' && isSockOnline()) {
                 Promise.resolve().then(() => s.sendPresenceUpdate('unavailable')).catch(() => {});
             }
-        }, 15000);
+        };
+        if (graceMs <= 0) {
+            goOffline();
+            return;
+        }
+        webOfflineTimer = setTimeout(goOffline, graceMs);
         webOfflineTimer.unref?.();
     }
+    let activeVisibleTabs = 0;
+    let presenceExplicitlyHidden = false;
     const maxMediaEntries = Number(deps?.mediaCacheMaxEntries) || (trustTenantAuth ? 24 : MEDIA_CACHE_MAX_ENTRIES);
     const maxMediaBytes = Number(deps?.mediaCacheMaxBytes) || (trustTenantAuth ? 6 * 1024 * 1024 : MEDIA_CACHE_MAX_BYTES);
     const maxAvatarEntries = Number(deps?.avatarCacheMax) || (trustTenantAuth ? 40 : AVATAR_CACHE_MAX);
@@ -1322,18 +1329,45 @@ function attachChatUI(app, deps) {
                 }
                 // Same canonical chat address as the message rows (a contact may be addressed by LID).
                 const chatJid = canonicalChat(reactedTo.remoteJid);
+                const rxText = typeof reaction.text === 'string' ? reaction.text.trim() : '';
+                const rxSender = reactionSender(reaction.key);
+                const rxTs = toTsMs(reaction.senderTimestampMs || item?.ts) || Date.now();
                 applyReactionUpdate(
                     chatJid,
                     String(reactedTo.id),
-                    typeof reaction.text === 'string' ? reaction.text : '',
-                    reactionSender(reaction.key),
+                    rxText,
+                    rxSender,
                     {
                         key: reaction.key,
                         ts: reaction.senderTimestampMs || item?.ts,
                         senderName: item?.pushName || '',
                     }
                 );
-                emitEvent('message', { jid: chatJid });
+                let rxNotify = null;
+                if (rxText && !isReactionFromMe(reaction.key, rxSender) && !chatJid.endsWith('@newsletter') && (Date.now() - rxTs) < 120000) {
+                    const aliases = Array.from(new Set([chatJid, reactedTo.remoteJid, ...getJidMap().related(chatJid)].filter(Boolean)));
+                    const muted = (chatStore.getChatMuteEnd?.(aliases) || 0) > Date.now();
+                    const archived = aliases.some((j) => chatStore.isArchived(j));
+                    const isGroup = chatJid.endsWith('@g.us');
+                    const name = chatDisplayName(chatJid, { pushName: item?.pushName }) || formatPhonePretty(digits(chatJid)) || chatJid.split('@')[0];
+                    const sender = isGroup
+                        ? (formatGroupPreviewSender(rxSender, item?.pushName) || null)
+                        : null;
+                    rxNotify = {
+                        id: `rx:${reactedTo.id}:${rxSender || ''}:${rxText}`,
+                        jid: chatJid,
+                        isGroup,
+                        isChannel: false,
+                        isReaction: true,
+                        name,
+                        sender,
+                        preview: `Reacted ${rxText} to a message`,
+                        muted,
+                        archived,
+                        ts: rxTs,
+                    };
+                }
+                emitEvent('message', rxNotify ? { jid: chatJid, notify: rxNotify } : { jid: chatJid });
                 emitEvent('chats', { jid: chatJid });
             }
         } catch (_) {}
@@ -2888,7 +2922,7 @@ function attachChatUI(app, deps) {
             rememberMe(sock?.authState?.creds?.me || sock?.user);
             webPresenceOnline = false;
             subscribed.clear();
-            if (sseClients.size > 0) syncWebOnlinePresence(true);
+            if (activeVisibleTabs > 0) syncWebOnlinePresence(true);
             notifyStatus('connected');
             prewarmChannelMetas();
             if (!sock || sock.__webChatBootstrapped) return;
@@ -3126,6 +3160,15 @@ function attachChatUI(app, deps) {
                 res.setHeader('Cache-Control', 'no-cache, must-revalidate');
             },
         }));
+        const swPath = path.join(PUBLIC_DIR, 'sw.js');
+        if (fs.existsSync(swPath)) {
+            app.get('/sw.js', (_req, res) => {
+                res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+                res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+                res.setHeader('Service-Worker-Allowed', '/');
+                res.sendFile(swPath);
+            });
+        }
     }
 
     /* ── public: login ────────────────────────────────────────────────────── */
@@ -3163,11 +3206,38 @@ function attachChatUI(app, deps) {
             if (oldest) { try { oldest.end(); } catch (_) {} sseClients.delete(oldest); }
         }
         sseClients.add(res);
-        syncWebOnlinePresence(true);
+        // Only announce `available` when the browser tab is genuinely visible in the foreground;
+        // backgrounded tabs stay `unavailable` so WhatsApp never silences primary phone notifications!
+        const startedVisible = req.query.visible !== '0';
+        if (startedVisible) {
+            presenceExplicitlyHidden = false;
+            activeVisibleTabs += 1;
+            syncWebOnlinePresence(true);
+        } else {
+            presenceExplicitlyHidden = true;
+        }
         req.on('close', () => {
             sseClients.delete(res);
-            if (sseClients.size === 0) syncWebOnlinePresence(false);
+            if (startedVisible && activeVisibleTabs > 0) activeVisibleTabs -= 1;
+            if (sseClients.size === 0) activeVisibleTabs = 0;
+            if (activeVisibleTabs === 0) syncWebOnlinePresence(false);
         });
+    });
+
+    // Foreground/background presence sync matching WhatsApp Web:
+    // sending `unavailable` when hidden keeps primary phone notifications ringing with sound!
+    app.post('/api/presence/active', requireAuth, express.json({ type: ['application/json', 'text/plain'], limit: '4kb' }), (req, res) => {
+        const active = Boolean(req.body?.active);
+        if (active) {
+            presenceExplicitlyHidden = false;
+            activeVisibleTabs = Math.max(1, activeVisibleTabs);
+            syncWebOnlinePresence(true);
+        } else {
+            presenceExplicitlyHidden = true;
+            activeVisibleTabs = 0;
+            syncWebOnlinePresence(false, { graceMs: 3500 });
+        }
+        res.json({ ok: true, active });
     });
 
     const OWN_USERNAME_TTL = 10 * 60 * 1000;
@@ -6480,7 +6550,7 @@ function attachChatUI(app, deps) {
         const now = Date.now();
         if ((subscribed.get(canon) || 0) > now - 30 * 1000) return;
         subscribed.set(canon, now);
-        syncWebOnlinePresence(true);
+        if (!presenceExplicitlyHidden) syncWebOnlinePresence(true);
         const targets = [...new Set([canon, String(jid), ...getJidMap().related(canon)].filter((x) => x && !x.endsWith('@newsletter')))];
         for (const t of targets) {
             Promise.resolve().then(() => sock.presenceSubscribe(t)).catch(() => {});
@@ -10485,8 +10555,27 @@ function attachChatUI(app, deps) {
             }
             if (canon && msg.key.id) rememberPollCreation(canon, msg, inner);
             if (!silent) {
-                if (rawJid === 'status@broadcast') emitEvent('updates', {});
-                else if (canon) {
+                if (rawJid === 'status@broadcast') {
+                    const mTs = msgTs(msg) || Date.now();
+                    const stSenderRaw = msg?.key?.participant || msg?.key?.participantAlt || msg?.participant || '';
+                    const stSenderCanon = stSenderRaw ? (canonicalChat(stSenderRaw) || stripDeviceJid(stSenderRaw)) : '';
+                    const isFresh = (Date.now() - mTs) < 120000;
+                    const fromMe = !!msg?.key?.fromMe || (stSenderCanon && isOwnCallJid(stSenderCanon));
+                    let stNotify = null;
+                    if (!fromMe && stSenderCanon && isFresh && !isStatusHiddenFor([stSenderRaw, stSenderCanon])) {
+                        const preview = String(messageText(msg, textOpts) || '').slice(0, 120) || 'New status update';
+                        stNotify = {
+                            id: msg?.key?.id ? `st:${msg.key.id}` : `st:${stSenderCanon}:${mTs}`,
+                            sender: stSenderCanon,
+                            name: statusNameFor(stSenderCanon, msg?.pushName),
+                            preview,
+                            hidden: false,
+                            isStatus: true,
+                            ts: mTs,
+                        };
+                    }
+                    emitEvent('updates', stNotify ? { notify: stNotify } : {});
+                } else if (canon) {
                     const isChannel = rawJid.endsWith('@newsletter') || canon.endsWith('@newsletter');
                     const isGroup = canon.endsWith('@g.us');
                     const isStub = !msg.message && msg.messageStubType != null;

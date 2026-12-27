@@ -4282,6 +4282,161 @@ test('20. Hidden/Muted Statuses: real regular_high App State Sync (encrypted use
     }
 });
 
+test('21. Notifications & Presence: /sw.js served at root, visibility-driven available/unavailable presence, and reaction + status SSE notify payloads', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-notif-sw-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        socketFactory: mock.factory,
+        silent: true,
+        bootSaved: false,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        // 1) Root /sw.js served with Service-Worker-Allowed: / for Android Chrome notifications
+        const swRes = await fetch(`${base}/sw.js`);
+        assert.equal(swRes.status, 200);
+        assert.equal(swRes.headers.get('service-worker-allowed'), '/');
+        const swBody = await swRes.text();
+        assert.ok(swBody.includes('notificationclick'), '/sw.js includes notificationclick handler');
+
+        const phone = '2348095556666';
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'notif-pass-21' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
+        sock.authState.creds.me = sock.user;
+        sock.authState.creds.registered = true;
+
+        const presenceSent = [];
+        sock.sendPresenceUpdate = async (type, jid) => {
+            presenceSent.push({ type, jid: jid || null });
+        };
+        sock.ev.emit('connection.update', { connection: 'open' });
+
+        // 2) Opening /api/events?visible=0 (backgrounded tab) MUST NOT announce `available`
+        //    so WhatsApp never silences primary phone notifications!
+        const ac = new AbortController();
+        const sseRes = await fetch(`${base}/api/events?visible=0`, {
+            headers: { cookie },
+            signal: ac.signal,
+        });
+        assert.equal(sseRes.status, 200);
+
+        const sseEvents = [];
+        const reader = sseRes.body.getReader();
+        const decoder = new TextDecoder();
+        let sseBuf = '';
+        const pump = (async () => {
+            try {
+                while (true) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    sseBuf += decoder.decode(value, { stream: true });
+                    let idx;
+                    while ((idx = sseBuf.indexOf('\n\n')) !== -1) {
+                        const chunk = sseBuf.slice(0, idx);
+                        sseBuf = sseBuf.slice(idx + 2);
+                        let evName = '';
+                        let dataStr = '';
+                        for (const line of chunk.split('\n')) {
+                            if (line.startsWith('event:')) evName = line.slice(6).trim();
+                            else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+                        }
+                        if (evName && dataStr) {
+                            try { sseEvents.push({ event: evName, data: JSON.parse(dataStr) }); } catch (_) {}
+                        }
+                    }
+                }
+            } catch (_) {}
+        })();
+
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(
+            presenceSent.filter((p) => p.type === 'available').length,
+            0,
+            'Hidden SSE tab (?visible=0) must NOT send available presence'
+        );
+
+        // 3) Bringing tab to foreground (POST /api/presence/active { active: true }) sends `available`
+        const actOn = await reqJson(base, '/api/presence/active', {
+            method: 'POST',
+            cookie,
+            body: { active: true },
+        });
+        assert.equal(actOn.status, 200);
+        await new Promise((r) => setTimeout(r, 50));
+        assert.ok(presenceSent.some((p) => p.type === 'available'), 'Active foreground tab sends available presence');
+
+        // 4) Live incoming reaction emits SSE `message` event with `notify.isReaction === true`
+        const friendJid = '2348011122233@s.whatsapp.net';
+        const nowSec = Math.floor(Date.now() / 1000);
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { id: 'MSG_TARGET_1', remoteJid: friendJid, fromMe: true },
+                message: { conversation: 'Check out the new notifications!' },
+                messageTimestamp: nowSec,
+            }],
+        });
+        sock.ev.emit('messages.reaction', [{
+            key: { id: 'MSG_TARGET_1', remoteJid: friendJid, fromMe: true },
+            reaction: {
+                key: { id: 'RX_1', remoteJid: friendJid, fromMe: false },
+                text: '❤️',
+                senderTimestampMs: Date.now(),
+            },
+        }]);
+        await new Promise((r) => setTimeout(r, 80));
+        const rxEvent = sseEvents.find((e) => e.event === 'message' && e.data?.notify?.isReaction === true);
+        assert.ok(rxEvent, 'Incoming reaction emits SSE notify payload with isReaction: true');
+        assert.equal(rxEvent.data.notify.jid, friendJid);
+        assert.ok(rxEvent.data.notify.preview.includes('❤️'), 'Reaction preview includes emoji');
+
+        // 5) Live incoming Status emits SSE `updates` event with `notify.isStatus === true`
+        const stSender = '2348077788899@s.whatsapp.net';
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { id: 'ST_LIVE_1', remoteJid: 'status@broadcast', participant: stSender, fromMe: false },
+                message: { extendedTextMessage: { text: 'Fresh status update!' } },
+                messageTimestamp: nowSec,
+                pushName: 'Status Friend',
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 80));
+        const stEvent = sseEvents.find((e) => e.event === 'updates' && e.data?.notify?.isStatus === true);
+        assert.ok(stEvent, 'Incoming unmuted status emits SSE updates notify payload');
+        assert.equal(stEvent.data.notify.sender, stSender);
+        assert.equal(stEvent.data.notify.hidden, false);
+
+        // 6) Switching tab away (POST /api/presence/active { active: false }) sends `unavailable` after grace
+        const actOff = await reqJson(base, '/api/presence/active', {
+            method: 'POST',
+            cookie,
+            body: { active: false },
+        });
+        assert.equal(actOff.status, 200);
+        await new Promise((r) => setTimeout(r, 3700));
+        assert.ok(presenceSent.some((p) => p.type === 'unavailable'), 'Backgrounded tab transitions presence to unavailable');
+
+        ac.abort();
+        await pump;
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

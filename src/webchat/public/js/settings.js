@@ -14,7 +14,13 @@ import {
   getNotifPrefs,
   setNotifPrefs,
 } from './state.js';
-import { playIncomingSound, playOutgoingSound } from './notifications.js';
+import {
+  MESSAGE_TONES,
+  CALL_TONES,
+  playTonePreview,
+  playOutgoingSound,
+  sendTestNotification,
+} from './notifications.js';
 
 const ABOUT_PRESETS = [
   'Available',
@@ -69,6 +75,10 @@ const SECTION_TITLES = {
   privacy: 'Privacy',
   chats: 'Chats',
   notifications: 'Notifications',
+  'notif-messages': 'Messages',
+  'notif-groups': 'Groups',
+  'notif-status': 'Status',
+  'notif-calls': 'Calls',
   shortcuts: 'Keyboard shortcuts',
   help: 'Help and feedback',
 };
@@ -712,41 +722,69 @@ function renderNotificationsSection() {
   sub.textContent = '';
 
   const perm = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
-  const permCard = el('div', 'settings-card');
-  const permTitle = el('div', 'settings-card-title', 'Browser notifications');
-  const permSub = el(
-    'div',
-    'settings-card-sub',
-    perm === 'granted'
-      ? 'Desktop notifications are enabled for June Chat.'
-      : perm === 'denied'
-        ? 'Blocked in your browser settings. Enable notifications in site permissions to receive alerts.'
-        : perm === 'unsupported'
-          ? 'This browser does not support desktop notifications.'
-          : 'Turn on desktop notifications to get alerts for new messages and calls.'
-  );
-  permCard.append(permTitle, permSub);
-  if (perm === 'default') {
-    const reqBtn = el('button', 'btn-primary settings-perm-btn', 'Enable browser notifications');
-    reqBtn.type = 'button';
-    reqBtn.addEventListener('click', async () => {
-      try {
-        const res = await Notification.requestPermission();
-        syncNotifBanner();
-        renderNotificationsSection();
-        toast(res === 'granted' ? 'Notifications enabled' : 'Notification permission unchanged');
-      } catch (_) {}
-    });
-    permCard.appendChild(reqBtn);
-  }
-  sub.appendChild(permCard);
-
   const prefs = getNotifPrefs();
-  const addToggle = (key, title, desc, onEnable) => {
-    const row = el('label', 'settings-control-row settings-toggle-row');
-    const info = el('div', 'settings-control-info');
-    info.appendChild(el('div', 'settings-control-title', title));
-    info.appendChild(el('div', 'settings-control-sub', desc));
+
+  // Only show permission prompt card when browser permission hasn't been granted yet
+  if (perm !== 'granted') {
+    const permCard = el('div', 'settings-card notif-perm-card');
+    const permTitle = el('div', 'settings-card-title', 'Browser notifications');
+    const permSub = el(
+      'div',
+      'settings-card-sub',
+      perm === 'denied'
+        ? 'Blocked in your browser settings. Enable notifications in site permissions to receive alerts with sound.'
+        : perm === 'unsupported'
+          ? 'This browser does not support system notifications.'
+          : 'Turn on browser notifications to receive alerts and sounds even when June Chat is in the background.'
+    );
+    permCard.append(permTitle, permSub);
+    if (perm === 'default') {
+      const reqBtn = el('button', 'btn-primary settings-perm-btn', 'Enable notifications');
+      reqBtn.type = 'button';
+      reqBtn.addEventListener('click', async () => {
+        try {
+          const res = await Notification.requestPermission();
+          syncNotifBanner();
+          renderNotificationsSection();
+          toast(res === 'granted' ? 'Notifications enabled' : 'Notification permission unchanged');
+        } catch (_) {}
+      });
+      permCard.appendChild(reqBtn);
+    }
+    sub.appendChild(permCard);
+  }
+
+  // WhatsApp Web category drill-down rows: Messages, Groups, Status, Calls
+  const catList = el('div', 'notif-cat-list');
+  const categories = [
+    { section: 'notif-messages', icon: 'chats', title: 'Messages', on: !!prefs.messages },
+    { section: 'notif-groups', icon: 'group', title: 'Groups', on: !!prefs.groups },
+    { section: 'notif-status', icon: 'updates', title: 'Status', on: !!prefs.status },
+    { section: 'notif-calls', icon: 'calls', title: 'Calls', on: !!prefs.calls },
+  ];
+  for (const cat of categories) {
+    const btn = el('button', 'notif-cat-row');
+    btn.type = 'button';
+    const ico = el('span', 'notif-cat-icon');
+    ico.innerHTML = iconHtml(cat.icon);
+    const body = el('span', 'notif-cat-body');
+    body.appendChild(el('span', 'notif-cat-title', cat.title));
+    body.appendChild(el('span', 'notif-cat-status', cat.on ? 'On' : 'Off'));
+    const chev = el('span', 'notif-cat-chev');
+    chev.innerHTML = iconHtml('chevronRight');
+    btn.append(ico, body, chev);
+    btn.addEventListener('click', () => openSection(cat.section));
+    catList.appendChild(btn);
+  }
+  sub.appendChild(catList);
+
+  sub.appendChild(el('div', 'notif-divider'));
+
+  const addFlatToggle = (key, title, desc, onEnable) => {
+    const row = el('label', 'notif-toggle-row');
+    const info = el('div', 'notif-toggle-info');
+    info.appendChild(el('div', 'notif-toggle-title', title));
+    if (desc) info.appendChild(el('div', 'notif-toggle-sub', desc));
     const input = document.createElement('input');
     input.type = 'checkbox';
     input.className = 'settings-switch';
@@ -759,13 +797,176 @@ function renderNotificationsSection() {
     sub.appendChild(row);
   };
 
-  sub.appendChild(el('div', 'settings-section-label', 'Alerts'));
-  addToggle('messages', 'Message notifications', 'Show alerts for incoming direct messages');
-  addToggle('groups', 'Group notifications', 'Show alerts for incoming group messages');
-  addToggle('calls', 'Call alerts', 'Show incoming voice and video call alerts');
-  addToggle('sounds', 'Notification sounds', 'Play a subtle chime for incoming messages', () => playIncomingSound({ force: true }));
-  addToggle('outgoingSounds', 'Outgoing sounds', 'Play a subtle sound when you send a message', () => playOutgoingSound({ force: true }));
-  addToggle('preview', 'Show message preview', 'Display message text inside notifications');
+  addFlatToggle('preview', 'Show previews', 'Preview message text inside message notifications.');
+  addFlatToggle('outgoingSounds', 'Play sound for outgoing messages', '', () => playOutgoingSound({ force: true }));
+  addFlatToggle('backgroundSync', 'Background sync', 'Get faster performance by syncing messages in the background.');
+
+  sub.appendChild(el('div', 'notif-divider'));
+
+  // Send test notification row with outlined green "Send" pill button
+  const testRow = el('div', 'notif-test-row');
+  testRow.appendChild(el('span', 'notif-toggle-title', 'Send test notification'));
+  const sendBtn = el('button', 'notif-send-btn', 'Send');
+  sendBtn.type = 'button';
+  sendBtn.addEventListener('click', async () => {
+    sendBtn.disabled = true;
+    try {
+      const res = await sendTestNotification();
+      syncNotifBanner();
+      if (res.ok) {
+        toast('Test notification sent');
+      } else if (res.reason === 'denied') {
+        toast('Notifications are blocked in your browser settings');
+        renderNotificationsSection();
+      } else if (res.reason === 'unsupported') {
+        toast('This browser does not support system notifications');
+      } else {
+        toast('Allow browser notifications to see the banner');
+        renderNotificationsSection();
+      }
+    } finally {
+      sendBtn.disabled = false;
+    }
+  });
+  testRow.appendChild(sendBtn);
+  sub.appendChild(testRow);
+
+  // Dismissible "Not seeing a notification?" lightbulb tip box
+  if (!prefs.tipDismissed) {
+    const tip = el('div', 'notif-tip-card');
+    const bulb = el('span', 'notif-tip-icon');
+    bulb.innerHTML = iconHtml('lightbulb');
+    const tipBody = el('div', 'notif-tip-body');
+    tipBody.appendChild(el('div', 'notif-tip-title', 'Not seeing a notification?'));
+    tipBody.appendChild(el('div', 'notif-tip-sub', 'Check that notifications are allowed for your browser in your device settings.'));
+    const closeBtn = el('button', 'notif-tip-close');
+    closeBtn.type = 'button';
+    closeBtn.title = 'Dismiss';
+    closeBtn.setAttribute('aria-label', 'Dismiss');
+    closeBtn.innerHTML = iconHtml('close');
+    closeBtn.addEventListener('click', () => {
+      setNotifPrefs({ tipDismissed: true });
+      tip.remove();
+    });
+    tip.append(bulb, tipBody, closeBtn);
+    sub.appendChild(tip);
+  }
+
+  sub.appendChild(el('div', 'notif-footnote', "To get notifications, make sure they're allowed in your browser and device settings."));
+}
+
+function renderNotifCategorySection(kind) {
+  const sub = $('settings-sub');
+  if (!sub) return;
+  sub.textContent = '';
+
+  const prefs = getNotifPrefs();
+  const cfgMap = {
+    messages: {
+      toggleKey: 'messages',
+      toggleTitle: 'Show notifications',
+      toggleSub: 'Get notified for new direct messages.',
+      reactionKey: 'messageReactions',
+      toneKey: 'messageTone',
+      toneLabel: 'Notification sound',
+      toneCategory: 'msg',
+      tones: MESSAGE_TONES,
+    },
+    groups: {
+      toggleKey: 'groups',
+      toggleTitle: 'Show notifications',
+      toggleSub: 'Get notified for new group messages.',
+      reactionKey: 'groupReactions',
+      toneKey: 'groupTone',
+      toneLabel: 'Notification sound',
+      toneCategory: 'msg',
+      tones: MESSAGE_TONES,
+    },
+    status: {
+      toggleKey: 'status',
+      toggleTitle: 'Show notifications',
+      toggleSub: 'Get notified for new status updates from contacts.',
+      reactionKey: null,
+      toneKey: 'statusTone',
+      toneLabel: 'Notification sound',
+      toneCategory: 'msg',
+      tones: MESSAGE_TONES,
+    },
+    calls: {
+      toggleKey: 'calls',
+      toggleTitle: 'Show incoming call notifications',
+      toggleSub: 'Show banner and play ringtone for incoming voice and video calls.',
+      reactionKey: null,
+      toneKey: 'callTone',
+      toneLabel: 'Ringtone',
+      toneCategory: 'call',
+      tones: CALL_TONES,
+    },
+  };
+  const cfg = cfgMap[kind];
+  if (!cfg) return;
+
+  const mainRow = el('label', 'notif-toggle-row');
+  const mainInfo = el('div', 'notif-toggle-info');
+  mainInfo.appendChild(el('div', 'notif-toggle-title', cfg.toggleTitle));
+  mainInfo.appendChild(el('div', 'notif-toggle-sub', cfg.toggleSub));
+  const mainInput = document.createElement('input');
+  mainInput.type = 'checkbox';
+  mainInput.className = 'settings-switch';
+  mainInput.checked = !!prefs[cfg.toggleKey];
+  mainInput.addEventListener('change', () => {
+    setNotifPrefs({ [cfg.toggleKey]: mainInput.checked });
+    renderNotifCategorySection(kind);
+  });
+  mainRow.append(mainInfo, mainInput);
+  sub.appendChild(mainRow);
+
+  const enabled = !!prefs[cfg.toggleKey];
+
+  if (cfg.reactionKey) {
+    const rxRow = el('label', 'notif-toggle-row');
+    rxRow.classList.toggle('is-disabled', !enabled);
+    const rxInfo = el('div', 'notif-toggle-info');
+    rxInfo.appendChild(el('div', 'notif-toggle-title', 'Show reaction notifications'));
+    rxInfo.appendChild(el('div', 'notif-toggle-sub', 'Show notifications for reactions to messages you send.'));
+    const rxInput = document.createElement('input');
+    rxInput.type = 'checkbox';
+    rxInput.className = 'settings-switch';
+    rxInput.checked = !!prefs[cfg.reactionKey];
+    rxInput.disabled = !enabled;
+    rxInput.addEventListener('change', () => {
+      setNotifPrefs({ [cfg.reactionKey]: rxInput.checked });
+    });
+    rxRow.append(rxInfo, rxInput);
+    sub.appendChild(rxRow);
+  }
+
+  sub.appendChild(el('div', 'notif-divider'));
+  sub.appendChild(el('div', 'settings-section-label', cfg.toneLabel));
+
+  const currentTone = prefs[cfg.toneKey] || 'default';
+  const radioGroup = el('div', 'notif-tone-list');
+  radioGroup.classList.toggle('is-disabled', !enabled);
+  for (const t of cfg.tones) {
+    const opt = el('label', 'notif-tone-row');
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = `notif-tone-${kind}`;
+    radio.className = 'notif-tone-radio';
+    radio.value = t.id;
+    radio.checked = currentTone === t.id;
+    radio.disabled = !enabled;
+    radio.addEventListener('change', () => {
+      if (!radio.checked) return;
+      const nextSounds = t.id !== 'none' ? true : prefs.sounds;
+      setNotifPrefs({ [cfg.toneKey]: t.id, sounds: nextSounds });
+      if (t.id !== 'none') playTonePreview(cfg.toneCategory, t.id);
+    });
+    const labelSpan = el('span', 'notif-tone-label', t.label);
+    opt.append(radio, labelSpan);
+    radioGroup.appendChild(opt);
+  }
+  sub.appendChild(radioGroup);
 }
 
 function renderShortcutsSection() {
@@ -836,6 +1037,10 @@ function openSection(section) {
   else if (section === 'privacy') renderPrivacySection();
   else if (section === 'chats') renderChatsSection();
   else if (section === 'notifications') renderNotificationsSection();
+  else if (section === 'notif-messages') renderNotifCategorySection('messages');
+  else if (section === 'notif-groups') renderNotifCategorySection('groups');
+  else if (section === 'notif-status') renderNotifCategorySection('status');
+  else if (section === 'notif-calls') renderNotifCategorySection('calls');
   else if (section === 'shortcuts') renderShortcutsSection();
   else if (section === 'help') renderHelpSection();
 }
@@ -1111,6 +1316,10 @@ export function handleSettingsBack() {
     return true;
   }
   if (!state.settingsOpen) return false;
+  if (currentSection && currentSection.startsWith('notif-')) {
+    openSection('notifications');
+    return true;
+  }
   if (currentSection) {
     showSettingsRoot();
     return true;

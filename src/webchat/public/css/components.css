@@ -7508,6 +7508,280 @@ html.kb-open .rec-bar {
   }
 }
 
+/* ── WhatsApp Web Notifications Settings Panel ──────────────────────────── */
+.notif-perm-card {
+  margin-bottom: 6px;
+}
+
+.notif-cat-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.notif-cat-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 10px;
+  border-radius: 12px;
+  text-align: left;
+  color: var(--text-primary);
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.notif-cat-row:hover {
+  background: var(--bg-hover);
+}
+
+.notif-cat-icon {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  flex: none;
+}
+
+.notif-cat-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.notif-cat-title {
+  font-size: 0.95rem;
+  font-weight: 500;
+  color: var(--text-primary);
+  line-height: 1.25;
+}
+
+.notif-cat-status {
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+  line-height: 1.25;
+}
+
+.notif-cat-chev {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  flex: none;
+}
+
+.notif-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 8px 4px;
+}
+
+.notif-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 11px 10px;
+  border-radius: 12px;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.notif-toggle-row:hover {
+  background: var(--bg-hover);
+}
+
+.notif-toggle-row.is-disabled {
+  opacity: 0.48;
+  pointer-events: none;
+}
+
+.notif-toggle-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.notif-toggle-title {
+  font-size: 0.93rem;
+  font-weight: 500;
+  color: var(--text-primary);
+  line-height: 1.3;
+}
+
+.notif-toggle-sub {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+
+.notif-test-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 10px 12px;
+}
+
+.notif-send-btn {
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--accent);
+  border-radius: 999px;
+  padding: 7px 18px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.notif-send-btn:hover {
+  background: rgba(0, 168, 132, 0.12);
+  border-color: var(--accent);
+}
+
+.notif-send-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.notif-tip-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  margin: 6px 4px 8px;
+  padding: 14px 14px 14px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-sidebar);
+}
+
+.notif-tip-icon {
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 2px;
+  flex: none;
+}
+
+.notif-tip-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.notif-tip-title {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.3;
+}
+
+.notif-tip-sub {
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.notif-tip-close {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  flex: none;
+  margin: -4px -4px 0 0;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.notif-tip-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.notif-footnote {
+  padding: 6px 10px 16px;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.notif-tone-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.notif-tone-list.is-disabled {
+  opacity: 0.48;
+  pointer-events: none;
+}
+
+.notif-tone-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.notif-tone-row:hover {
+  background: var(--bg-hover);
+}
+
+.notif-tone-radio {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  border: 2px solid var(--text-muted);
+  display: inline-grid;
+  place-content: center;
+  flex: none;
+  cursor: pointer;
+  transition: border-color 0.14s ease;
+}
+
+.notif-tone-radio::before {
+  content: '';
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  transform: scale(0);
+  background: var(--accent);
+  transition: transform 0.14s ease;
+}
+
+.notif-tone-radio:checked {
+  border-color: var(--accent);
+}
+
+.notif-tone-radio:checked::before {
+  transform: scale(1);
+}
+
+.notif-tone-label {
+  font-size: 0.92rem;
+  color: var(--text-primary);
+}
+
+
 
 
 

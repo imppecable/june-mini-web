@@ -53,7 +53,8 @@ export function createEventStream(handlers = {}) {
     clearTimeout(retryTimer);
     lastEventAt = Date.now();
 
-    es = new EventSource('/api/events');
+    const vis = typeof document !== 'undefined' && document.hidden ? '0' : '1';
+    es = new EventSource(`/api/events?visible=${vis}`);
     es.onopen = () => {
       retryMs = 1000;
       lastEventAt = Date.now();
