@@ -351,7 +351,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             // Keep the full body of media & call-log messages so /api/media and call card
             // durations still work after the in-memory recent store drops them on restart.
             const inner = unwrapMessage(msg.message || {});
-            if (['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage', 'documentMessage', 'stickerMessage', 'callLogMessage', 'callLogMesssage'].some((k) => inner[k])) {
+            if (['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage', 'documentMessage', 'stickerMessage', 'callLogMessage', 'callLogMesssage', 'eventMessage', 'contactMessage', 'contactsArrayMessage'].some((k) => inner[k])) {
                 saveRaw(jid, String(msg.key.id), msgTs(msg) || Date.now(), msg);
             }
             // Phonebook: remember the WhatsApp profile name of incoming senders (both 1:1 DMs

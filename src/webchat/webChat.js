@@ -2480,12 +2480,30 @@ function attachChatUI(app, deps) {
 
     /* ── static UI assets (lightweight CSS/JS modules, cacheable) ─────────── */
     if (!deps?.skipStatic && fs.existsSync(PUBLIC_DIR)) {
+        app.get('/webchat-assets/js/:file', (req, res, next) => {
+            const file = String(req.params.file || '');
+            if (!/^[a-zA-Z0-9._-]+\.js$/.test(file)) return next();
+            const fullPath = path.join(PUBLIC_DIR, 'js', file);
+            fs.readFile(fullPath, 'utf8', (err, code) => {
+                if (err) return next();
+                const ver = typeof req.query.v === 'string' && /^[a-z0-9_-]{1,32}$/i.test(req.query.v)
+                    ? req.query.v
+                    : ASSET_VERSION;
+                const stamped = code.replace(
+                    /(from\s+['"]\.\/[^"'?]+\.js)(['"])/g,
+                    `$1?v=${ver}$2`
+                );
+                res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+                res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+                return res.send(stamped);
+            });
+        });
         app.use('/webchat-assets', express.static(PUBLIC_DIR, {
             etag: true,
             maxAge: 0,
             index: false,
             setHeaders: (res) => {
-                res.setHeader('Cache-Control', 'no-cache');
+                res.setHeader('Cache-Control', 'no-cache, must-revalidate');
             },
         }));
     }

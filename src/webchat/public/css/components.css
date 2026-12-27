@@ -4306,18 +4306,19 @@ html.kb-open .rec-bar {
 .attach-menu {
   position: absolute;
   left: 14px;
-  bottom: 66px;
-  min-width: 214px;
-  max-width: min(244px, calc(100% - 28px));
-  padding: 8px 6px;
+  bottom: 62px;
+  width: fit-content;
+  min-width: 176px;
+  max-width: min(216px, calc(100% - 28px));
+  padding: 6px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
-  border-radius: 16px;
+  border-radius: 14px;
   box-shadow: var(--shadow-menu);
   z-index: 30;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 0;
   transform-origin: bottom left;
   animation: attachMenuPop 140ms cubic-bezier(0.2, 0.85, 0.32, 1);
 }
@@ -4329,16 +4330,18 @@ html.kb-open .rec-bar {
 .attach-item {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 11px;
   width: 100%;
-  min-height: 42px;
-  padding: 0 13px;
+  min-height: 34px;
+  height: 34px;
+  padding: 0 12px 0 10px;
   border: 0;
-  border-radius: 10px;
+  border-radius: 8px;
   background: transparent;
   color: var(--text-primary);
-  font-size: 0.92rem;
-  font-weight: 450;
+  font-size: 13.5px;
+  line-height: 1;
+  font-weight: 400;
   text-align: left;
   cursor: pointer;
   transition: background 110ms ease;
@@ -4355,12 +4358,18 @@ html.kb-open .rec-bar {
 }
 
 .attach-ico {
-  width: 22px;
-  height: 22px;
+  width: 17px;
+  height: 17px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex: 0 0 22px;
+  flex: 0 0 17px;
+}
+
+.attach-ico svg {
+  width: 100%;
+  height: 100%;
+  display: block;
 }
 
 .attach-lbl {
@@ -4706,13 +4715,33 @@ html.kb-open .rec-bar {
   cursor: pointer;
 }
 
+@media (max-width: 768px) {
+  .attach-menu {
+    left: 18px;
+    bottom: 58px;
+    min-width: 116px;
+    max-width: calc(100% - 28px);
+    padding: 5px 4px;
+    border-radius: 10px;
+  }
+  .attach-item {
+    gap: 8px;
+    min-height: 25px;
+    height: 25px;
+    padding: 0 10px 0 8px;
+    border-radius: 6px;
+    font-size: 11px;
+  }
+  .attach-ico {
+    width: 12px;
+    height: 12px;
+    flex: 0 0 12px;
+  }
+}
+
 @media (max-width: 560px) {
   .ev-grid {
     grid-template-columns: 1fr;
-  }
-  .attach-menu {
-    left: 10px;
-    bottom: 62px;
   }
 }
 
