@@ -7,6 +7,7 @@ const { spawn } = require('child_process');
 const { unwrapMessage, messageText, digits } = require('./webchat/webChatText');
 const { handleAppStateCommand } = require('./miniBotAppState');
 const { resolvePlayAudio, safePlayTitle, fetchProfilePicture } = require('./miniBotMedia');
+const { readAbout, writeAbout, parseDuration, humanDuration, MAX_LEN: ABOUT_MAX_LEN, DEFAULT_DURATION_SEC } = require('./miniBotAbout');
 
 const MENU_BANNER_PATH = path.join(__dirname, 'assets', 'menu-banner.jpg');
 let cachedMenuBanner = undefined;
@@ -212,6 +213,38 @@ const COMMAND_CATALOG = [
         category: 'owner',
         usage: '{p}autoread <off|pm|gc|all|contacts>',
         desc: 'Auto-read incoming messages',
+        ownerOnly: true,
+    },
+    {
+        name: 'autotyping',
+        aliases: ['aut', 'autotext', 'faketyping', 'typingpresence'],
+        category: 'owner',
+        usage: '{p}autotyping <pm|gc|all|off>',
+        desc: 'Show fake typing presence in PMs or groups',
+        ownerOnly: true,
+    },
+    {
+        name: 'autorecording',
+        aliases: ['ari', 'autorecord', 'record', 'fakerecording'],
+        category: 'owner',
+        usage: '{p}autorecording <pm|gc|all|off>',
+        desc: 'Show fake audio-recording presence in PMs or groups',
+        ownerOnly: true,
+    },
+    {
+        name: 'autorecordtype',
+        aliases: ['art', 'recordtype', 'fakerecordtype', 'recordtyping'],
+        category: 'owner',
+        usage: '{p}autorecordtype <pm|gc|all|off>',
+        desc: 'Show fake recording-then-typing presence',
+        ownerOnly: true,
+    },
+    {
+        name: 'about',
+        aliases: ['bio', 'autobio', 'setabout', 'setbio', 'aboutnote'],
+        category: 'owner',
+        usage: '{p}about [text [duration] | clear]',
+        desc: 'Read, set, or clear your WhatsApp About note',
         ownerOnly: true,
     },
     {
@@ -610,6 +643,9 @@ function createMiniBot({
         const antiEditMode = ['chat', 'pm', 'off'].includes(rawAeMode) ? rawAeMode : 'off';
         const rawAutoRead = s.autoReadMode;
         const autoReadMode = AUTOREAD_MODES.includes(rawAutoRead) ? rawAutoRead : 'off';
+        const validPresence = new Set(['off', 'typing', 'recording', 'recordtype']);
+        const presencePm = validPresence.has(s.presencePm) ? s.presencePm : 'off';
+        const presenceGroup = validPresence.has(s.presenceGroup) ? s.presenceGroup : 'off';
         const rawAutoVvMode = s.autoVvMode;
         const autoVvMode = rawAutoVvMode === 'public' ? 'public' : 'private';
 
@@ -629,6 +665,8 @@ function createMiniBot({
             antiCallMessage: typeof s.antiCallMessage === 'string' ? s.antiCallMessage : '',
             antiCallNotify: s.antiCallNotify !== false,
             autoReadMode,
+            presencePm,
+            presenceGroup,
             autoVv: Boolean(s.autoVv),
             autoVvMode,
             antiLinkGroups: s.antiLinkGroups || {},
@@ -957,6 +995,22 @@ function createMiniBot({
                 (m === 'contacts' && !isGroup && isKnownContact(sender));
             if (shouldRead) {
                 sock.readMessages?.([msg.key]).catch(() => {});
+            }
+        }
+
+        // 2b. Auto-presence (autotyping / autorecording / autorecordtype)
+        if (!fromMe && !isNewsletter && typeof sock.sendPresenceUpdate === 'function') {
+            const pmMode = isGroup ? settings.presenceGroup : settings.presencePm;
+            if (pmMode === 'recordtype') {
+                sock.sendPresenceUpdate('recording', jid).catch(() => {});
+                const t = setTimeout(() => {
+                    sock.sendPresenceUpdate('composing', jid).catch(() => {});
+                }, 1500);
+                t.unref?.();
+            } else if (pmMode === 'recording') {
+                sock.sendPresenceUpdate('recording', jid).catch(() => {});
+            } else if (pmMode === 'typing') {
+                sock.sendPresenceUpdate('composing', jid).catch(() => {});
             }
         }
 
@@ -1457,6 +1511,116 @@ function createMiniBot({
                 setSettings({ autoReadMode: opt });
                 react(opt === 'off' ? '❌' : '✅');
                 await reply(AUTOREAD_LABELS[opt]);
+                return;
+            }
+
+            // ── .autotyping / .autorecording / .autorecordtype (June-X Ultra exact style)
+            if (cmd === 'autotyping' || cmd === 'autorecording' || cmd === 'autorecordtype') {
+                if (!isOwner) { await reply('❌ Owner only.'); return; }
+                const PRESENCE_META = {
+                    autotyping: { mode: 'typing', emoji: '⌨️', label: 'Auto Typing' },
+                    autorecording: { mode: 'recording', emoji: '🎙️', label: 'Auto Recording' },
+                    autorecordtype: { mode: 'recordtype', emoji: '🎙️⌨️', label: 'Auto Record+Type' },
+                };
+                const PRESENCE_LABELS = {
+                    off: 'off',
+                    typing: '⌨️ typing',
+                    recording: '🎙️ recording',
+                    recordtype: '🎙️⌨️ record+type',
+                };
+                const { mode, emoji, label } = PRESENCE_META[cmd];
+                const scopeArg = (args[0] || '').toLowerCase();
+                if (!scopeArg) {
+                    await reply(
+                        `${emoji} *${label}*\n\n` +
+                        `📱 PM       : ${PRESENCE_LABELS[settings.presencePm] || 'off'}\n` +
+                        `👥 Group    : ${PRESENCE_LABELS[settings.presenceGroup] || 'off'}\n\n` +
+                        `Usage:\n` +
+                        `• ${prefix}${cmd} pm     → PM only\n` +
+                        `• ${prefix}${cmd} gc     → Groups only\n` +
+                        `• ${prefix}${cmd} all    → PM + Groups\n` +
+                        `• ${prefix}${cmd} off    → Disable\n` +
+                        `_(aliases: dms = pm, group = gc)_`
+                    );
+                    return;
+                }
+                let newPm;
+                let newGroup;
+                let scopeText;
+                if (scopeArg === 'off') {
+                    newPm = 'off'; newGroup = 'off'; scopeText = 'everywhere';
+                } else if (scopeArg === 'all') {
+                    newPm = mode; newGroup = mode; scopeText = 'PM + Groups';
+                } else if (scopeArg === 'pm' || scopeArg === 'dms') {
+                    newPm = mode; newGroup = 'off'; scopeText = 'PM only';
+                } else if (scopeArg === 'group' || scopeArg === 'gc') {
+                    newPm = 'off'; newGroup = mode; scopeText = 'Groups only';
+                } else {
+                    await reply(`⚠️ Usage: ${prefix}${cmd} pm|gc|all|off`);
+                    return;
+                }
+                setSettings({ presencePm: newPm, presenceGroup: newGroup });
+                if (scopeArg === 'off') {
+                    await reply(`${emoji} *${label}* disabled ${scopeText}.`);
+                } else {
+                    await reply(`${emoji} *${label}* enabled for *${scopeText}* (${PRESENCE_LABELS[mode]}).`);
+                }
+                return;
+            }
+
+            // ── .about / .bio (June-X Ultra WhatsApp About text_status style)
+            if (cmd === 'about') {
+                if (!isOwner) { await reply('❌ Owner only.'); return; }
+                const input = String(rawArg || '').trim();
+                if (!input) {
+                    const live = await readAbout(sock);
+                    const lines = [
+                        '📝 *WHATSAPP ABOUT*',
+                        '',
+                        live?.ok && live.text
+                            ? `${live.emoji ? `${live.emoji} ` : ''}_"${live.text}"_`
+                            : '_nothing set_',
+                    ];
+                    if (live?.ok && live.duration) {
+                        lines.push(`⏱️ Duration: ${humanDuration(live.duration)}`);
+                    }
+                    lines.push(
+                        '',
+                        'Usage:',
+                        `• ${prefix}about <text> — set About (24h)`,
+                        `• ${prefix}about <text> 8h — set with duration`,
+                        `• ${prefix}about clear — clear your About`,
+                        `_(max ${ABOUT_MAX_LEN} characters)_`
+                    );
+                    await reply(lines.join('\n'));
+                    return;
+                }
+                if (input.toLowerCase() === 'clear') {
+                    try {
+                        await writeAbout(sock, '', 0);
+                        await reply('✅ *About cleared.*');
+                    } catch (err) {
+                        await reply(`❌ *Could not clear About.*\n\n_${err?.message || err}_`);
+                    }
+                    return;
+                }
+                const parsedDur = parseDuration(input);
+                const bodyText = parsedDur && parsedDur.text ? parsedDur.text : input;
+                const seconds = parsedDur && parsedDur.text ? parsedDur.seconds : DEFAULT_DURATION_SEC;
+                if (!bodyText) {
+                    await reply(`❌ Give some text for your About.\n\nExample: ${prefix}about Free to chat 8h`);
+                    return;
+                }
+                if (bodyText.length > ABOUT_MAX_LEN) {
+                    await reply(`❌ *Too long.*\n\n_${bodyText.length} characters, the limit is ${ABOUT_MAX_LEN}._`);
+                    return;
+                }
+                try {
+                    await writeAbout(sock, bodyText, seconds);
+                    await reply(`✅ *About updated.*\n\n_"${bodyText}"_\n_Expires in ${humanDuration(seconds)}._`);
+                } catch (err) {
+                    await reply(`❌ *Could not update About.*\n\n_${err?.message || err}_`);
+                }
                 return;
             }
 

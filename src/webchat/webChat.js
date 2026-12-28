@@ -1454,6 +1454,63 @@ function attachChatUI(app, deps) {
         return updated;
     }
 
+    function extractEditedPayloadFromUpdate(updateMsg) {
+        if (!updateMsg || typeof updateMsg !== 'object') return null;
+        const inner = updateMsg.ephemeralMessage?.message || updateMsg;
+        if (inner.protocolMessage) {
+            const t = protoTypeOf(inner.protocolMessage);
+            if (t === 0) return { kind: 'revoke', targetKey: inner.protocolMessage.key || null };
+            if (t === 14 || inner.protocolMessage.editedMessage) {
+                return {
+                    kind: 'edit',
+                    targetKey: inner.protocolMessage.key || null,
+                    editedMessage: inner.protocolMessage.editedMessage || null,
+                };
+            }
+            return null;
+        }
+        if (inner.editedMessage?.message) {
+            const em = inner.editedMessage.message;
+            if (em.protocolMessage?.editedMessage) {
+                return {
+                    kind: 'edit',
+                    targetKey: em.protocolMessage.key || null,
+                    editedMessage: em.protocolMessage.editedMessage,
+                };
+            }
+            return { kind: 'edit', targetKey: null, editedMessage: em };
+        }
+        // Direct edited message object (e.g. conversation / extendedTextMessage / imageMessage caption)
+        if (
+            inner.conversation !== undefined ||
+            inner.extendedTextMessage ||
+            inner.imageMessage ||
+            inner.videoMessage ||
+            inner.documentMessage
+        ) {
+            return { kind: 'edit', targetKey: null, editedMessage: inner };
+        }
+        return null;
+    }
+
+    function applyEditedMessageText(chatJid, targetId, editedMessage, extraKey = null) {
+        if (!targetId || !editedMessage) return false;
+        const unwrapped = unwrapMessage(editedMessage);
+        const media = extractMedia(unwrapped);
+        const text = media ? String(media.caption || '') : String(messageText({ message: editedMessage }) || '');
+        if (!text && !media) return false;
+        const id = String(targetId);
+        const chats = addressesOf(extraKey?.remoteJid, extraKey?.remoteJidAlt, chatJid);
+        for (const c of chats) {
+            chatStore.setMsgMeta(c, id, { editText: text, edited: true });
+            chatStore.updateIndexText(c, id, text);
+            chatStore.updateChatPreviewForMsg?.(c, id, text);
+            emitEvent('message', { jid: c });
+            emitEvent('chats', { jid: c });
+        }
+        return true;
+    }
+
     function handleMessageUpdate(updates) {
         try {
             for (const { key, update } of updates || []) {
@@ -1461,6 +1518,40 @@ function attachChatUI(app, deps) {
                 linkKey(key);
                 const msgId = String(key.id);
                 const { chatJid, targets } = resolveReceiptTargets(key.remoteJid, msgId);
+
+                // Handle live edits & revokes emitted by Baileys on messages.update
+                // (including decrypted secretEncryptedMessage MESSAGE_EDIT updates!).
+                if (update && update.message === null && update.messageStubType === 1) {
+                    const chats = addressesOf(key.remoteJid, key.remoteJidAlt, chatJid);
+                    for (const c of chats) {
+                        chatStore.setMsgMeta(c, msgId, { deleted: true });
+                        chatStore.markIndexDeleted(c, msgId);
+                        emitEvent('message', { jid: c });
+                        emitEvent('chats', { jid: c });
+                    }
+                    continue;
+                }
+                if (update?.message && typeof update.message === 'object') {
+                    const parsedUpd = extractEditedPayloadFromUpdate(update.message);
+                    if (parsedUpd?.kind === 'revoke') {
+                        const targetId = String(parsedUpd.targetKey?.id || msgId);
+                        const chats = addressesOf(parsedUpd.targetKey?.remoteJid, key.remoteJid, key.remoteJidAlt, chatJid);
+                        for (const c of chats) {
+                            chatStore.setMsgMeta(c, targetId, { deleted: true });
+                            chatStore.markIndexDeleted(c, targetId);
+                            emitEvent('message', { jid: c });
+                            emitEvent('chats', { jid: c });
+                        }
+                        continue;
+                    }
+                    if (parsedUpd?.kind === 'edit' && parsedUpd.editedMessage) {
+                        const targetId = String(parsedUpd.targetKey?.id || msgId);
+                        if (applyEditedMessageText(chatJid || key.remoteJid, targetId, parsedUpd.editedMessage, parsedUpd.targetKey || key)) {
+                            continue;
+                        }
+                    }
+                }
+
                 const st = normalizeStatus(update?.status);
                 const hasReactions = Array.isArray(update?.reactions) || (update?.reaction && typeof update.reaction === 'object');
                 // Baileys decodes 1:1 DM & @newsletter <receipt type="read-self"> (read on primary phone)
@@ -7609,7 +7700,8 @@ function attachChatUI(app, deps) {
             ? { ...meta.viewOnce, canView: false }
             : viewOnceFromTextFallback(r.text);
         const system = !meta.statusMention && !!(meta.system || (!r.fromMe && !vo && isSystemNoticeText(r.text)));
-        const text = system && r.text ? normalizeStubNoticeText(r.text) : r.text;
+        const baseText = meta.editText != null ? String(meta.editText) : r.text;
+        const text = system && baseText ? normalizeStubNoticeText(baseText) : baseText;
         const channel = meta.channel || null;
         const legacySmMatch = typeof text === 'string' && text.startsWith('◎ @ ');
         const statusMention = meta.statusMention || (legacySmMatch ? {
@@ -12072,7 +12164,12 @@ function attachChatUI(app, deps) {
                     const sJid = msg.key?.fromMe ? (myPnJid() || myLidJid()) : (msg.key?.participant || msg.participant);
                     if (sJid) recordMemberLabel(canon, sJid, mLabel, msg.key?.participantAlt);
                 }
-                if (fwdChan || fwdFlag || msgMentions.length || mLabel || sMention || gInvite || lPreview || qInfo || srvId || msg?.starred) {
+                const wasEditedWrap = Boolean(
+                    msg?.message?.editedMessage ||
+                    msg?.message?.ephemeralMessage?.message?.editedMessage ||
+                    msg?.message?.deviceSentMessage?.message?.editedMessage
+                );
+                if (fwdChan || fwdFlag || msgMentions.length || mLabel || sMention || gInvite || lPreview || qInfo || srvId || msg?.starred || wasEditedWrap) {
                     const patch = {};
                     if (fwdFlag) patch.forwarded = true;
                     if (fwdChan) patch.channel = fwdChan;
@@ -12084,6 +12181,7 @@ function attachChatUI(app, deps) {
                     if (qInfo) patch.question = qInfo;
                     if (srvId) patch.serverId = srvId;
                     if (msg?.starred) patch.starred = true;
+                    if (wasEditedWrap) patch.edited = true;
                     chatStore.setMsgMeta(canon, msgId, patch);
                 }
                 // Backfill pinned message text/sender when HistorySync delivers the target
@@ -12424,6 +12522,8 @@ function attachChatUI(app, deps) {
         for (const c of chats) {
             chatStore.setMsgMeta(c, id, { editText: text, edited: true });
             chatStore.updateIndexText(c, id, text);
+            chatStore.updateChatPreviewForMsg?.(c, id, text);
+            emitEvent('chats', { jid: c });
         }
     }
 
@@ -12456,6 +12556,7 @@ function attachChatUI(app, deps) {
                 chatStore.setMsgMeta(c, id, { editText: text, edited: true });
                 chatStore.updateIndexText(c, id, text);
                 chatStore.updateChatPreviewForMsg?.(c, id, text);
+                emitEvent('chats', { jid: c });
             }
             // If the original message wasn't in our local store yet (e.g. an edited Channel post
             // delivered only as its edited protocolMessage), synthesize and index the target row

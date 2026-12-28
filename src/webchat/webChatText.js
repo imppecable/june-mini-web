@@ -626,10 +626,10 @@ function findSecretEnc(body, depth = 0) {
     return null;
 }
 
-// Edit whose new text is encrypted (secretEncryptedMessage, secretEncType MESSAGE_EDIT).
+// Edit whose new text is encrypted (secretEncryptedMessage, secretEncType MESSAGE_EDIT = 2).
 function secretEditOf(inner) {
     const sem = findSecretEnc(inner);
-    return sem && sem.secretEncType === 'MESSAGE_EDIT' ? sem : null;
+    return sem && (sem.secretEncType === 2 || sem.secretEncType === 'MESSAGE_EDIT') ? sem : null;
 }
 
 const NOTICE_TEXT = {
@@ -1069,11 +1069,12 @@ function pollDto(inner, meta, meJids, opts) {
     };
 }
 
-// Incoming edit (protocolMessage.editedMessage) — returns the new text.
+// Incoming edit (protocolMessage.editedMessage or editedMessage.message) — returns the new text.
 function editedTextFromProtocol(inner) {
     const proto = inner?.protocolMessage;
-    if (!proto?.editedMessage) return null;
-    return messageText({ message: proto.editedMessage });
+    if (proto?.editedMessage) return messageText({ message: proto.editedMessage });
+    if (inner?.editedMessage?.message) return messageText({ message: inner.editedMessage.message });
+    return null;
 }
 
 // Incoming delete-for-everyone (protocolMessage REVOKE) — returns the key of

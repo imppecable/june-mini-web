@@ -1215,6 +1215,24 @@ function patchMessageRowMeta(row, m, cont) {
     }
   }
 
+  // Update caption text in place when a media message's caption is edited
+  if (!m.deleted) {
+    const oldTxt = bubble.querySelector('.msg-text');
+    const newText = String(m.text || '');
+    if (newText) {
+      const nextTxt = el('div', 'msg-text');
+      appendFormatted(nextTxt, newText, m.mentions);
+      if (oldTxt) {
+        oldTxt.replaceWith(nextTxt);
+      } else {
+        const metaEl = bubble.querySelector('.msg-meta');
+        bubble.insertBefore(nextTxt, metaEl || null);
+      }
+    } else if (oldTxt) {
+      oldTxt.remove();
+    }
+  }
+
   // Update ticks, view count & edited tag
   const metaEl = bubble.querySelector('.msg-meta');
   if (metaEl) {

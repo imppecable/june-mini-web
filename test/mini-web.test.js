@@ -6376,11 +6376,11 @@ test('30. Channel Polls (V3 options + <votes> tallies + live updates + newslette
     }
 });
 
-test('31. Restored June-X Ultra commands (autostatusview/react, antiedit, anticall+msg, getpp/setpp, autoread, autovv, play, all 14 app-state cmds)', async () => {
+test('31. Restored June-X Ultra commands (autostatusview/react, antiedit, anticall+msg, getpp/setpp, autoread, autotyping/recording/recordtype, about, autovv, play, all 14 app-state cmds)', async () => {
     const { createMiniBot, fromSerifBoldItalic, COMMAND_CATALOG } = require('../src/miniBot');
     const { createMessageStore } = require('../src/messageStore');
 
-    assert.equal(COMMAND_CATALOG.length, 42, 'all 42 commands registered in COMMAND_CATALOG');
+    assert.equal(COMMAND_CATALOG.length, 46, 'all 46 commands registered in COMMAND_CATALOG');
 
     const ownerPhone = '2348099990001';
     const ownerJid = `${ownerPhone}@s.whatsapp.net`;
@@ -6402,6 +6402,8 @@ test('31. Restored June-X Ultra commands (autostatusview/react, antiedit, antica
     const blockedJids = [];
     const chatModifies = [];
     const ppUpdates = [];
+    const presenceUpdates = [];
+    const statusUpdates = [];
 
     const mockSock = {
         user: { id: `${ownerPhone}:1@s.whatsapp.net`, name: 'Impeccable' },
@@ -6413,6 +6415,15 @@ test('31. Restored June-X Ultra commands (autostatusview/react, antiedit, antica
         },
         async readMessages(keys) {
             readCalls.push(keys);
+        },
+        async sendPresenceUpdate(state, jid) {
+            presenceUpdates.push({ state, jid });
+        },
+        async updateProfileStatus(text) {
+            statusUpdates.push(text);
+        },
+        async fetchStatus() {
+            return [{ status: statusUpdates[statusUpdates.length - 1] || '' }];
         },
         async rejectCall(id, from) {
             rejectedCalls.push({ id, from });
@@ -6619,6 +6630,125 @@ test('31. Restored June-X Ultra commands (autostatusview/react, antiedit, antica
     assert.equal(chatModifies.length, 14, 'all 14 app-state commands dispatched guarded chatModify patches');
     assert.ok(Array.isArray(chatModifies[0].patch.lastMessages) && chatModifies[0].patch.lastMessages.length > 0, 'archive carries valid lastMessages');
     assert.equal('lastMessages' in chatModifies[9].patch, false, 'pin omits forbidden lastMessages');
+
+    // 10. .autotyping, .autorecording, .autorecordtype + live presence hook
+    assert.match(fromSerifBoldItalic((await runCmd('.autotyping pm'))[0].content.text), /Auto Typing.*PM only/i);
+    await miniBot.onMessage({
+        key: { id: 'PRES_1', remoteJid: friendJid, fromMe: false },
+        message: { conversation: 'Hey' },
+        messageTimestamp: nowSec + 80,
+    });
+    assert.ok(presenceUpdates.some((p) => p.state === 'composing' && p.jid === friendJid), 'autotyping sent composing presence');
+
+    assert.match(fromSerifBoldItalic((await runCmd('.autorecording all'))[0].content.text), /Auto Recording.*PM \+ Groups/i);
+    await miniBot.onMessage({
+        key: { id: 'PRES_2', remoteJid: friendJid, fromMe: false },
+        message: { conversation: 'Yo' },
+        messageTimestamp: nowSec + 81,
+    });
+    assert.ok(presenceUpdates.some((p) => p.state === 'recording' && p.jid === friendJid), 'autorecording sent recording presence');
+
+    assert.match(fromSerifBoldItalic((await runCmd('.autorecordtype pm'))[0].content.text), /Auto Record\+Type.*PM only/i);
+    assert.match(fromSerifBoldItalic((await runCmd('.autorecordtype off'))[0].content.text), /disabled everywhere/i);
+
+    // 11. .about (set with duration, readback, clear)
+    assert.match(fromSerifBoldItalic((await runCmd('.about Busy coding 8h'))[0].content.text), /About updated.*Busy coding.*8 hour/is);
+    assert.equal(statusUpdates[statusUpdates.length - 1], 'Busy coding');
+    assert.match(fromSerifBoldItalic((await runCmd('.about'))[0].content.text), /Busy coding/);
+    assert.match(fromSerifBoldItalic((await runCmd('.about clear'))[0].content.text), /About cleared/i);
+    assert.equal(statusUpdates[statusUpdates.length - 1], '');
+});
+
+test('32. June Web live edited messages (messages.update editedMessage & protocolMessage MESSAGE_EDIT + secretEncType=2 + sidebar preview + SQLite persistence)', async () => {
+    const { secretEditOf } = require('../src/webchat/webChatText');
+    // Numeric SecretEncType.MESSAGE_EDIT = 2 must be detected cleanly
+    assert.ok(secretEditOf({ secretEncryptedMessage: { secretEncType: 2, targetMessageKey: { id: 'X' } } }), 'numeric secretEncType=2 recognized');
+    assert.ok(secretEditOf({ secretEncryptedMessage: { secretEncType: 'MESSAGE_EDIT', targetMessageKey: { id: 'X' } } }), 'string secretEncType recognized');
+
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-edit-'));
+    const mockFactory = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        dataDir,
+        nodeId: 'Node-EDIT',
+        socketFactory: mockFactory.factory,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        const phone = '2348099990032';
+        const pairRes = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'edit-test-password' },
+        });
+        assert.equal(pairRes.status, 200);
+        const cookie = pairRes.cookie;
+        const sock = mockFactory.sockets.get(phone);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
+        sock.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 80));
+
+        const hopeJid = '2348011112222@s.whatsapp.net';
+        const nowSec = Math.floor(Date.now() / 1000);
+
+        // 1. Hope sends "Shame"
+        sock.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'HOPE_MSG_1', remoteJid: hopeJid, fromMe: false },
+                message: { conversation: 'Shame' },
+                messageTimestamp: nowSec,
+                pushName: 'Hope',
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 60));
+
+        const resBefore = await reqJson(base, `/api/messages?jid=${encodeURIComponent(hopeJid)}`, { cookie });
+        const orig = (resBefore.json.messages || []).find((m) => m.id === 'HOPE_MSG_1');
+        assert.equal(orig.text, 'Shame');
+        assert.equal(orig.edited, false);
+
+        // 2. Hope edits "Shame" -> "Sharp" (exact payload JuneX-baileys process-message.ts emits on messages.update!)
+        sock.ev.emit('messages.update', [{
+            key: { id: 'HOPE_MSG_1', remoteJid: hopeJid, fromMe: false },
+            update: {
+                message: { editedMessage: { message: { conversation: 'Sharp' } } },
+                messageTimestamp: nowSec + 5,
+            },
+        }]);
+        await new Promise((r) => setTimeout(r, 60));
+
+        const resAfter = await reqJson(base, `/api/messages?jid=${encodeURIComponent(hopeJid)}`, { cookie });
+        const edited = (resAfter.json.messages || []).find((m) => m.id === 'HOPE_MSG_1');
+        assert.equal(edited.text, 'Sharp', 'June Web shows the new edited text');
+        assert.equal(edited.edited, true, 'June Web marks the message as Edited');
+
+        const chatsRes = await reqJson(base, '/api/chats', { cookie });
+        const hopeChat = (chatsRes.json.chats || []).find((c) => c.jid === hopeJid);
+        assert.equal(hopeChat.preview, 'Sharp', 'Sidebar chat preview updates to the edited text');
+
+        // 3. Second edit via protocolMessage type=14 on messages.update -> "Sharpest"
+        sock.ev.emit('messages.update', [{
+            key: { id: 'HOPE_MSG_1', remoteJid: hopeJid, fromMe: false },
+            update: {
+                message: {
+                    protocolMessage: {
+                        type: 14,
+                        key: { id: 'HOPE_MSG_1', remoteJid: hopeJid, fromMe: false },
+                        editedMessage: { extendedTextMessage: { text: 'Sharpest' } },
+                    },
+                },
+            },
+        }]);
+        await new Promise((r) => setTimeout(r, 60));
+
+        const resAfter2 = await reqJson(base, `/api/messages?jid=${encodeURIComponent(hopeJid)}`, { cookie });
+        const edited2 = (resAfter2.json.messages || []).find((m) => m.id === 'HOPE_MSG_1');
+        assert.equal(edited2.text, 'Sharpest', 'Subsequent edit replaces previous edit text');
+        assert.equal(edited2.edited, true);
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
 });
 
 
