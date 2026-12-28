@@ -5,6 +5,8 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const { unwrapMessage, messageText, digits } = require('./webchat/webChatText');
+const { handleAppStateCommand } = require('./miniBotAppState');
+const { resolvePlayAudio, safePlayTitle, fetchProfilePicture } = require('./miniBotMedia');
 
 const MENU_BANNER_PATH = path.join(__dirname, 'assets', 'menu-banner.jpg');
 let cachedMenuBanner = undefined;
@@ -18,30 +20,41 @@ function getMenuBannerBuffer() {
     return cachedMenuBanner;
 }
 
-const NORMAL_LOWER = 'abcdefghijklmnopqrstuvwxyz';
-const NORMAL_UPPER = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-const SERIF_BI_LOWER = [...'𝒂𝒃𝒄𝒅𝒆𝒇𝒈𝒉𝒊𝒋𝒌𝒍𝒎𝒏𝒐𝒑𝒒𝒓𝒔𝒕𝒖𝒗𝒘𝒙𝒚𝒛'];
-const SERIF_BI_UPPER = [...'𝑨𝑩𝑪𝑫𝑬𝑭𝑮𝑯𝑰𝑱𝑲𝑳𝑴𝑵𝑶𝑷𝑸𝑹𝑺𝑻𝑼𝑽𝑾𝑿𝒀𝒁'];
+const ANTICALL_PRESETS = [
+    { id: 1, emoji: '📵', message: "Sorry, I don't accept WhatsApp calls. Please send a message." },
+    { id: 2, emoji: '💬', message: "I'm currently unavailable. Kindly text me instead." },
+    { id: 3, emoji: '🚫', message: 'Calls are disabled. Please chat with me here.' },
+    { id: 4, emoji: '🤖', message: "This account doesn't accept calls. Send a message to continue." },
+    { id: 5, emoji: '🌙', message: "Do Not Disturb. I'll reply when available." },
+];
 
-const SERIF_TO_ASCII = new Map();
-for (let i = 0; i < 26; i++) {
-    SERIF_TO_ASCII.set(SERIF_BI_LOWER[i], NORMAL_LOWER[i]);
-    SERIF_TO_ASCII.set(SERIF_BI_UPPER[i], NORMAL_UPPER[i]);
-}
+const AUTOREAD_MODES = ['off', 'pm', 'gc', 'all', 'contacts'];
+const AUTOREAD_LABELS = {
+    off: '❌ Auto-read: off',
+    pm: '📩 Auto-read: pm',
+    gc: '💬 Auto-read: gc',
+    all: '✅ Auto-read: all',
+    contacts: '👥 Auto-read: contacts',
+};
 
-// Keep URLs, @mentions, JIDs/emails, and code spans plain ASCII so links remain clickable
-// and WhatsApp @tags still notify people.
-const PRESERVE_RE =
-    /```[\s\S]*?```|`[^`\n]+`|https?:\/\/[^\s]+|www\.[^\s]+|[\w.+-]+@[\w-]+(?:\.[\w-]+)+|@[A-Za-z0-9_][\w.-]*/g;
+const READMORE = String.fromCharCode(8206).repeat(4001);
 
-function convertToSerifBoldItalic(segment) {
+// ── Mathematical Bold Italic Serif font converter ────────────────────────────
+// Matches June-X Ultra's `serifbolditalic` style (U+1D468..U+1D481 uppercase,
+// U+1D482..U+1D49B lowercase). Preserves URLs, @mentions, JIDs, code spans,
+// numbers, punctuation, emojis, and WhatsApp markdown (*, _, ~).
+const UPPER_BI = Array.from('𝑨𝑩𝑪𝑫𝑬𝑭𝑮𝑯𝑰𝑱𝑲𝑳𝑴𝑵𝑶𝑷𝑸𝑹𝑺𝑻𝑼𝑽𝑾𝑿𝒀𝒁');
+const LOWER_BI = Array.from('𝒂𝒃𝒄𝒅𝒆𝒇𝒈𝒉𝒊𝒋𝒌𝒍𝒎𝒏𝒐𝒑𝒒𝒓𝒔𝒕𝒖𝒗𝒘𝒙𝒚𝒛');
+
+const PROTECTED_TOKEN_RE = /(```[\s\S]*?```|`[^`\n]+`|https?:\/\/\S+|www\.\S+|@\S+|\S+@(?:s\.whatsapp\.net|g\.us|lid|newsletter|broadcast))/gi;
+
+function convertWordToSerifBoldItalic(str) {
     let out = '';
-    for (const ch of segment) {
-        const l = NORMAL_LOWER.indexOf(ch);
-        if (l !== -1) { out += SERIF_BI_LOWER[l]; continue; }
-        const u = NORMAL_UPPER.indexOf(ch);
-        if (u !== -1) { out += SERIF_BI_UPPER[u]; continue; }
-        out += ch;
+    for (let i = 0; i < str.length; i++) {
+        const code = str.charCodeAt(i);
+        if (code >= 65 && code <= 90) out += UPPER_BI[code - 65];
+        else if (code >= 97 && code <= 122) out += LOWER_BI[code - 97];
+        else out += str[i];
     }
     return out;
 }
@@ -50,338 +63,1008 @@ function toSerifBoldItalic(text) {
     if (typeof text !== 'string' || !text) return text;
     let out = '';
     let last = 0;
+    PROTECTED_TOKEN_RE.lastIndex = 0;
     let m;
-    PRESERVE_RE.lastIndex = 0;
-    while ((m = PRESERVE_RE.exec(text)) !== null) {
-        out += convertToSerifBoldItalic(text.slice(last, m.index));
+    while ((m = PROTECTED_TOKEN_RE.exec(text)) !== null) {
+        if (m.index > last) out += convertWordToSerifBoldItalic(text.slice(last, m.index));
         out += m[0];
         last = m.index + m[0].length;
     }
-    out += convertToSerifBoldItalic(text.slice(last));
+    if (last < text.length) out += convertWordToSerifBoldItalic(text.slice(last));
     return out;
 }
 
-// Normalize copy-pasted Mathematical Bold Italic Serif command text back to plain ASCII.
+// Reverse-map Mathematical Bold Italic Serif back to plain ASCII so even if a
+// user copy-pastes a styled command from .menu/.help, it still triggers cleanly
+// while normal ASCII commands remain the standard input.
 function fromSerifBoldItalic(text) {
     if (typeof text !== 'string' || !text) return '';
     let out = '';
     for (const ch of text) {
-        out += SERIF_TO_ASCII.get(ch) || ch;
+        const cp = ch.codePointAt(0);
+        if (cp >= 0x1D468 && cp <= 0x1D481) out += String.fromCharCode(65 + (cp - 0x1D468));
+        else if (cp >= 0x1D482 && cp <= 0x1D49B) out += String.fromCharCode(97 + (cp - 0x1D482));
+        else out += ch;
     }
     return out;
 }
 
-function resolveFfmpegBin() {
-    try {
-        const bin = require('ffmpeg-static');
-        if (typeof bin === 'string' && fs.existsSync(bin)) return bin;
-    } catch (_) {}
-    return 'ffmpeg';
-}
-
-function toWebpSticker(inputBuf, isVideo) {
-    return new Promise((resolve, reject) => {
-        const bin = resolveFfmpegBin();
-        const args = isVideo
-            ? [
-                '-y', '-i', 'pipe:0',
-                '-t', '6',
-                '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,fps=12,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
-                '-vcodec', 'libwebp', '-loop', '0', '-preset', 'default', '-an', '-vsync', '0',
-                '-f', 'webp', 'pipe:1',
-            ]
-            : [
-                '-y', '-i', 'pipe:0',
-                '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
-                '-vcodec', 'libwebp', '-lossless', '0', '-q:v', '75',
-                '-f', 'webp', 'pipe:1',
-            ];
-        const child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
-        const out = [];
-        let err = '';
-        const timer = setTimeout(() => {
-            try { child.kill('SIGKILL'); } catch (_) {}
-            reject(new Error('Sticker conversion timed out'));
-        }, 25000);
-        child.stdout.on('data', (d) => out.push(d));
-        child.stderr.on('data', (d) => { if (err.length < 1000) err += d.toString(); });
-        child.on('error', (e) => { clearTimeout(timer); reject(e); });
-        child.on('close', (code) => {
-            clearTimeout(timer);
-            if (code !== 0 || !out.length) return reject(new Error(err || `ffmpeg exited ${code}`));
-            resolve(Buffer.concat(out));
-        });
-        child.stdin.end(inputBuf);
-    });
-}
-
-async function downloadBuffer(content, mediaType) {
-    const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
-    const stream = await downloadContentFromMessage(content, mediaType);
-    const chunks = [];
-    for await (const chunk of stream) chunks.push(chunk);
-    return Buffer.concat(chunks);
-}
-
-function fmtUptime(ms) {
-    const s = Math.max(0, Math.floor(ms / 1000));
-    const d = Math.floor(s / 86400);
-    const h = Math.floor((s % 86400) / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    const rem = s % 60;
-    const parts = [];
-    if (d > 0) parts.push(`${d}d`);
-    if (h > 0 || d > 0) parts.push(`${h}h`);
-    if (m > 0 || h > 0 || d > 0) parts.push(`${m}m`);
-    parts.push(`${rem}s`);
-    return parts.join(' ');
-}
-
-function formatMemory(bytes) {
-    const gb = bytes / (1024 * 1024 * 1024);
-    if (gb >= 1) return `${gb.toFixed(2)} GB`;
-    return `${Math.round(bytes / (1024 * 1024))} MB`;
-}
-
-function progressBar(used, total, size = 10) {
-    const ratio = total > 0 ? Math.min(1, Math.max(0, used / total)) : 0;
-    const filled = Math.round(ratio * size);
-    const pct = Math.round(ratio * 100);
-    return `${'▓'.repeat(filled)}${'░'.repeat(size - filled)} ${pct}%`;
-}
-
-function detectPlatform() {
-    if (process.env.RENDER) return 'Render';
-    if (process.env.PTERODACTYL || process.env.SERVER_IP || process.env.P_SERVER_UUID) return 'Pterodactyl';
-    if (process.env.RAILWAY_ENVIRONMENT) return 'Railway';
-    if (process.env.HEROKU_APP_NAME) return 'Heroku';
-    const p = os.platform();
-    if (p === 'linux') return 'Linux';
-    if (p === 'darwin') return 'macOS';
-    if (p === 'win32') return 'Windows';
-    return p;
-}
-
+// ── Single source of truth for all Mini-Bot commands ─────────────────────────
 const COMMAND_CATALOG = [
-    // General
-    { name: 'menu', aliases: ['menulist', 'fullmenu', 'cmds'], category: 'general', desc: 'Show all available commands', usage: 'menu' },
-    { name: 'help', aliases: ['commands', 'cmdhelp'], category: 'general', desc: 'Show help for a command or category', usage: 'help [command|category]' },
-    { name: 'ping', aliases: ['pong', 'p', 'speed'], category: 'general', desc: 'Check bot response speed', usage: 'ping' },
-    { name: 'alive', aliases: ['ali', 'botcheck', 'online'], category: 'general', desc: 'Check if the bot is alive and running', usage: 'alive' },
-    { name: 'uptime', aliases: ['up', 'runtime', 'botuptime'], category: 'general', desc: 'Show how long the bot has been running', usage: 'uptime' },
-    { name: 'web', aliases: ['dashboard'], category: 'general', desc: 'Get your June Web login link', usage: 'web' },
-    // Media & Privacy
-    { name: 'vv', aliases: ['viewonce', 'vo', 'rvo'], category: 'media', desc: 'Reveal quoted view-once media to self-chat', usage: 'vv (reply to view-once media)' },
-    { name: 'sticker', aliases: ['s'], category: 'media', desc: 'Convert a photo or short video into a sticker', usage: 'sticker (reply to image/video)' },
-    // Owner
-    { name: 'mode', aliases: ['botmode', 'setmode'], category: 'owner', desc: 'Set bot operating mode (public / private)', usage: 'mode <public|private>' },
-    { name: 'setprefix', aliases: ['prefix', 'spre', 'changeprefix'], category: 'owner', desc: 'Change bot command prefix', usage: 'setprefix <symbol>' },
-    { name: 'autostatus', aliases: ['autostatusview', 'asv', 'statusview'], category: 'owner', desc: 'Auto-view WhatsApp statuses', usage: 'autostatus <on|off|get>' },
-    { name: 'antidelete', aliases: ['adel', 'antidel'], category: 'owner', desc: 'Recover deleted messages to your self-chat', usage: 'antidelete <on|off|status>' },
-    // Group
-    { name: 'groupinfo', aliases: ['gi', 'ginfo', 'gcinfo'], category: 'group', desc: 'Show group information', usage: 'groupinfo' },
-    { name: 'tagall', aliases: ['ta', 'mentionall', 'everyone'], category: 'group', desc: 'Tag all group members', usage: 'tagall [message]' },
-    { name: 'hidetag', aliases: ['ht'], category: 'group', desc: 'Silently tag all group members', usage: 'hidetag [message]' },
-    { name: 'antilink', aliases: ['al', 'nolink', 'stoplink'], category: 'group', desc: 'Block WhatsApp group invite links', usage: 'antilink <on|off|status>' },
-    { name: 'kick', aliases: ['remove', 'out'], category: 'group', desc: 'Kick mentioned or replied members', usage: 'kick @user' },
-    { name: 'promote', aliases: [], category: 'group', desc: 'Promote a member to group admin', usage: 'promote @user' },
-    { name: 'demote', aliases: [], category: 'group', desc: 'Demote an admin back to member', usage: 'demote @user' },
+    // GENERAL-CMD
+    {
+        name: 'menu',
+        aliases: ['menulist', 'fullmenu', 'cmds'],
+        category: 'general',
+        usage: '{p}menu',
+        desc: 'Show the full bot command menu',
+    },
+    {
+        name: 'help',
+        aliases: ['commands', 'cmdhelp'],
+        category: 'general',
+        usage: '{p}help [command|category]',
+        desc: 'List all commands or view help for one command',
+    },
+    {
+        name: 'ping',
+        aliases: ['pong', 'p', 'speed'],
+        category: 'general',
+        usage: '{p}ping',
+        desc: 'Check bot response speed',
+    },
+    {
+        name: 'alive',
+        aliases: ['ali', 'botcheck', 'online'],
+        category: 'general',
+        usage: '{p}alive',
+        desc: 'Check bot status, uptime, platform & memory',
+    },
+    {
+        name: 'uptime',
+        aliases: ['up', 'runtime', 'botuptime'],
+        category: 'general',
+        usage: '{p}uptime',
+        desc: 'Show how long the bot has been running',
+    },
+    {
+        name: 'getpp',
+        aliases: ['gp', 'getpic', 'getdp', 'profilepic', 'pp', 'pfp', 'getprofile'],
+        category: 'general',
+        usage: '{p}getpp [phone | @user | reply]',
+        desc: 'Get profile picture of a user',
+    },
+    {
+        name: 'web',
+        aliases: ['dashboard'],
+        category: 'general',
+        usage: '{p}web',
+        desc: 'Get your June Web login link & details',
+    },
+
+    // MEDIA-CMD
+    {
+        name: 'play',
+        aliases: ['song', 'yta', 'ytmp3', 'playsong'],
+        category: 'media',
+        usage: '{p}play <song name or YouTube URL>',
+        desc: 'Download audio from YouTube',
+    },
+    {
+        name: 'vv',
+        aliases: ['viewonce', 'vo', 'rvo'],
+        category: 'media',
+        usage: '{p}vv (reply to view-once)',
+        desc: 'Reveal a view-once photo, video or audio',
+    },
+    {
+        name: 'sticker',
+        aliases: ['s'],
+        category: 'media',
+        usage: '{p}sticker (reply to image)',
+        desc: 'Convert an image to a WhatsApp sticker',
+    },
+
+    // OWNER-CMD
+    {
+        name: 'mode',
+        aliases: ['botmode', 'setmode'],
+        category: 'owner',
+        usage: '{p}mode <public|private>',
+        desc: 'Switch between public and private bot mode',
+        ownerOnly: true,
+    },
+    {
+        name: 'setprefix',
+        aliases: ['prefix', 'spre', 'changeprefix'],
+        category: 'owner',
+        usage: '{p}setprefix <symbol|none>',
+        desc: 'Change or view the command prefix',
+        ownerOnly: true,
+    },
+    {
+        name: 'setpp',
+        aliases: ['setbotpp', 'sbp', 'setppbot', 'botpp'],
+        category: 'owner',
+        usage: '{p}setpp (reply to image or sticker)',
+        desc: 'Set bot profile picture from image or sticker',
+        ownerOnly: true,
+    },
+    {
+        name: 'autostatusview',
+        aliases: ['asv', 'autostatus', 'viewstatus', 'statusview', 'viewstatuses'],
+        category: 'owner',
+        usage: '{p}autostatusview <on|off|get>',
+        desc: 'Auto-view WhatsApp statuses',
+        ownerOnly: true,
+    },
+    {
+        name: 'autostatusreact',
+        aliases: ['asr', 'statusreact', 'reactstatus'],
+        category: 'owner',
+        usage: '{p}autostatusreact <on|off|get|emoji <emojis>>',
+        desc: 'Auto-react to WhatsApp statuses',
+        ownerOnly: true,
+    },
+    {
+        name: 'autoread',
+        aliases: ['read', 'autoreadmsgs', 'readmsgs'],
+        category: 'owner',
+        usage: '{p}autoread <off|pm|gc|all|contacts>',
+        desc: 'Auto-read incoming messages',
+        ownerOnly: true,
+    },
+    {
+        name: 'autovv',
+        aliases: ['auv', 'antivv', 'antiviewonce', 'antivo', 'viewonceauto'],
+        category: 'owner',
+        usage: '{p}autovv <on|off|private|public>',
+        desc: 'Auto-reveal detected view-once media',
+        ownerOnly: true,
+    },
+    {
+        name: 'antidelete',
+        aliases: ['adel', 'antidel', 'deletedmsg'],
+        category: 'owner',
+        usage: '{p}antidelete <on|chat|private|off|status>',
+        desc: 'Recover deleted messages',
+        ownerOnly: true,
+    },
+    {
+        name: 'antiedit',
+        aliases: ['ae', 'antieditmsg', 'editdetect', 'editedmsg'],
+        category: 'owner',
+        usage: '{p}antiedit <on|pm|chat|off|status>',
+        desc: 'Detect and reveal edited messages',
+        ownerOnly: true,
+    },
+    {
+        name: 'anticall',
+        aliases: ['ac', 'callblock', 'blockcalls'],
+        category: 'owner',
+        usage: '{p}anticall <off|decline|block|on>',
+        desc: 'Decline or block incoming WhatsApp calls',
+        ownerOnly: true,
+    },
+    {
+        name: 'anticallmsg',
+        aliases: ['acm', 'acmsg', 'am', 'anticall-message', 'callmsg'],
+        category: 'owner',
+        usage: '{p}anticallmsg <set|view|reset|off|presets|preset|test>',
+        desc: 'Manage anti-call auto-reply messages',
+        ownerOnly: true,
+    },
+
+    // APP-STATE-CMD (all 14 June-X Ultra app-state commands)
+    {
+        name: 'archive',
+        aliases: ['arch', 'archivechat', 'chatarchive'],
+        category: 'appstate',
+        usage: '{p}archive',
+        desc: 'Archive the current chat (app state)',
+    },
+    {
+        name: 'unarchive',
+        aliases: ['una', 'unarch', 'restorechat'],
+        category: 'appstate',
+        usage: '{p}unarchive',
+        desc: 'Unarchive the current chat (app state)',
+    },
+    {
+        name: 'chatmute',
+        aliases: ['cm', 'cmute', 'mutechat', 'mutenotifications'],
+        category: 'appstate',
+        usage: '{p}chatmute <8h|1w|always|1d|30d|hours>',
+        desc: 'Mute this chat for a chosen duration',
+    },
+    {
+        name: 'chatunmute',
+        aliases: ['cu', 'cunmute', 'unmutechat', 'unmutenotifications'],
+        category: 'appstate',
+        usage: '{p}chatunmute',
+        desc: 'Unmute notifications for this chat',
+    },
+    {
+        name: 'clearchat',
+        aliases: ['cc', 'clearconversation', 'clearchatmsgs'],
+        category: 'appstate',
+        usage: '{p}clearchat',
+        desc: 'Clear all messages from this chat',
+    },
+    {
+        name: 'deletechat',
+        aliases: ['dc', 'removechat', 'chatremove'],
+        category: 'appstate',
+        usage: '{p}deletechat',
+        desc: 'Delete this chat from your chat list',
+    },
+    {
+        name: 'label',
+        aliases: ['lab', 'addlabel', 'labelchat'],
+        category: 'appstate',
+        usage: '{p}label <labelId>',
+        desc: 'Attach an existing label to this chat',
+    },
+    {
+        name: 'unlabel',
+        aliases: ['unl', 'removelabel', 'unlabelchat'],
+        category: 'appstate',
+        usage: '{p}unlabel <labelId>',
+        desc: 'Detach a label from this chat',
+    },
+    {
+        name: 'markunread',
+        aliases: ['mr', 'unread', 'unreadchat', 'markasunread'],
+        category: 'appstate',
+        usage: '{p}markunread',
+        desc: 'Mark this chat unread',
+    },
+    {
+        name: 'pin',
+        aliases: ['pinchat', 'pintop', 'pinthis'],
+        category: 'appstate',
+        usage: '{p}pin [international number]',
+        desc: 'Pin this chat or a phone-number chat',
+        ownerOnly: true,
+    },
+    {
+        name: 'unpin',
+        aliases: ['unp', 'unpinchat', 'unpinthis'],
+        category: 'appstate',
+        usage: '{p}unpin [international number]',
+        desc: 'Unpin this chat or a phone-number chat',
+        ownerOnly: true,
+    },
+    {
+        name: 'pushname',
+        aliases: ['pn', 'setpushname', 'namepush'],
+        category: 'appstate',
+        usage: '{p}pushname <new name>',
+        desc: 'Change your WhatsApp push name',
+        ownerOnly: true,
+    },
+    {
+        name: 'star',
+        aliases: ['favourite', 'favorite', 'starchat'],
+        category: 'appstate',
+        usage: '{p}star (reply) | {p}star <count>',
+        desc: 'Star a replied message or last N messages',
+    },
+    {
+        name: 'unstar',
+        aliases: ['uns', 'unfavourite', 'unfavorite', 'unfav'],
+        category: 'appstate',
+        usage: '{p}unstar (reply) | {p}unstar <count>',
+        desc: 'Unstar a replied message or last N messages',
+    },
+
+    // GROUP-CMD
+    {
+        name: 'groupinfo',
+        aliases: ['gi', 'ginfo', 'gcinfo'],
+        category: 'group',
+        usage: '{p}groupinfo',
+        desc: 'Show full group information & admins',
+        groupOnly: true,
+    },
+    {
+        name: 'tagall',
+        aliases: ['ta', 'mentionall', 'everyone'],
+        category: 'group',
+        usage: '{p}tagall [message]',
+        desc: 'Mention all group members',
+        groupOnly: true,
+    },
+    {
+        name: 'hidetag',
+        aliases: ['ht'],
+        category: 'group',
+        usage: '{p}hidetag [message]',
+        desc: 'Silently mention all group members',
+        groupOnly: true,
+    },
+    {
+        name: 'antilink',
+        aliases: ['al', 'nolink', 'stoplink'],
+        category: 'group',
+        usage: '{p}antilink <on|off>',
+        desc: 'Delete WhatsApp invite links in group',
+        groupOnly: true,
+    },
+    {
+        name: 'kick',
+        aliases: ['remove', 'out'],
+        category: 'group',
+        usage: '{p}kick @user | reply',
+        desc: 'Remove a member from the group',
+        groupOnly: true,
+    },
+    {
+        name: 'promote',
+        aliases: [],
+        category: 'group',
+        usage: '{p}promote @user | reply',
+        desc: 'Promote a member to group admin',
+        groupOnly: true,
+    },
+    {
+        name: 'demote',
+        aliases: [],
+        category: 'group',
+        usage: '{p}demote @user | reply',
+        desc: 'Demote an admin to regular member',
+        groupOnly: true,
+    },
 ];
 
 const CATEGORY_ORDER = [
     { key: 'general', menuLabel: 'GENERAL-CMD', title: 'General' },
     { key: 'media', menuLabel: 'MEDIA-CMD', title: 'Media' },
     { key: 'owner', menuLabel: 'OWNER-CMD', title: 'Owner' },
+    { key: 'appstate', menuLabel: 'APP-STATE-CMD', title: 'App-State' },
     { key: 'group', menuLabel: 'GROUP-CMD', title: 'Group' },
 ];
 
-const ALIAS_TO_CANON = new Map();
-const CATALOG_BY_NAME = new Map();
+const COMMAND_ALIAS_MAP = new Map();
 for (const entry of COMMAND_CATALOG) {
-    CATALOG_BY_NAME.set(entry.name, entry);
-    ALIAS_TO_CANON.set(entry.name, entry.name);
-    for (const al of entry.aliases) ALIAS_TO_CANON.set(al, entry.name);
+    COMMAND_ALIAS_MAP.set(entry.name, entry.name);
+    for (const a of entry.aliases || []) COMMAND_ALIAS_MAP.set(a, entry.name);
 }
 
-// Pure, zero-global per-user Mini-Bot command handler (June-X Ultra style + Mathematical Bold Italic Serif font).
-function createMiniBot({ phone, config, authStore, store, getSock, getConnectedAt }) {
-    const recentHandled = new Set();
+// ── Shared formatting helpers (matching June-X Ultra) ────────────────────────
+function fmtUptime(ms) {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    const parts = [];
+    if (d) parts.push(`${d}d`);
+    if (h) parts.push(`${h}h`);
+    if (m) parts.push(`${m}m`);
+    parts.push(`${sec}s`);
+    return parts.join(' ');
+}
+
+function formatMemory(bytes) {
+    const mb = bytes / (1024 * 1024);
+    return mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${Math.round(mb)} MB`;
+}
+
+function progressBar(used, total, size = 10) {
+    const pct = total > 0 ? Math.min(100, Math.max(0, Math.round((used / total) * 100))) : 0;
+    const filled = Math.round((pct / 100) * size);
+    return `${'▓'.repeat(filled)}${'░'.repeat(size - filled)} ${pct}%`;
+}
+
+function detectPlatform() {
+    if (process.env.P_SERVER_UUID || process.env.SERVER_MEMORY || process.env.PTERODACTYL_SERVER_UUID) return 'Pterodactyl';
+    if (process.env.RENDER) return 'Render';
+    if (process.env.RAILWAY_ENVIRONMENT) return 'Railway';
+    if (process.env.HEROKU_APP_NAME) return 'Heroku';
+    if (process.env.KOYEB_APP_NAME) return 'Koyeb';
+    if (process.env.FLY_APP_NAME) return 'Fly.io';
+    if (process.env.REPL_ID) return 'Replit';
+    const plat = os.platform();
+    return plat === 'linux' ? 'Linux VPS' : plat === 'win32' ? 'Windows' : plat === 'darwin' ? 'macOS' : plat;
+}
+
+function extractEmojis(str) {
+    const matches = String(str || '').match(/\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*/gu);
+    return matches ? [...new Set(matches)] : [];
+}
+
+function trimSet(set, max = 500) {
+    while (set.size > max) {
+        const first = set.values().next().value;
+        if (first === undefined) break;
+        set.delete(first);
+    }
+}
+
+function extractText(msgOrInner) {
+    if (!msgOrInner || typeof msgOrInner !== 'object') return '';
+    return messageText(msgOrInner.message ? msgOrInner : { message: msgOrInner });
+}
+
+function getQuotedContext(msg) {
+    const inner = unwrapMessage(msg.message);
+    if (!inner || typeof inner !== 'object') return {};
+    return (
+        inner.extendedTextMessage?.contextInfo ||
+        inner.imageMessage?.contextInfo ||
+        inner.videoMessage?.contextInfo ||
+        inner.audioMessage?.contextInfo ||
+        inner.documentMessage?.contextInfo ||
+        inner.stickerMessage?.contextInfo ||
+        {}
+    );
+}
+
+function unwrapViewOnceInner(rawMessage) {
+    if (!rawMessage || typeof rawMessage !== 'object') return null;
+    const ephemeral = rawMessage.ephemeralMessage?.message || rawMessage;
+    const wrapped =
+        ephemeral.viewOnceMessageV2?.message ||
+        ephemeral.viewOnceMessageV2Extension?.message ||
+        ephemeral.viewOnceMessage?.message ||
+        null;
+    if (wrapped) return wrapped;
+    if (ephemeral.imageMessage?.viewOnce || ephemeral.videoMessage?.viewOnce || ephemeral.audioMessage?.viewOnce) {
+        return ephemeral;
+    }
+    return null;
+}
+
+function isViewOnceMessage(rawMessage) {
+    const inner = unwrapViewOnceInner(rawMessage);
+    if (!inner) return false;
+    return Boolean(inner.imageMessage || inner.videoMessage || inner.audioMessage);
+}
+
+function extractEditedInner(rawMessage) {
+    if (!rawMessage || typeof rawMessage !== 'object') return null;
+    const m = rawMessage.ephemeralMessage?.message || rawMessage;
+    if (m.protocolMessage?.editedMessage) {
+        return {
+            editedMessage: m.protocolMessage.editedMessage,
+            targetKey: m.protocolMessage.key || null,
+        };
+    }
+    if (m.editedMessage?.message?.protocolMessage?.editedMessage) {
+        return {
+            editedMessage: m.editedMessage.message.protocolMessage.editedMessage,
+            targetKey: m.editedMessage.message.protocolMessage.key || null,
+        };
+    }
+    if (m.editedMessage?.message) {
+        return {
+            editedMessage: m.editedMessage.message,
+            targetKey: null,
+        };
+    }
+    return null;
+}
+
+let cachedFfmpegPath = null;
+function getFfmpegPath() {
+    if (cachedFfmpegPath !== null) return cachedFfmpegPath;
+    try {
+        const p = require('ffmpeg-static');
+        if (p && fs.existsSync(p)) { cachedFfmpegPath = p; return p; }
+    } catch (_) {}
+    cachedFfmpegPath = 'ffmpeg';
+    return cachedFfmpegPath;
+}
+
+function imageBufferToWebp(buf) {
+    return new Promise((resolve, reject) => {
+        const ff = spawn(getFfmpegPath(), [
+            '-y', '-i', 'pipe:0',
+            '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
+            '-c:v', 'libwebp', '-lossless', '0', '-q:v', '75', '-f', 'webp', 'pipe:1',
+        ], { stdio: ['pipe', 'pipe', 'pipe'] });
+        const chunks = [];
+        let stderr = '';
+        const timer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch (_) {} reject(new Error('ffmpeg timeout')); }, 15000);
+        ff.stdout.on('data', (c) => chunks.push(c));
+        ff.stderr.on('data', (c) => { if (stderr.length < 600) stderr += c.toString(); });
+        ff.on('error', (err) => { clearTimeout(timer); reject(err); });
+        ff.on('close', (code) => {
+            clearTimeout(timer);
+            if (code === 0 && chunks.length) resolve(Buffer.concat(chunks));
+            else reject(new Error(stderr || `ffmpeg exited ${code}`));
+        });
+        ff.stdin.end(buf);
+    });
+}
+
+// Per-user lightweight Mini-Bot (June-X Ultra command styles + Bold Italic Serif).
+function createMiniBot({
+    phone,
+    config,
+    authStore,
+    store,
+    chatStore = null,
+    jidMap = null,
+    getSock,
+    getConnectedAt,
+    fetchImpl = globalThis.fetch,
+}) {
+    const recentMsgs = new Map(); // msgId -> { jid, sender, text, ts }
+    const RECENT_CAP = 300;
+    const viewedStatusIds = new Set();
+    const reactedStatusIds = new Set();
+    const autoVvHandledIds = new Set();
+    const editDedup = new Set();
 
     function getSettings() {
-        return authStore.getUser(phone)?.botSettings || {
-            prefix: config.botPrefix || '.',
-            mode: config.defaultBotMode || 'private',
-            autoStatus: false,
-            antiDelete: false,
-            antiLinkGroups: {},
+        const rec = authStore.getUser(phone);
+        const s = rec?.botSettings || {};
+        // Normalize antiDeleteMode: legacy boolean true -> 'private', false -> 'off'
+        const rawAdMode = s.antiDeleteMode;
+        const antiDeleteMode = ['chat', 'private', 'off'].includes(rawAdMode)
+            ? rawAdMode
+            : (s.antiDelete ? 'private' : 'off');
+        const rawAeMode = s.antiEditMode;
+        const antiEditMode = ['chat', 'pm', 'off'].includes(rawAeMode) ? rawAeMode : 'off';
+        const rawAutoRead = s.autoReadMode;
+        const autoReadMode = AUTOREAD_MODES.includes(rawAutoRead) ? rawAutoRead : 'off';
+        const rawAutoVvMode = s.autoVvMode;
+        const autoVvMode = rawAutoVvMode === 'public' ? 'public' : 'private';
+
+        return {
+            prefix: s.prefix !== undefined ? s.prefix : (config.botPrefix || '.'),
+            mode: s.mode || config.defaultBotMode || 'private',
+            autoStatus: Boolean(s.autoStatus),
+            autoStatusReact: Boolean(s.autoStatusReact),
+            autoStatusEmoji: typeof s.autoStatusEmoji === 'string' && s.autoStatusEmoji ? s.autoStatusEmoji : '💙',
+            autoStatusEmojiPool: Array.isArray(s.autoStatusEmojiPool) ? s.autoStatusEmojiPool : [],
+            autoStatusRandomEmoji: Boolean(s.autoStatusRandomEmoji),
+            antiDelete: antiDeleteMode !== 'off',
+            antiDeleteMode,
+            antiEditMode,
+            antiCall: Boolean(s.antiCall),
+            antiCallAction: s.antiCallAction === 'decline' ? 'decline' : 'block',
+            antiCallMessage: typeof s.antiCallMessage === 'string' ? s.antiCallMessage : '',
+            antiCallNotify: s.antiCallNotify !== false,
+            autoReadMode,
+            autoVv: Boolean(s.autoVv),
+            autoVvMode,
+            antiLinkGroups: s.antiLinkGroups || {},
         };
     }
 
-    function selfJid(sock) {
-        const raw = sock?.user?.id || `${phone}@s.whatsapp.net`;
-        const clean = String(raw).replace(/:[0-9]+(?=@)/, '');
-        return clean.includes('@') ? clean : `${phone}@s.whatsapp.net`;
+    function setSettings(patch) {
+        return authStore.updateBotSettings(phone, patch);
     }
 
-    function isOwner(msg, sock) {
-        if (msg?.key?.fromMe) return true;
-        const sender = msg?.key?.participant || msg?.key?.remoteJid || '';
-        const sd = digits(sender);
-        if (!sd) return false;
-        const mySet = new Set([digits(phone), digits(sock?.user?.id), digits(sock?.user?.lid)].filter(Boolean));
-        return mySet.has(sd);
-    }
-
-    function extractText(inner) {
-        if (!inner) return '';
-        return (
-            inner.conversation ||
-            inner.extendedTextMessage?.text ||
-            inner.imageMessage?.caption ||
-            inner.videoMessage?.caption ||
-            ''
-        ).trim();
-    }
-
-    function getQuotedMessage(inner) {
-        const ctx =
-            inner?.extendedTextMessage?.contextInfo ||
-            inner?.imageMessage?.contextInfo ||
-            inner?.videoMessage?.contextInfo ||
-            null;
-        return ctx?.quotedMessage ? { quoted: ctx.quotedMessage, participant: ctx.participant, stanzaId: ctx.stanzaId } : null;
-    }
-
-    async function handleAntiDelete(msg, inner, sock) {
-        const settings = getSettings();
-        if (!settings.antiDelete) return;
-        const proto = inner?.protocolMessage;
-        if (!proto || (proto.type !== 0 && proto.type !== 'REVOKE')) return;
-        const targetId = proto.key?.id;
-        const remoteJid = proto.key?.remoteJid || msg?.key?.remoteJid;
-        if (!targetId || !remoteJid) return;
-        const orig = store.getMessage(remoteJid, targetId) || store.loadMessage({ id: targetId, remoteJid });
-        if (!orig || orig.key?.fromMe) return;
-        const origText = messageText(orig) || '[Media / non-text message]';
-        const who = orig.pushName || (orig.key?.participant || remoteJid).split('@')[0];
-        const where = remoteJid.endsWith('@g.us') ? `Group (${remoteJid.split('@')[0]})` : 'DM';
-        await sock.sendMessage(selfJid(sock), {
-            text:
-                toSerifBoldItalic(
-                    `🗑️ *Anti-Delete*\n` +
-                    `• *From:* ${who}\n` +
-                    `• *Chat:* ${where}\n` +
-                    `• *Message:* `
-                ) + origText,
+    function rememberMessage(msg) {
+        if (!msg?.key?.id) return;
+        const jid = msg.key.remoteJid;
+        if (!jid || jid === 'status@broadcast') return;
+        const text = extractText(msg);
+        if (!text) return;
+        const id = String(msg.key.id);
+        if (recentMsgs.has(id)) recentMsgs.delete(id);
+        recentMsgs.set(id, {
+            jid,
+            sender: msg.key.participant || jid,
+            text,
+            ts: Date.now(),
         });
+        while (recentMsgs.size > RECENT_CAP) {
+            const first = recentMsgs.keys().next().value;
+            recentMsgs.delete(first);
+        }
     }
 
-    async function handleAntiLink(msg, text, sock) {
-        const jid = msg?.key?.remoteJid || '';
-        if (!jid.endsWith('@g.us') || msg?.key?.fromMe) return false;
-        const settings = getSettings();
-        if (!settings.antiLinkGroups?.[jid]) return false;
-        if (!/https?:\/\/chat\.whatsapp\.com\/[A-Za-z0-9]+/i.test(text)) return false;
-        try {
-            const meta = await sock.groupMetadata(jid);
-            const sender = msg.key?.participant || '';
-            const sd = digits(sender);
-            const isAdmin = (meta?.participants || []).some((p) => p.admin && digits(p.id) === sd);
-            if (isAdmin) return false;
-            await sock.sendMessage(jid, { delete: msg.key });
-            await sock.sendMessage(jid, {
-                text: toSerifBoldItalic(`🚫 Group links are not allowed here, @${sd}.`),
-                mentions: sender ? [sender] : [],
+    function getSelfDigits(sock) {
+        return digits(sock?.user?.id || phone) || phone;
+    }
+
+    function getSelfJid(sock) {
+        return `${getSelfDigits(sock)}@s.whatsapp.net`;
+    }
+
+    function isKnownContact(senderJid) {
+        if (!senderJid) return false;
+        const clean = String(senderJid).replace(/:\d+(?=@)/, '');
+        if (store?.contacts?.has?.(clean) || store?.contacts?.has?.(senderJid)) return true;
+        if (chatStore?.getContact?.(clean)) return true;
+        return false;
+    }
+
+    function pickStatusEmoji(settings) {
+        if (settings.autoStatusRandomEmoji && settings.autoStatusEmojiPool.length) {
+            const pool = settings.autoStatusEmojiPool;
+            return pool[Math.floor(Math.random() * pool.length)];
+        }
+        return settings.autoStatusEmoji || '💙';
+    }
+
+    function resolvePhoneJid(candidate, ...alts) {
+        const list = [candidate, ...alts].filter(Boolean);
+        for (const v of list) {
+            const clean = String(v).replace(/:\d+(?=@)/, '');
+            if (/@s\.whatsapp\.net$/i.test(clean)) return clean;
+        }
+        for (const v of list) {
+            if (jidMap?.related) {
+                for (const rel of jidMap.related(v) || []) {
+                    const clean = String(rel).replace(/:\d+(?=@)/, '');
+                    if (/@s\.whatsapp\.net$/i.test(clean)) return clean;
+                }
+            }
+        }
+        return '';
+    }
+
+    async function handleRevoke(sock, settings, jid, deletedId, actorJid) {
+        if (settings.antiDeleteMode === 'off' || !deletedId) return;
+        const saved = recentMsgs.get(deletedId) || (() => {
+            const m = store?.getMessage?.(jid, deletedId) || store?.getMessageById?.(deletedId);
+            if (!m) return null;
+            return {
+                jid: m.key?.remoteJid || jid,
+                sender: m.key?.participant || m.key?.remoteJid || jid,
+                text: extractText(m),
+            };
+        })();
+        if (!saved || !saved.text) return;
+
+        const targetJid = settings.antiDeleteMode === 'chat' ? (saved.jid || jid) : getSelfJid(sock);
+        const who = digits(saved.sender || actorJid) || saved.sender || 'unknown';
+        const header = toSerifBoldItalic(
+            `🗑️ *Anti-Delete Recovered*\n` +
+            `• *From:* +${who}\n` +
+            `• *Chat:* ${saved.jid || jid}\n\n`
+        );
+        // Keep the recovered original message text completely verbatim.
+        await sock.sendMessage(targetJid, { text: `${header}${saved.text}` }).catch(() => {});
+    }
+
+    async function handleEditEvent(sock, settings, key, rawMessage) {
+        if (settings.antiEditMode === 'off') return;
+        const extracted = extractEditedInner(rawMessage);
+        if (!extracted) return;
+
+        const targetKey = extracted.targetKey || key || {};
+        const origId = String(targetKey.id || key?.id || '');
+        const chatId = targetKey.remoteJid || key?.remoteJid || '';
+        if (!origId || !chatId || chatId === 'status@broadcast') return;
+
+        const newText = extractText(extracted.editedMessage);
+        const dedupKey = `${origId}:${newText}`;
+        if (editDedup.has(dedupKey)) return;
+        editDedup.add(dedupKey);
+        trimSet(editDedup, 300);
+
+        const prev = recentMsgs.get(origId) || (() => {
+            const m = store?.getMessage?.(chatId, origId) || store?.getMessageById?.(origId);
+            if (!m) return null;
+            return {
+                jid: m.key?.remoteJid || chatId,
+                sender: m.key?.participant || m.key?.remoteJid || chatId,
+                text: extractText(m),
+            };
+        })();
+
+        const originalText = prev ? prev.text : null;
+        // Update stored text so subsequent edits diff against the latest version
+        if (newText) {
+            recentMsgs.set(origId, {
+                jid: chatId,
+                sender: prev?.sender || targetKey.participant || key?.participant || chatId,
+                text: newText,
+                ts: Date.now(),
             });
-            return true;
-        } catch (_) {
-            return false;
+        }
+
+        const senderJid = prev?.sender || targetKey.participant || key?.participant || chatId;
+        const displaySender = digits(senderJid) || String(senderJid).split('@')[0];
+        const isGroup = chatId.endsWith('@g.us');
+        const chatType = isGroup ? '👥 Group' : '💬 Private Chat';
+        const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const targetJid = settings.antiEditMode === 'pm' ? getSelfJid(sock) : chatId;
+
+        const styledHeader = toSerifBoldItalic(
+            `✏️ *EDITED MESSAGE* ✏️\n` +
+            `━━━━━━━━━━━━━━━━━━━━\n` +
+            `👤 *Sender:* @${displaySender}\n` +
+            `📌 *Chat:* ${chatType}\n` +
+            `🕐 *Time:* ${timeStr}\n` +
+            `━━━━━━━━━━━━━━━━━━━━\n${READMORE}\n`
+        );
+        const origLabel = toSerifBoldItalic('📝 *Original:*\n');
+        const editLabel = toSerifBoldItalic('\n\n📝 *Edited to:*\n');
+        const footer = '\n━━━━━━━━━━━━━━━━━━━━';
+
+        const origBody = originalText === null
+            ? toSerifBoldItalic('_Not cached_')
+            : (originalText || toSerifBoldItalic('_Empty_'));
+        const editBody = newText || toSerifBoldItalic('_Empty_');
+
+        await sock.sendMessage(targetJid, {
+            text: `${styledHeader}${origLabel}${origBody}${editLabel}${editBody}${footer}`,
+            mentions: senderJid ? [senderJid] : [],
+        }).catch(() => {});
+    }
+
+    async function revealViewOnceMedia(sock, targetJid, rawMsg, { quoted = null, prefixLabel = '🔓 Revealed view-once media.' } = {}) {
+        const inner = unwrapViewOnceInner(rawMsg?.message);
+        if (!inner) return false;
+        const mediaKey = inner.imageMessage ? 'image' : inner.videoMessage ? 'video' : inner.audioMessage ? 'audio' : null;
+        if (!mediaKey) return false;
+
+        const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+        const buf = await downloadMediaMessage(
+            { key: rawMsg.key, message: inner },
+            'buffer',
+            {},
+            { reuploadRequest: sock.updateMediaMessage }
+        );
+        const cap = inner[`${mediaKey}Message`]?.caption || '';
+        const styledCap = toSerifBoldItalic(cap || prefixLabel);
+        const sendOpts = quoted ? { quoted } : {};
+        if (mediaKey === 'image') {
+            await sock.sendMessage(targetJid, { image: buf, caption: styledCap }, sendOpts);
+        } else if (mediaKey === 'video') {
+            await sock.sendMessage(targetJid, { video: buf, caption: styledCap }, sendOpts);
+        } else {
+            await sock.sendMessage(targetJid, { audio: buf, mimetype: inner.audioMessage?.mimetype || 'audio/ogg; codecs=opus' }, sendOpts);
+        }
+        return true;
+    }
+
+    async function onMessageUpdate(updates) {
+        const sock = getSock();
+        if (!sock || !Array.isArray(updates) || !updates.length) return;
+        const settings = getSettings();
+        for (const item of updates) {
+            try {
+                const key = item?.key;
+                const update = item?.update;
+                if (!key || !update) continue;
+
+                // Anti-Edit via messages.update
+                if (settings.antiEditMode !== 'off' && update.message) {
+                    const edited = extractEditedInner(update.message);
+                    if (edited) {
+                        await handleEditEvent(sock, settings, key, update.message);
+                        continue;
+                    }
+                }
+
+                // Anti-Delete via messages.update (revoke protocolMessage or stubType 1)
+                const proto = update.message?.protocolMessage;
+                if (settings.antiDeleteMode !== 'off' && proto && (proto.type === 0 || proto.type === 'REVOKE')) {
+                    const deletedId = String(proto.key?.id || key.id || '');
+                    await handleRevoke(sock, settings, key.remoteJid, deletedId, key.participant || key.remoteJid);
+                }
+            } catch (_) {}
+        }
+    }
+
+    async function onCall(calls) {
+        const sock = getSock();
+        if (!sock || !Array.isArray(calls) || !calls.length) return;
+        const settings = getSettings();
+        if (!settings.antiCall) return;
+
+        const defaultMessage = ANTICALL_PRESETS[0].message;
+
+        for (const call of calls) {
+            try {
+                if (!call?.id || !call?.from) continue;
+                if (call.status !== 'offer') continue;
+                const isGroupCall = [call.groupJid, call.groupId, call.chatId, call.to, call.from]
+                    .some((v) => typeof v === 'string' && v.endsWith('@g.us'));
+                if (isGroupCall) continue;
+
+                await sock.rejectCall?.(call.id, call.from).catch(() => {});
+
+                if (settings.antiCallNotify !== false) {
+                    const callMessage = settings.antiCallMessage || defaultMessage;
+                    const callerJid = [call.fromAlt, call.participantAlt, call.participant, call.caller, call.peerJid, call.from]
+                        .find((v) => typeof v === 'string' && v.endsWith('@s.whatsapp.net'))
+                        || call.participant || call.from;
+                    const tag = `@${String(callerJid).split('@')[0].split(':')[0]}`;
+                    const taggedMessage = /\{user\}|\{tag\}|@user\b/i.test(callMessage)
+                        ? callMessage.replace(/\{user\}|\{tag\}|@user\b/gi, tag)
+                        : `${tag} ${callMessage}`;
+                    await sock.sendMessage(call.from, {
+                        text: toSerifBoldItalic(taggedMessage),
+                        mentions: [callerJid],
+                    }).catch(() => {});
+                }
+
+                if (settings.antiCallAction === 'block') {
+                    await sock.updateBlockStatus?.(call.from, 'block').catch(() => {});
+                }
+            } catch (_) {}
         }
     }
 
     async function onMessage(msg) {
         const sock = getSock();
-        if (!sock || !msg?.key) return;
-        const msgId = msg.key.id;
-        if (msgId) {
-            if (recentHandled.has(msgId)) return;
-            recentHandled.add(msgId);
-            if (recentHandled.size > 400) recentHandled.delete(recentHandled.values().next().value);
-        }
-
-        const jid = msg.key.remoteJid || '';
+        if (!sock || !msg?.key?.remoteJid) return;
+        const jid = msg.key.remoteJid;
         const settings = getSettings();
 
-        // Auto-view WhatsApp statuses if enabled.
+        // 1. Auto status view + auto status react
         if (jid === 'status@broadcast') {
-            if (settings.autoStatus && !msg.key.fromMe) {
-                try { await sock.readMessages([msg.key]); } catch (_) {}
+            if (msg.key.fromMe) return;
+            const statusTs = Number(msg.messageTimestamp?.toNumber ? msg.messageTimestamp.toNumber() : msg.messageTimestamp) || 0;
+            const ageMs = statusTs > 0 ? Math.abs(Date.now() - statusTs * 1000) : 0;
+            const isFresh = statusTs === 0 || ageMs < 5 * 60 * 1000;
+            if (!isFresh) return;
+
+            const receiptPart = msg.key.participant || msg.participant || '';
+
+            if (settings.autoStatus && msg.key.id && !viewedStatusIds.has(msg.key.id)) {
+                viewedStatusIds.add(msg.key.id);
+                trimSet(viewedStatusIds, 500);
+                try {
+                    if (typeof sock.sendReceipt === 'function' && receiptPart) {
+                        await sock.sendReceipt('status@broadcast', receiptPart, [msg.key.id], 'read');
+                    } else {
+                        await sock.readMessages([msg.key]);
+                    }
+                } catch (_) {
+                    try { await sock.readMessages([msg.key]); } catch (_) {}
+                }
+            }
+
+            if (settings.autoStatusReact && msg.key.id && receiptPart && !reactedStatusIds.has(msg.key.id)) {
+                const posterPhone = resolvePhoneJid(msg.key.participantAlt, msg.key.participant, receiptPart);
+                const ownPhone = getSelfJid(sock);
+                if (posterPhone && ownPhone) {
+                    reactedStatusIds.add(msg.key.id);
+                    trimSet(reactedStatusIds, 500);
+                    const emoji = pickStatusEmoji(settings);
+                    const reactKey = {
+                        ...msg.key,
+                        remoteJid: 'status@broadcast',
+                        id: msg.key.id,
+                        participant: msg.key.participant || receiptPart,
+                        fromMe: false,
+                    };
+                    await sock.sendMessage(
+                        'status@broadcast',
+                        { react: { key: reactKey, text: emoji } },
+                        { statusJidList: [...new Set([posterPhone, ownPhone])] }
+                    ).catch(() => {});
+                }
             }
             return;
         }
 
-        const rawMsg = msg.message || {};
-        const inner = unwrapMessage(rawMsg);
+        const isGroup = jid.endsWith('@g.us');
+        const isNewsletter = jid.endsWith('@newsletter');
+        const sender = msg.key.participant || jid;
+        const fromMe = Boolean(msg.key.fromMe);
+        const selfDigits = getSelfDigits(sock);
+        const isOwner = fromMe || digits(sender) === selfDigits;
 
-        // Anti-delete hook runs on revoke frames before text parsing.
-        if (inner?.protocolMessage) {
-            try { await handleAntiDelete(msg, inner, sock); } catch (_) {}
+        // 2. Auto-read incoming messages
+        if (!fromMe && !isNewsletter && settings.autoReadMode !== 'off') {
+            const m = settings.autoReadMode;
+            const shouldRead =
+                m === 'all' ||
+                (m === 'pm' && !isGroup) ||
+                (m === 'gc' && isGroup) ||
+                (m === 'contacts' && !isGroup && isKnownContact(sender));
+            if (shouldRead) {
+                sock.readMessages?.([msg.key]).catch(() => {});
+            }
+        }
+
+        // 3. Anti-Edit detection (edits arriving via messages.upsert)
+        if (settings.antiEditMode !== 'off' && extractEditedInner(msg.message)) {
+            await handleEditEvent(sock, settings, msg.key, msg.message);
             return;
         }
 
-        const text = extractText(inner);
-        if (!text) return;
+        // 4. Anti-Delete revoke recovery
+        const proto = msg.message?.protocolMessage;
+        if (proto && (proto.type === 0 || proto.type === 'REVOKE')) {
+            const deletedId = String(proto.key?.id || '');
+            await handleRevoke(sock, settings, jid, deletedId, sender);
+            return;
+        }
 
-        // Anti-link moderation check in groups.
-        if (await handleAntiLink(msg, text, sock)) return;
+        rememberMessage(msg);
 
-        const prefix = settings.prefix || '.';
-        if (!text.startsWith(prefix)) return;
+        // Parse text & check whether it is a command before running Auto-VV / Anti-Link
+        const rawBody = extractText(msg).trim();
+        const prefix = settings.prefix;
+        const hasPrefix = prefix === '' ? true : rawBody.startsWith(prefix);
 
-        const owner = isOwner(msg, sock);
-        if (settings.mode !== 'public' && !owner) return;
+        let cmd = null;
+        let rawArg = '';
+        let args = [];
+        if (rawBody && hasPrefix) {
+            const afterPrefix = prefix ? rawBody.slice(prefix.length).trim() : rawBody;
+            const rawParts = afterPrefix.split(/\s+/);
+            const rawCmdToken = rawParts[0] || '';
+            const candidate = fromSerifBoldItalic(rawCmdToken).toLowerCase();
+            if (COMMAND_ALIAS_MAP.has(candidate)) {
+                cmd = COMMAND_ALIAS_MAP.get(candidate);
+                rawArg = afterPrefix.slice(rawCmdToken.length).trim();
+                args = rawParts.slice(1).map((a) => fromSerifBoldItalic(a));
+            }
+        }
 
-        // Normal ASCII commands work natively; copy-pasted styled commands are normalized too.
-        const rawBody = text.slice(prefix.length).trim();
-        if (!rawBody) return;
-        const rawParts = rawBody.split(/\s+/);
-        const rawCmd = fromSerifBoldItalic(rawParts[0]).toLowerCase();
-        const cmd = ALIAS_TO_CANON.get(rawCmd) || rawCmd;
-        const arg = rawBody.slice(rawParts[0].length).trim();
-        const normArg = fromSerifBoldItalic(arg);
-        const normArgs = normArg ? normArg.split(/\s+/) : [];
+        // 5. Auto View-Once (skip if message caption itself invokes a command)
+        if (!cmd && settings.autoVv && !fromMe && isViewOnceMessage(msg.message)) {
+            const vid = String(msg.key.id || '');
+            if (!vid || !autoVvHandledIds.has(vid)) {
+                if (vid) {
+                    autoVvHandledIds.add(vid);
+                    trimSet(autoVvHandledIds, 400);
+                }
+                const targetJid = settings.autoVvMode === 'public' ? jid : getSelfJid(sock);
+                const senderNum = digits(sender) || sender;
+                const label = settings.autoVvMode === 'public'
+                    ? '🔓 Auto View-Once revealed.'
+                    : `🔓 Auto View-Once from +${senderNum}`;
+                await revealViewOnceMedia(sock, targetJid, msg, {
+                    quoted: settings.autoVvMode === 'public' ? msg : null,
+                    prefixLabel: label,
+                }).catch(() => {});
+            }
+        }
 
-        const reply = (outText, extra = {}) =>
-            sock.sendMessage(jid, { text: toSerifBoldItalic(outText), ...extra }, { quoted: msg });
+        // 6. Group anti-link
+        if (isGroup && !isOwner && settings.antiLinkGroups?.[jid]) {
+            if (/https?:\/\/chat\.whatsapp\.com\/[A-Za-z0-9]+/i.test(rawBody)) {
+                try {
+                    await sock.sendMessage(jid, { delete: msg.key });
+                    await sock.sendMessage(jid, {
+                        text: toSerifBoldItalic(`🚫 @${digits(sender)} links are not allowed in this group!`),
+                        mentions: [sender],
+                    });
+                } catch (_) {}
+                return;
+            }
+        }
 
+        if (!cmd) return;
+
+        // Private mode: only owner can run commands
+        if (settings.mode === 'private' && !isOwner) return;
+
+        const reply = (text, extra = {}) =>
+            sock.sendMessage(jid, { text: toSerifBoldItalic(text), ...extra }, { quoted: msg });
         const react = (emoji) =>
             sock.sendMessage(jid, { react: { text: emoji, key: msg.key } }).catch(() => {});
 
         try {
-            // ── .ping (June-X Ultra exact edit-in-place latency check) ───────
+            // ── .ping (June-X Ultra exact edit-in-place style) ───────────────
             if (cmd === 'ping') {
                 const start = performance.now();
-                const sentMsg = await sock.sendMessage(
+                const sent = await sock.sendMessage(
                     jid,
                     { text: toSerifBoldItalic('🏓 Ping...') },
-                    { quoted: msg },
+                    { quoted: msg }
                 );
                 const ping = Math.max(1, Math.round(performance.now() - start));
-                const speedText = toSerifBoldItalic(`🔹 ${config.brandName} speed: ${ping} ms`);
-                if (sentMsg?.key) {
-                    await sock.sendMessage(jid, { text: speedText, edit: sentMsg.key }, { quoted: msg });
+                const resultText = toSerifBoldItalic(`🔹 ${config.brandName} speed: ${ping} ms`);
+                if (sent?.key) {
+                    await sock.sendMessage(jid, { text: resultText, edit: sent.key });
                 } else {
-                    await sock.sendMessage(jid, { text: speedText }, { quoted: msg });
+                    await sock.sendMessage(jid, { text: resultText }, { quoted: msg });
                 }
                 return;
             }
 
-            // ── .alive (June-X Ultra style) ──────────────────────────────────
+            // ── .alive (June-X Ultra exact style) ────────────────────────────
             if (cmd === 'alive') {
                 const uptimeMs = Date.now() - (getConnectedAt() || Date.now());
                 const mem = process.memoryUsage();
-                const memUsed = (mem.heapUsed / 1024 / 1024).toFixed(1);
-                const memTotal = (mem.heapTotal / 1024 / 1024).toFixed(1);
+                const memUsed = (mem.heapUsed / 1024 / 1024).toFixed(2);
+                const memTotal = (mem.heapTotal / 1024 / 1024).toFixed(2);
                 await reply([
                     'Bot is online.',
                     `⏱️ Uptime: ${fmtUptime(uptimeMs)}`,
@@ -391,7 +1074,7 @@ function createMiniBot({ phone, config, authStore, store, getSock, getConnectedA
                 return;
             }
 
-            // ── .uptime / .up (June-X Ultra style) ───────────────────────────
+            // ── .uptime / .up (June-X Ultra exact style) ─────────────────────
             if (cmd === 'uptime') {
                 const uptimeMs = Date.now() - (getConnectedAt() || Date.now());
                 const mem = process.memoryUsage();
@@ -418,7 +1101,140 @@ function createMiniBot({ phone, config, authStore, store, getSock, getConnectedA
                 return;
             }
 
-            // ── .menu (June-X Ultra exact header & category boxes) ───────────
+            // ── .getpp (June-X Ultra exact style) ────────────────────────────
+            if (cmd === 'getpp') {
+                const ctx = getQuotedContext(msg);
+                let targetUser = null;
+                if (Array.isArray(ctx.mentionedJid) && ctx.mentionedJid.length) {
+                    targetUser = ctx.mentionedJid[0];
+                }
+                if (!targetUser && args[0] && !args[0].startsWith('@')) {
+                    const num = digits(args[0]);
+                    if (num.length >= 6) targetUser = `${num}@s.whatsapp.net`;
+                }
+                if (!targetUser && ctx.quotedMessage) {
+                    if (ctx.participant) targetUser = ctx.participant;
+                    else if (!isGroup && jid.endsWith('@s.whatsapp.net')) targetUser = jid;
+                }
+                if (!targetUser) targetUser = sender;
+
+                if (!targetUser) {
+                    await reply(
+                        `❌ Could not identify target user.\n\nUsage:\n` +
+                        `• ${prefix}getpp 2348012345678\n` +
+                        `• ${prefix}getpp @user\n` +
+                        `• Reply to a message with ${prefix}getpp`
+                    );
+                    return;
+                }
+
+                const groupMeta = isGroup ? await sock.groupMetadata(jid).catch(() => null) : null;
+                const tag = digits(resolvePhoneJid(targetUser) || targetUser) || String(targetUser).split('@')[0];
+
+                let fetched;
+                try {
+                    fetched = await fetchProfilePicture(sock, targetUser, { groupMeta, jidMap, fetchImpl });
+                } catch (e) {
+                    const code = e?.output?.statusCode;
+                    const m = String(e?.message || '').toLowerCase();
+                    if (code === 401 || m.includes('forbidden') || m.includes('unauthorized')) {
+                        await reply(`❌ @${tag}'s profile picture is private.`, { mentions: [targetUser] });
+                        return;
+                    }
+                    if (code === 404 || code === 500 || m.includes('not found') || m.includes('item-not-found')) {
+                        await reply(`❌ No profile picture set for @${tag}.`, { mentions: [targetUser] });
+                        return;
+                    }
+                    await reply(`❌ Could not fetch profile picture for @${tag}.`, { mentions: [targetUser] });
+                    return;
+                }
+
+                if (!fetched?.buffer) {
+                    await reply(`❌ No profile picture found for @${tag}.`, { mentions: [targetUser] });
+                    return;
+                }
+
+                await sock.sendMessage(
+                    jid,
+                    {
+                        image: fetched.buffer,
+                        caption: toSerifBoldItalic(`👤 Profile picture of @${tag}`),
+                        mentions: [...new Set([targetUser, fetched.jid].filter(Boolean))],
+                    },
+                    { quoted: msg }
+                );
+                return;
+            }
+
+            // ── .setpp / .setbotpp (June-X Ultra exact style) ────────────────
+            if (cmd === 'setpp') {
+                if (!isOwner) { await reply('❌ Owner only.'); return; }
+                const ctx = getQuotedContext(msg);
+                const quotedMsg = ctx.quotedMessage || null;
+                const directImg = unwrapMessage(msg.message)?.imageMessage || null;
+                const targetMediaMsg = quotedMsg
+                    ? (quotedMsg.imageMessage ? { imageMessage: quotedMsg.imageMessage }
+                        : quotedMsg.stickerMessage ? { stickerMessage: quotedMsg.stickerMessage } : null)
+                    : (directImg ? { imageMessage: directImg } : null);
+
+                if (!quotedMsg && !directImg) {
+                    await reply(`⚠️ Please reply to an image or sticker with the ${prefix}setpp command!`);
+                    return;
+                }
+                if (!targetMediaMsg) {
+                    await reply('❌ The replied message must contain an image or sticker!');
+                    return;
+                }
+                try {
+                    const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+                    const buf = await downloadMediaMessage(
+                        { key: msg.key, message: targetMediaMsg },
+                        'buffer',
+                        {},
+                        { reuploadRequest: sock.updateMediaMessage }
+                    );
+                    if (buf.length > 10 * 1024 * 1024) {
+                        await reply(`❌ File too large: ${(buf.length / 1024 / 1024).toFixed(2)}MB (max: 10MB)`);
+                        return;
+                    }
+                    await sock.updateProfilePicture(getSelfJid(sock), buf);
+                    await reply('✅ Successfully updated bot profile picture!');
+                } catch (_) {
+                    await reply('❌ Failed to update profile picture!');
+                }
+                return;
+            }
+
+            // ── .play (June-X Ultra exact style) ─────────────────────────────
+            if (cmd === 'play') {
+                const searchQuery = String(rawArg || '').trim();
+                if (!searchQuery) {
+                    await reply('🎵 Please provide a song name or YouTube URL.');
+                    return;
+                }
+                react('🎼');
+                try {
+                    const { buffer, title } = await resolvePlayAudio(searchQuery, { fetchImpl });
+                    const fileName = `${safePlayTitle(title)}.mp3`;
+                    await sock.sendMessage(
+                        jid,
+                        { audio: buffer, mimetype: 'audio/mpeg', fileName, ptt: false },
+                        { quoted: msg }
+                    );
+                    try {
+                        await sock.sendMessage(
+                            jid,
+                            { document: buffer, mimetype: 'audio/mpeg', fileName },
+                            { quoted: msg }
+                        );
+                    } catch (_) {}
+                } catch (err) {
+                    await reply(err?.userText || '❌ Download failed. Please try again later.');
+                }
+                return;
+            }
+
+            // ── .menu (June-X Ultra header + banner + readmore + category boxes)
             if (cmd === 'menu') {
                 const msgTsMs = msg.messageTimestamp ? Number(msg.messageTimestamp) * 1000 : Date.now();
                 const diff = Date.now() - msgTsMs;
@@ -428,10 +1244,8 @@ function createMiniBot({ phone, config, authStore, store, getSock, getConnectedA
                 const botMem = process.memoryUsage().rss;
                 const sysUsed = totalMem - os.freemem();
 
-                const readmore = String.fromCharCode(8206).repeat(4001);
-
                 let out = `┏━━❐◈  ${config.brandName} ◈\n`;
-                out += `┃ *Prefix:* [ ${prefix} ]\n`;
+                out += `┃ *Prefix:* [ ${prefix || 'none'} ]\n`;
                 out += `┃ *Owner:* ${ownerName}\n`;
                 out += `┃ *Mode:* ${settings.mode}\n`;
                 out += `┃ *Platform:* ${detectPlatform()}\n`;
@@ -440,7 +1254,7 @@ function createMiniBot({ phone, config, authStore, store, getSock, getConnectedA
                 out += `┃ *Usage:* ${formatMemory(botMem)} of ${formatMemory(totalMem)}\n`;
                 out += `┃ *RAM:* ${progressBar(sysUsed, totalMem)}\n`;
                 out += `┃ *Commands:* ${COMMAND_CATALOG.length}\n`;
-                out += `┗❐\n${readmore}\n`;
+                out += `┗❐\n${READMORE}\n`;
 
                 for (const cat of CATEGORY_ORDER) {
                     const cmds = COMMAND_CATALOG.filter((c) => c.category === cat.key);
@@ -464,323 +1278,596 @@ function createMiniBot({ phone, config, authStore, store, getSock, getConnectedA
                 return;
             }
 
-            // ── .help [command|category] (June-X Ultra style) ────────────────
+            // ── .help [command | category] (June-X Ultra exact style) ────────
             if (cmd === 'help') {
-                const wanted = normArgs[0] ? normArgs[0].toLowerCase().replace(/^\.+/, '') : '';
-                if (wanted) {
-                    const resolved = ALIAS_TO_CANON.get(wanted);
-                    const entry = resolved ? CATALOG_BY_NAME.get(resolved) : null;
-                    if (entry) {
-                        const lines = [
-                            `*${prefix}${entry.name}*`,
-                            entry.desc,
-                            '',
-                            `*Usage:* ${prefix}${entry.usage}`,
-                        ];
-                        if (entry.aliases.length) {
-                            lines.push(`*Aliases:* ${entry.aliases.map((a) => prefix + a).join(', ')}`);
-                        }
+                const query = (args[0] || '').toLowerCase();
+                if (query) {
+                    const resolvedName = COMMAND_ALIAS_MAP.get(query);
+                    if (resolvedName) {
+                        const entry = COMMAND_CATALOG.find((c) => c.name === resolvedName);
+                        const lines = [`*${prefix}${entry.name}*`];
+                        if (entry.desc) lines.push(entry.desc);
+                        if (entry.usage) lines.push(`Usage: ${entry.usage.replace(/\{p\}/g, prefix)}`);
+                        if (entry.aliases?.length) lines.push(`Aliases: ${entry.aliases.map((a) => `${prefix}${a}`).join(', ')}`);
+                        if (entry.ownerOnly) lines.push('Owner only.');
+                        if (entry.groupOnly) lines.push('Groups only.');
                         await reply(lines.join('\n'));
                         return;
                     }
-                    const cat = CATEGORY_ORDER.find((c) => c.key === wanted || c.title.toLowerCase() === wanted);
+                    const cat = CATEGORY_ORDER.find(
+                        (c) => c.key === query || c.title.toLowerCase() === query || c.menuLabel.toLowerCase() === query
+                    );
                     if (cat) {
-                        const list = COMMAND_CATALOG.filter((c) => c.category === cat.key);
-                        const lines = [
-                            `${cat.title} commands`,
-                            `Use ${prefix}help <command> to see how to use a command.`,
-                            '',
-                            ...list.map((c) => `${prefix}${c.name} - ${c.desc}`),
-                        ];
-                        await reply(lines.join('\n'));
+                        const cmds = COMMAND_CATALOG.filter((c) => c.category === cat.key);
+                        let txt = `*${cat.title}* (${cmds.length})\n`;
+                        for (const c of cmds) txt += `${prefix}${c.name} - ${c.desc}\n`;
+                        await reply(txt.trimEnd());
                         return;
                     }
-                    await reply(`No command or category found for: ${wanted}\nUse ${prefix}menu to see all commands.`);
+                    await reply(`Command not found: ${query}\nUse ${prefix}help to list commands.`);
                     return;
                 }
 
                 const lines = [
                     `Commands (${COMMAND_CATALOG.length})`,
-                    `Use ${prefix}help <command> to see how to use a command.`,
-                    `Use ${prefix}help <category> to see one category only.`,
+                    `Prefix: ${prefix || 'none'} | ${prefix}help <command>`,
                     '',
                 ];
                 for (const cat of CATEGORY_ORDER) {
-                    const list = COMMAND_CATALOG.filter((c) => c.category === cat.key);
-                    lines.push(`${cat.title}:`);
-                    for (const c of list) lines.push(`${prefix}${c.name} - ${c.desc}`);
+                    const cmds = COMMAND_CATALOG.filter((c) => c.category === cat.key);
+                    if (!cmds.length) continue;
+                    lines.push(`*${cat.title}* (${cmds.length})`);
+                    for (const c of cmds) lines.push(`${prefix}${c.name} - ${c.desc}`);
                     lines.push('');
                 }
-                await reply(lines.join('\n').trim());
+                await reply(lines.join('\n').trimEnd());
                 return;
             }
 
-            // ── .mode (June-X Ultra style) ───────────────────────────────────
+            // ── .mode (June-X Ultra exact style) ─────────────────────────────
             if (cmd === 'mode') {
-                if (!owner) return;
-                const rawMode = (normArgs[0] || '').toLowerCase();
-                if (!rawMode) {
+                if (!isOwner) { await reply('❌ Owner only.'); return; }
+                const target = (args[0] || '').toLowerCase();
+                if (!target) {
+                    const isPub = settings.mode === 'public';
                     await reply(
                         `🤖 *Bot Mode*\n\n` +
-                        `Current Mode: *${settings.mode.toUpperCase()}*\n\n` +
-                        `*Available Modes:*\n` +
-                        `  🌐 *${prefix}mode public*  — everyone can use commands (groups & DMs)\n` +
-                        `  🔒 *${prefix}mode private* — only owner can use commands`
+                        `Current: ${isPub ? '🌐 PUBLIC' : '🔒 PRIVATE'}\n\n` +
+                        `${prefix}mode public — everyone can use commands\n` +
+                        `${prefix}mode private — only owner can use commands`
                     );
                     return;
                 }
-                const modeAliases = { pub: 'public', priv: 'private', silent: 'private', restricted: 'private' };
-                const next = modeAliases[rawMode] || rawMode;
-                if (next !== 'public' && next !== 'private') {
-                    await reply(`❌ *Invalid mode:* _${rawMode}_\n\nChoose one of: *public, private*`);
-                    return;
-                }
-                if (next === settings.mode) {
-                    await reply(`ℹ️ Bot is already in *${settings.mode.toUpperCase()}* mode.`);
-                    return;
-                }
-                authStore.updateBotSettings(phone, { mode: next });
-                const icon = next === 'public' ? '🌐' : '🔒';
-                const desc = next === 'public'
-                    ? 'Everyone can use commands in groups and DMs.'
-                    : 'Only owner can use commands.';
-                await reply(`${icon} *Bot mode changed to ${next.toUpperCase()}*\n\n${desc}`);
-                return;
-            }
-
-            // ── .setprefix / .prefix (June-X Ultra style) ────────────────────
-            if (cmd === 'setprefix') {
-                if (!owner) return;
-                const next = (normArgs[0] || '').trim();
-                if (!next) {
+                if (target === 'public' || target === 'private') {
+                    setSettings({ mode: target });
                     await reply(
-                        `📌 Current prefix: ${prefix}\n\n` +
-                        `Usage: ${prefix}setprefix <new prefix>`
+                        target === 'public'
+                            ? '🌐 *Bot mode changed to PUBLIC*\nEveryone can now use bot commands.'
+                            : '🔒 *Bot mode changed to PRIVATE*\nOnly owner can now use bot commands.'
                     );
                     return;
                 }
-                const charLen = Array.from(next).length;
-                if (charLen > 3 || /\s/.test(next)) {
-                    await reply('❌ Prefix must be 1-3 characters long!');
-                    return;
-                }
-                authStore.updateBotSettings(phone, { prefix: next });
-                await reply(`✅ Prefix changed to: ${next}\n\nNew command format: ${next}command`);
+                await reply(`⚠️ Usage: ${prefix}mode <public | private>`);
                 return;
             }
 
-            // ── .autostatus / .autostatusview (June-X Ultra style) ───────────
-            if (cmd === 'autostatus') {
-                if (!owner) return;
-                const opt = (normArgs[0] || '').toLowerCase();
-                const statusLine = `👁️ Auto Status View: *${settings.autoStatus ? '✅ ON' : '❌ OFF'}*`;
+            // ── .setprefix / .prefix (June-X Ultra exact style) ──────────────
+            if (cmd === 'setprefix') {
+                if (!isOwner) { await reply('❌ Owner only.'); return; }
+                if (!args[0]) {
+                    const current = prefix === '' ? '(no prefix)' : prefix;
+                    await reply(
+                        `📌 Current prefix: ${current}\n\n` +
+                        `Usage: ${prefix || '.'}setprefix <symbol | none>\n` +
+                        `Examples:\n• ${prefix || '.'}setprefix !\n• ${prefix || '.'}setprefix .\n• ${prefix || '.'}setprefix none`
+                    );
+                    return;
+                }
+                const next = args[0].toLowerCase() === 'none' ? '' : args[0].slice(0, 3);
+                setSettings({ prefix: next });
+                await reply(next === '' ? '✅ Prefix removed — bot now responds to no-prefix commands.' : `✅ Prefix changed to: ${next}`);
+                return;
+            }
+
+            // ── .autostatusview (June-X Ultra exact style) ───────────────────
+            if (cmd === 'autostatusview') {
+                if (!isOwner) { await reply('❌ Owner only.'); return; }
+                const opt = (args[0] || '').toLowerCase();
+                const statusLine = (en) => `👁️ Auto Status View: *${en ? '✅ ON' : '❌ OFF'}*`;
                 if (!opt) {
                     await reply(
-                        `${statusLine}\n` +
-                        ` ✧ ${prefix}autostatus on\n` +
-                        ` ✧ ${prefix}autostatus off\n` +
-                        ` ✧ ${prefix}autostatus get`
+                        `${statusLine(settings.autoStatus)}\n` +
+                        ` ✧ ${prefix}autostatusview on\n` +
+                        ` ✧ ${prefix}autostatusview off\n` +
+                        ` ✧ ${prefix}autostatusview get`
                     );
-                    return;
-                }
-                if (opt === 'get' || opt === 'status') {
-                    await reply(statusLine);
                     return;
                 }
                 if (opt === 'on') {
-                    authStore.updateBotSettings(phone, { autoStatus: true });
+                    setSettings({ autoStatus: true });
                     await reply('👁️ *Auto Status View turned ON*');
                     return;
                 }
                 if (opt === 'off') {
-                    authStore.updateBotSettings(phone, { autoStatus: false });
+                    setSettings({ autoStatus: false });
                     await reply('👁️ *Auto Status View turned OFF*');
                     return;
                 }
-                await reply(`⚠️ Use ${prefix}autostatus <on/off/get>`);
+                if (opt === 'get') {
+                    await reply(statusLine(settings.autoStatus));
+                    return;
+                }
+                await reply(`⚠️ Use ${prefix}autostatusview <on/off/get>`);
                 return;
             }
 
-            // ── .antidelete (June-X Ultra style) ─────────────────────────────
+            // ── .autostatusreact (June-X Ultra exact style) ──────────────────
+            if (cmd === 'autostatusreact') {
+                if (!isOwner) { await reply('❌ Owner only.'); return; }
+                const opt = (args[0] || '').toLowerCase();
+                if (opt === 'on') {
+                    setSettings({ autoStatusReact: true });
+                    const emojiInfo = settings.autoStatusRandomEmoji && settings.autoStatusEmojiPool.length
+                        ? `🎲 Random pool: ${settings.autoStatusEmojiPool.join('  ')}`
+                        : `Emoji: ${settings.autoStatusEmoji}`;
+                    await reply(`💙 *Status React turned ON*\n${emojiInfo}`);
+                    return;
+                }
+                if (opt === 'off') {
+                    setSettings({ autoStatusReact: false });
+                    await reply('❌ *Status React turned OFF*');
+                    return;
+                }
+                if (opt === 'get') {
+                    await reply(`${settings.autoStatusReact ? '💙' : '❌'} React: *${settings.autoStatusReact ? 'ON' : 'OFF'}*`);
+                    return;
+                }
+                if (opt === 'emoji') {
+                    const pool = extractEmojis(rawArg.slice(opt.length).trim());
+                    if (!pool.length) {
+                        await reply(`⚠️ No valid emojis found.\nExample: ${prefix}autostatusreact emoji 💙 ✅ 💕`);
+                        return;
+                    }
+                    if (pool.length === 1) {
+                        setSettings({ autoStatusEmoji: pool[0], autoStatusRandomEmoji: false });
+                        await reply(`✅ *React emoji set to:* ${pool[0]}\n_(Random mode turned OFF)_`);
+                    } else {
+                        setSettings({ autoStatusEmojiPool: pool, autoStatusRandomEmoji: true });
+                        await reply(`✅ *Emoji pool set & random mode ON*\nPool (${pool.length}): ${pool.join('  ')}`);
+                    }
+                    return;
+                }
+                await reply(`⚠️ Use ${prefix}autostatusreact <on/off/get>`);
+                return;
+            }
+
+            // ── .autoread (June-X Ultra exact style) ─────────────────────────
+            if (cmd === 'autoread') {
+                if (!isOwner) { await reply('❌ Owner only.'); return; }
+                const opt = (args[0] || '').toLowerCase();
+                const usage = `Usage: ${prefix}autoread <off|pm|gc|all|contacts>`;
+                if (!opt) {
+                    await reply(`${AUTOREAD_LABELS[settings.autoReadMode]}\n${usage}`);
+                    return;
+                }
+                if (!AUTOREAD_MODES.includes(opt)) {
+                    await reply(usage);
+                    return;
+                }
+                setSettings({ autoReadMode: opt });
+                react(opt === 'off' ? '❌' : '✅');
+                await reply(AUTOREAD_LABELS[opt]);
+                return;
+            }
+
+            // ── .autovv (June-X Ultra exact style) ───────────────────────────
+            if (cmd === 'autovv') {
+                if (!isOwner) { await reply('❌ Owner only.'); return; }
+                const action = (args[0] || '').toLowerCase();
+                const usage = `Usage: ${prefix}autovv <on|off|private|public>`;
+                if (!action) {
+                    await reply(`Auto view-once: *${settings.autoVv ? 'ON' : 'OFF'}* (delivery: *${settings.autoVvMode}*).\n${usage}`);
+                    return;
+                }
+                if (action === 'on') {
+                    setSettings({ autoVv: true });
+                    await reply(`✅ Auto view-once is *ON* (delivery: *${settings.autoVvMode}*).`);
+                    return;
+                }
+                if (action === 'off') {
+                    setSettings({ autoVv: false });
+                    await reply('✅ Auto view-once is *OFF*.');
+                    return;
+                }
+                if (action === 'private' || action === 'public') {
+                    setSettings({ autoVv: true, autoVvMode: action });
+                    const dest = action === 'private' ? "the owner's DM" : 'the same chat';
+                    await reply(`✅ Auto view-once is *ON*; detected media will be sent to ${dest}.`);
+                    return;
+                }
+                await reply(usage);
+                return;
+            }
+
+            // ── .antidelete (June-X Ultra exact style) ───────────────────────
             if (cmd === 'antidelete') {
-                if (!owner) return;
-                const sub = (normArgs[0] || '').toLowerCase();
-                const usage = `${prefix}antidelete on | off | status`;
+                if (!isOwner) { await reply('❌ Owner only.'); return; }
+                const sub = (args[0] || '').toLowerCase();
+                const statusLabel = settings.antiDeleteMode === 'chat'
+                    ? '✅ ON — Chat'
+                    : settings.antiDeleteMode === 'private'
+                        ? '✅ ON — Private'
+                        : '❌ OFF';
                 if (!sub || sub === 'status') {
-                    await reply(`🗑️ Anti-Delete: *${settings.antiDelete ? '✅ ON' : '❌ OFF'}*\n\n${usage}`);
+                    await reply(`🗑️ Anti-Delete: *${statusLabel}*\n\n${prefix}antidelete on | chat | private | off | status`);
                     return;
                 }
                 if (sub === 'on') {
-                    authStore.updateBotSettings(phone, { antiDelete: true });
-                    await reply('🗑️ Anti-Delete is *ON*. Deleted msgs go to your self-chat.');
+                    const mode = settings.antiDeleteMode === 'chat' ? 'chat' : 'private';
+                    setSettings({ antiDelete: true, antiDeleteMode: mode });
+                    await reply(
+                        mode === 'private'
+                            ? '🗑️ Anti-Delete is *ON* (Private). Deleted msgs go to owner DM.'
+                            : '🗑️ Anti-Delete is *ON* (Chat). Deleted msgs show in each chat.'
+                    );
+                    return;
+                }
+                if (sub === 'chat') {
+                    setSettings({ antiDelete: true, antiDeleteMode: 'chat' });
+                    await reply('🗑️ Anti-Delete set to *Chat*. Deleted msgs show in each chat.');
+                    return;
+                }
+                if (sub === 'private') {
+                    setSettings({ antiDelete: true, antiDeleteMode: 'private' });
+                    await reply('🗑️ Anti-Delete set to *Private*. Deleted msgs go to owner DM.');
                     return;
                 }
                 if (sub === 'off') {
-                    authStore.updateBotSettings(phone, { antiDelete: false });
+                    setSettings({ antiDelete: false, antiDeleteMode: 'off' });
                     await reply('🗑️ Anti-Delete set to *OFF*.');
                     return;
                 }
-                await reply(`⚠️ Usage: ${usage}`);
+                await reply(`⚠️ Usage: ${prefix}antidelete on | chat | private | off | status`);
+                return;
+            }
+
+            // ── .antiedit (June-X Ultra exact style) ─────────────────────────
+            if (cmd === 'antiedit') {
+                if (!isOwner) { await reply('❌ Owner only.'); return; }
+                const sub = (args[0] || '').toLowerCase();
+                const statusLabel = settings.antiEditMode === 'chat'
+                    ? '✅ ON — Chat'
+                    : settings.antiEditMode === 'pm'
+                        ? '✅ ON — PM'
+                        : '❌ OFF';
+                if (!sub || sub === 'status') {
+                    await reply(`✏️ Anti-Edit: *${statusLabel}*\n\n${prefix}antiedit on | pm | chat | off`);
+                    return;
+                }
+                if (sub === 'on' || sub === 'chat') {
+                    setSettings({ antiEditMode: 'chat' });
+                    await reply('✏️ Anti-Edit set to *ON* — edits revealed in chat.');
+                    return;
+                }
+                if (sub === 'pm') {
+                    setSettings({ antiEditMode: 'pm' });
+                    await reply('✏️ Anti-Edit set to *Private* — edits sent to bot self-chat.');
+                    return;
+                }
+                if (sub === 'off') {
+                    setSettings({ antiEditMode: 'off' });
+                    await reply('✏️ Anti-Edit set to *OFF*.');
+                    return;
+                }
+                await reply(`⚠️ Usage: ${prefix}antiedit on | pm | chat | off | status`);
+                return;
+            }
+
+            // ── .anticall (June-X Ultra exact style) ─────────────────────────
+            if (cmd === 'anticall') {
+                if (!isOwner) { await reply('❌ Owner only.'); return; }
+                const option = (args[0] || '').toLowerCase();
+                if (!option) {
+                    const current = settings.antiCall ? `ENABLED (${settings.antiCallAction.toUpperCase()})` : 'DISABLED';
+                    await reply(
+                        `📵 *Anti-Call System: ${current}*\n\n` +
+                        `*Toggle Commands:*\n` +
+                        `• \`${prefix}anticall off\` - Disable anti-call\n` +
+                        `• \`${prefix}anticall decline\` - Decline calls only\n` +
+                        `• \`${prefix}anticall block\` - Decline & block caller\n` +
+                        `• \`${prefix}anticall on\` - Enable (same as block)\n\n` +
+                        `_Type \`${prefix}anticallmsg\` for all message options._`
+                    );
+                    return;
+                }
+                if (!['off', 'decline', 'block', 'on'].includes(option)) {
+                    await reply(`⚠️ Usage: \`${prefix}anticall off | decline | block | on\``);
+                    return;
+                }
+                const enabled = option !== 'off';
+                const action = option === 'decline' ? 'decline' : 'block';
+                setSettings({ antiCall: enabled, antiCallAction: action });
+                const replies = {
+                    off: '✅ 📵 Anti-Call *OFF*\n\nCalls will be accepted normally.',
+                    decline: `✅ 📵 Anti-Call: *Decline Mode*\n\nIncoming calls will be automatically declined.\n_Manage messages with \`${prefix}anticallmsg\`_`,
+                    block: `✅ 🚫 Anti-Call: *Block Mode*\n\nIncoming calls will be declined and caller blocked.\n_Customize message with \`${prefix}anticallmsg set\`_`,
+                    on: `✅ 🚫 Anti-Call: *Block Mode* (Enabled)\n\nIncoming calls will be declined and caller blocked.\n_Use \`${prefix}anticallmsg\` to manage messages._`,
+                };
+                await reply(replies[option]);
+                return;
+            }
+
+            // ── .anticallmsg (June-X Ultra exact style) ──────────────────────
+            if (cmd === 'anticallmsg') {
+                if (!isOwner) { await reply('❌ Owner only.'); return; }
+                const sub = (args[0] || '').toLowerCase();
+                if (!sub) {
+                    await reply(
+                        '📵 *Anti-Call Message Manager*\n\n' +
+                        `\`${prefix}anticallmsg set <text>\` - Set custom message\n` +
+                        `\`${prefix}anticallmsg view\` - View current message\n` +
+                        `\`${prefix}anticallmsg reset\` - Use default message\n` +
+                        `\`${prefix}anticallmsg off\` - Disable message sending\n` +
+                        `\`${prefix}anticallmsg presets\` - Show preset messages\n` +
+                        `\`${prefix}anticallmsg preset <id>\` - Use a preset\n` +
+                        `\`${prefix}anticallmsg test\` - Send test message\n\n` +
+                        `_Example: \`${prefix}anticallmsg set Sorry, I don't take calls!\`_\n` +
+                        `_Aliases: \`${prefix}acmsg\`, \`${prefix}am\`_`
+                    );
+                    return;
+                }
+                if (sub === 'set') {
+                    const customMessage = rawArg.slice(sub.length).trim();
+                    if (!customMessage) {
+                        await reply(`❌ Please provide a message.\n\nExample: \`${prefix}anticallmsg set Sorry, I don't accept calls!\``);
+                        return;
+                    }
+                    if (customMessage.length > 500) {
+                        await reply('❌ Message is too long. Maximum 500 characters.');
+                        return;
+                    }
+                    setSettings({ antiCallMessage: customMessage, antiCallNotify: true });
+                    await reply(`✅ *Custom message set!*\n\n"${customMessage}"`);
+                    return;
+                }
+                if (sub === 'view') {
+                    if (!settings.antiCallNotify) {
+                        await reply(`📵 *Message sending is disabled.*\n\nUse \`${prefix}anticallmsg reset\` to enable.`);
+                        return;
+                    }
+                    if (settings.antiCallMessage) {
+                        await reply(`📝 *Current Custom Message:*\n\n"${settings.antiCallMessage}"`);
+                        return;
+                    }
+                    const p0 = ANTICALL_PRESETS[0];
+                    await reply(`📝 *Current Message (Default Preset):*\n\n${p0.emoji} "${p0.message}"`);
+                    return;
+                }
+                if (sub === 'reset') {
+                    setSettings({ antiCallMessage: '', antiCallNotify: true });
+                    await reply(`✅ *Message reset to default preset.*\n\n📵 "${ANTICALL_PRESETS[0].message}"`);
+                    return;
+                }
+                if (sub === 'off') {
+                    setSettings({ antiCallNotify: false });
+                    await reply('✅ *Message sending disabled.*\n\nCalls will be declined without sending a message.');
+                    return;
+                }
+                if (sub === 'presets') {
+                    let list = '📋 *Available Presets:*\n\n';
+                    for (const p of ANTICALL_PRESETS) list += `*${p.id}.* ${p.emoji} "${p.message}"\n\n`;
+                    list += `_Use: \`${prefix}anticallmsg preset <id>\`_\n_Example: \`${prefix}anticallmsg preset 3\`_`;
+                    await reply(list);
+                    return;
+                }
+                if (sub === 'preset') {
+                    const id = parseInt(args[1], 10);
+                    const found = ANTICALL_PRESETS.find((p) => p.id === id);
+                    if (!found) {
+                        await reply(`❌ Invalid preset ID. Choose 1-${ANTICALL_PRESETS.length}.`);
+                        return;
+                    }
+                    setSettings({ antiCallMessage: found.message, antiCallNotify: true });
+                    await reply(`✅ *Preset #${id} activated!*\n\n${found.emoji} "${found.message}"`);
+                    return;
+                }
+                if (sub === 'test') {
+                    if (!settings.antiCallNotify) {
+                        await reply(`📵 *Message sending is disabled.*\n\nEnable it first with \`${prefix}anticallmsg reset\` or \`${prefix}anticallmsg set\`.`);
+                        return;
+                    }
+                    const testMessage = settings.antiCallMessage || ANTICALL_PRESETS[0].message;
+                    const tag = `@${digits(sender) || String(sender).split('@')[0]}`;
+                    const taggedMessage = /\{user\}|\{tag\}|@user\b/i.test(testMessage)
+                        ? testMessage.replace(/\{user\}|\{tag\}|@user\b/gi, tag)
+                        : `${tag} ${testMessage}`;
+                    await sock.sendMessage(jid, {
+                        text: toSerifBoldItalic(`🧪 *Test Message Preview:*\n\n"${taggedMessage}"`),
+                        mentions: [sender],
+                    });
+                    await reply('✅ Test message sent! Check the chat above.');
+                    return;
+                }
+                await reply(`❌ Unknown subcommand. Use \`${prefix}anticallmsg\` for help.`);
                 return;
             }
 
             // ── .vv / .viewonce (June-X Ultra style) ─────────────────────────
             if (cmd === 'vv') {
-                if (!owner) return;
-                const q = getQuotedMessage(inner);
-                if (!q) {
-                    await reply(`Reply to a view-once image, video, or audio message with ${prefix}vv, ${prefix}vo, or ${prefix}rvo.`);
+                const ctx = getQuotedContext(msg);
+                const quoted = ctx?.quotedMessage;
+                if (!quoted) {
+                    await reply(`❌ Reply to a view-once message with ${prefix}vv.`);
                     return;
                 }
-                const qInner = unwrapMessage(q.quoted);
-                const img = qInner?.imageMessage;
-                const vid = qInner?.videoMessage;
-                const aud = qInner?.audioMessage;
-                if (!img && !vid && !aud) {
-                    await reply(`Reply to a view-once image, video, or audio message with ${prefix}vv, ${prefix}vo, or ${prefix}rvo.`);
+                if (!isViewOnceMessage(quoted)) {
+                    await reply('❌ The replied message is not a view-once image, video or audio.');
                     return;
                 }
-                const target = selfJid(sock);
-                if (img) {
-                    const buf = await downloadBuffer(img, 'image');
-                    await sock.sendMessage(target, { image: buf, caption: img.caption || toSerifBoldItalic('🔓 View-once recovered') });
-                } else if (vid) {
-                    const buf = await downloadBuffer(vid, 'video');
-                    await sock.sendMessage(target, { video: buf, caption: vid.caption || toSerifBoldItalic('🔓 View-once recovered') });
-                } else if (aud) {
-                    const buf = await downloadBuffer(aud, 'audio');
-                    await sock.sendMessage(target, { audio: buf, mimetype: aud.mimetype || 'audio/ogg; codecs=opus', ptt: !!aud.ptt });
-                }
-                if (jid !== target) await reply('✅ View-once media sent to your self-chat.');
+                await revealViewOnceMedia(sock, jid, { key: msg.key, message: quoted }, {
+                    quoted: msg,
+                    prefixLabel: '🔓 Revealed view-once media.',
+                });
                 return;
             }
 
-            // ── .sticker / .s ────────────────────────────────────────────────
+            // ── .sticker ─────────────────────────────────────────────────────
             if (cmd === 'sticker') {
-                const q = getQuotedMessage(inner);
-                const targetInner = q ? unwrapMessage(q.quoted) : inner;
-                const img = targetInner?.imageMessage;
-                const vid = targetInner?.videoMessage;
-                if (!img && !vid) {
-                    await reply(`Send or reply to a photo or short video with ${prefix}sticker.`);
+                const inner = unwrapMessage(msg.message);
+                const quoted = getQuotedContext(msg)?.quotedMessage;
+                const targetImg = inner?.imageMessage
+                    ? { key: msg.key, message: inner }
+                    : quoted?.imageMessage
+                        ? { key: msg.key, message: quoted }
+                        : null;
+                if (!targetImg) {
+                    await reply(`❌ Reply to an image (or caption an image) with ${prefix}sticker.`);
                     return;
                 }
-                const buf = await downloadBuffer(img || vid, img ? 'image' : 'video');
-                const webp = await toWebpSticker(buf, !!vid);
+                const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+                const buf = await downloadMediaMessage(
+                    targetImg,
+                    'buffer',
+                    {},
+                    { reuploadRequest: sock.updateMediaMessage }
+                );
+                const webp = await imageBufferToWebp(buf);
                 await sock.sendMessage(jid, { sticker: webp }, { quoted: msg });
                 return;
             }
 
+            // ── All 14 App-State Commands (June-X Ultra exact style) ─────────
+            let isGroupAdmin = false;
+            if (isGroup && (cmd === 'clearchat' || cmd === 'deletechat')) {
+                const meta = await sock.groupMetadata(jid).catch(() => null);
+                const part = meta?.participants?.find((p) => digits(p.id) === digits(sender));
+                isGroupAdmin = Boolean(part && (part.admin === 'admin' || part.admin === 'superadmin'));
+            }
+            const handledAppState = await handleAppStateCommand({
+                cmd,
+                args,
+                rawArg,
+                sock,
+                msg,
+                jid,
+                isGroup,
+                fromMe,
+                isOwner,
+                isGroupAdmin,
+                prefix,
+                store,
+                selfDigits,
+                reply,
+            });
+            if (handledAppState) return;
+
             // ── Group commands (June-X Ultra exact styles) ───────────────────
             if (['groupinfo', 'tagall', 'hidetag', 'antilink', 'kick', 'promote', 'demote'].includes(cmd)) {
-                if (!jid.endsWith('@g.us')) {
-                    await reply('❌ This command can only be used in groups.');
-                    return;
-                }
+                if (!isGroup) { await reply('❌ This command only works in groups.'); return; }
                 const meta = await sock.groupMetadata(jid);
                 const participants = meta?.participants || [];
+                const admins = participants.filter((p) => p.admin === 'admin' || p.admin === 'superadmin');
+                const senderIsAdmin = isOwner || admins.some((p) => digits(p.id) === digits(sender));
 
                 if (cmd === 'groupinfo') {
-                    const admins = participants.filter((p) => p.admin === 'admin' || p.admin === 'superadmin');
+                    const desc = meta.desc || 'No description';
+                    const createdDate = meta.creation ? new Date(meta.creation * 1000).toLocaleDateString() : 'Unknown';
+                    const antilinkOn = Boolean(settings.antiLinkGroups?.[jid]);
                     let info = `📋 *GROUP INFORMATION*\n\n`;
-                    info += `🏷️ Name: ${meta.subject || 'Group'}\n`;
-                    info += `🆔 ID: ${meta.id || jid}\n`;
-                    info += `👥 Members: ${participants.length}\n`;
-                    info += `👑 Admins: ${admins.length}\n`;
-                    info += `📝 Description: ${meta.desc ? String(meta.desc).slice(0, 300) : 'No description'}\n`;
-                    info += `🔒 Restricted: ${meta.restrict ? 'Yes' : 'No'}\n`;
-                    info += `📢 Announce: ${meta.announce ? 'Yes' : 'No'}\n`;
-                    if (meta.creation) {
-                        info += `📅 Created: ${new Date(meta.creation * 1000).toLocaleDateString()}\n`;
-                    }
-                    info += `🔗 Antilink: ${settings.antiLinkGroups?.[jid] ? 'ON' : 'OFF'}\n`;
-                    if (admins.length) {
-                        info += `\n👑 *Admins:*\n`;
-                        admins.forEach((a, i) => {
-                            info += `${i + 1}. @${String(a.id || '').split('@')[0]}\n`;
-                        });
-                    }
-                    await reply(info.trim(), { mentions: admins.map((a) => a.id).filter(Boolean) });
+                    info += `🏷️ *Name:* ${meta.subject || 'Unknown'}\n`;
+                    info += `🆔 *ID:* ${meta.id}\n`;
+                    info += `👥 *Members:* ${participants.length}\n`;
+                    info += `👑 *Admins:* ${admins.length}\n`;
+                    info += `📝 *Description:*\n${desc}\n\n`;
+                    info += `🔒 *Restricted:* ${meta.restrict ? 'Yes' : 'No'}\n`;
+                    info += `📢 *Announce Only:* ${meta.announce ? 'Yes' : 'No'}\n`;
+                    info += `📅 *Created:* ${createdDate}\n`;
+                    info += `🔗 *Antilink:* ${antilinkOn ? 'ON' : 'OFF'}\n\n`;
+                    info += `👑 *Admins List:*\n`;
+                    admins.forEach((a, i) => {
+                        info += `${i + 1}. @${digits(a.id)}\n`;
+                    });
+                    await reply(info.trimEnd(), { mentions: admins.map((a) => a.id) });
                     return;
                 }
 
-                // Admin / owner check for remaining group commands
-                const senderDigits = digits(msg.key.participant || '');
-                const senderIsAdmin = owner || participants.some((p) => p.admin && digits(p.id) === senderDigits);
-                if (!senderIsAdmin) {
-                    await reply('❌ Only group admins or the bot owner can run this command.');
-                    return;
-                }
+                if (!senderIsAdmin) { await reply('❌ Admins or owner only.'); return; }
 
                 if (cmd === 'antilink') {
-                    const sub = (normArgs[0] || '').toLowerCase();
-                    const isOn = !!settings.antiLinkGroups?.[jid];
-                    if (!sub || sub === 'status') {
+                    const opt = (args[0] || '').toLowerCase();
+                    const currentlyOn = Boolean(settings.antiLinkGroups?.[jid]);
+                    if (!opt) {
                         await reply(
                             `🔗 *Antilink*\n` +
-                            `Status: *${isOn ? '✅ ON' : '❌ OFF'}* | Action: *🗑️ Delete message*\n\n` +
-                            `${prefix}antilink on | off | status`
+                            `Status: *${currentlyOn ? '✅ ON' : '❌ OFF'}* | Action: *🗑️ Delete message*\n\n` +
+                            `• ${prefix}antilink on — Enable\n` +
+                            `• ${prefix}antilink off — Disable`
                         );
                         return;
                     }
-                    if (sub === 'on') {
-                        if (isOn) { await reply('ℹ️ Antilink is already *ON*.'); return; }
-                        authStore.updateBotSettings(phone, { antiLinkGroups: { ...(settings.antiLinkGroups || {}), [jid]: true } });
-                        await react('✅');
-                        await reply('🔗 *Antilink ON* ✅\nAction: *delete*');
+                    if (opt === 'on' || opt === 'off') {
+                        const map = { ...settings.antiLinkGroups, [jid]: opt === 'on' };
+                        setSettings({ antiLinkGroups: map });
+                        react(opt === 'on' ? '🔗' : '❌');
+                        await reply(opt === 'on' ? '🔗 *Antilink ON* ✅' : '🔗 *Antilink OFF* ❌');
                         return;
                     }
-                    if (sub === 'off') {
-                        authStore.updateBotSettings(phone, { antiLinkGroups: { ...(settings.antiLinkGroups || {}), [jid]: false } });
-                        await react('❌');
-                        await reply('🔗 *Antilink OFF* ❌\nLinks are now allowed in this group.');
-                        return;
-                    }
-                    await reply(`⚠️ Usage: ${prefix}antilink on | off | status`);
+                    await reply(`❌ Unknown option.\n\nUse ${prefix}antilink on | off`);
                     return;
                 }
 
                 if (cmd === 'tagall') {
-                    const message = arg || 'Everyone!';
-                    const mentions = participants.map((p) => p.id).filter(Boolean);
+                    const mentions = participants.map((p) => p.id);
+                    const note = rawArg || 'Attention everyone!';
                     let out = `📢 *GROUP ANNOUNCEMENT*\n\n`;
-                    out += `${message}\n\n`;
-                    out += `👥 Tagged Members:\n`;
-                    mentions.forEach((m, i) => { out += `${i + 1}. @${m.split('@')[0]}\n`; });
-                    await reply(out.trim(), { mentions });
+                    out += `💬 *Message:* ${note}\n\n`;
+                    out += `👥 *Tagged Members:*\n`;
+                    participants.forEach((p, i) => {
+                        out += `${i + 1}. @${digits(p.id)}\n`;
+                    });
+                    await sock.sendMessage(jid, { text: toSerifBoldItalic(out.trimEnd()), mentions }, { quoted: msg });
                     return;
                 }
 
                 if (cmd === 'hidetag') {
-                    const mentions = participants.map((p) => p.id).filter(Boolean);
-                    await sock.sendMessage(jid, { text: toSerifBoldItalic(arg || '📢 Attention everyone!'), mentions });
+                    const mentions = participants.map((p) => p.id);
+                    const note = rawArg || 'Attention everyone!';
+                    await sock.sendMessage(jid, { text: toSerifBoldItalic(note), mentions }, { quoted: msg });
                     return;
                 }
 
-                if (cmd === 'kick' || cmd === 'promote' || cmd === 'demote') {
-                    const ctx = inner?.extendedTextMessage?.contextInfo || {};
-                    const targets = [];
-                    if (Array.isArray(ctx.mentionedJid) && ctx.mentionedJid.length) targets.push(...ctx.mentionedJid);
-                    else if (ctx.participant) targets.push(ctx.participant);
-                    if (!targets.length) {
-                        await reply(`👤 Mention or reply to the user you want to ${cmd}.`);
-                        return;
-                    }
-                    const action = cmd === 'kick' ? 'remove' : cmd;
-                    await sock.groupParticipantsUpdate(jid, targets, action);
-                    const tags = targets.map((t) => '@' + t.split('@')[0]).join(', ');
-                    if (cmd === 'kick') await reply(`✅ Removed ${tags} from the group.`, { mentions: targets });
-                    else if (cmd === 'promote') await reply(`👑 Promoted ${tags} to group admin.`, { mentions: targets });
-                    else await reply(`⬇️ Demoted ${tags} from group admin.`, { mentions: targets });
+                // kick / promote / demote
+                const ctx = getQuotedContext(msg);
+                const targets = [];
+                if (Array.isArray(ctx?.mentionedJid)) targets.push(...ctx.mentionedJid);
+                if (!targets.length && ctx?.participant) targets.push(ctx.participant);
+                if (!targets.length) {
+                    await reply(`❌ Mention a user or reply to their message.\n\nUsage: ${prefix}${cmd} @user`);
                     return;
                 }
+                const action = cmd === 'kick' ? 'remove' : cmd;
+                await sock.groupParticipantsUpdate(jid, targets, action);
+                const label = cmd === 'kick' ? 'removed from the group' : cmd === 'promote' ? 'promoted to admin' : 'demoted from admin';
+                await reply(`✅ ${targets.map((t) => `@${digits(t)}`).join(', ')} has been ${label}!`, { mentions: targets });
+                return;
             }
         } catch (err) {
-            try { await reply(`❌ Error: ${err?.message || 'failed'}`); } catch (_) {}
+            await reply(`❌ Error: ${err?.message || 'command failed'}`).catch(() => {});
         }
     }
 
-    return { onMessage };
+    return {
+        onMessage,
+        onMessageUpdate,
+        onCall,
+        getSettings,
+    };
 }
 
-module.exports = { createMiniBot, toSerifBoldItalic, fromSerifBoldItalic, COMMAND_CATALOG };
+module.exports = {
+    createMiniBot,
+    toSerifBoldItalic,
+    fromSerifBoldItalic,
+    COMMAND_CATALOG,
+    ANTICALL_PRESETS,
+};

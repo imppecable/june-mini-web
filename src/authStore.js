@@ -139,7 +139,8 @@ function createAuthStore(config) {
             updatedAt: now,
             lastLoginAt: existing?.lastLoginAt || now,
             botSettings: {
-                prefix: existing?.botSettings?.prefix || config.botPrefix || '.',
+                ...(existing?.botSettings || {}),
+                prefix: existing?.botSettings?.prefix !== undefined ? existing.botSettings.prefix : (config.botPrefix || '.'),
                 mode: existing?.botSettings?.mode || config.defaultBotMode || 'private',
                 autoStatus: existing?.botSettings?.autoStatus ?? false,
                 antiDelete: existing?.botSettings?.antiDelete ?? false,

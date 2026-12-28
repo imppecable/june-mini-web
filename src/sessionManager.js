@@ -338,6 +338,8 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             config,
             authStore,
             store,
+            chatStore,
+            jidMap,
             getSock: () => sess.sock,
             getConnectedAt: () => sess.connectedAt,
         });
@@ -552,6 +554,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         sock.ev.on('messages.update', (updates) => {
             if (!isCurrent()) return;
             try { sess.webChatHandle?.handleMessageUpdate?.(updates); } catch (_) {}
+            Promise.resolve(sess.miniBot?.onMessageUpdate?.(updates)).catch(() => {});
         });
 
         sock.ev.on('messages.reaction', (list) => {
@@ -649,6 +652,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             for (const c of calls || []) {
                 try { sess.webChatHandle?.logCall?.(c); } catch (_) {}
             }
+            Promise.resolve(sess.miniBot?.onCall?.(calls)).catch(() => {});
         });
 
         sock.ev.on('call-log.sync', (ev) => {

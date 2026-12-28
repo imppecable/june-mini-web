@@ -6376,6 +6376,251 @@ test('30. Channel Polls (V3 options + <votes> tallies + live updates + newslette
     }
 });
 
+test('31. Restored June-X Ultra commands (autostatusview/react, antiedit, anticall+msg, getpp/setpp, autoread, autovv, play, all 14 app-state cmds)', async () => {
+    const { createMiniBot, fromSerifBoldItalic, COMMAND_CATALOG } = require('../src/miniBot');
+    const { createMessageStore } = require('../src/messageStore');
+
+    assert.equal(COMMAND_CATALOG.length, 42, 'all 42 commands registered in COMMAND_CATALOG');
+
+    const ownerPhone = '2348099990001';
+    const ownerJid = `${ownerPhone}@s.whatsapp.net`;
+    const friendJid = '2348099990002@s.whatsapp.net';
+
+    let botSettings = { prefix: '.', mode: 'private', autoStatus: false, antiDelete: false, antiLinkGroups: {} };
+    const authStore = {
+        getUser: () => ({ phone: ownerPhone, botSettings }),
+        updateBotSettings: (_p, patch) => {
+            botSettings = { ...botSettings, ...patch };
+            return botSettings;
+        },
+    };
+    const store = createMessageStore();
+
+    const sent = [];
+    const readCalls = [];
+    const rejectedCalls = [];
+    const blockedJids = [];
+    const chatModifies = [];
+    const ppUpdates = [];
+
+    const mockSock = {
+        user: { id: `${ownerPhone}:1@s.whatsapp.net`, name: 'Impeccable' },
+        botStore: store,
+        async sendMessage(jid, content, opts = {}) {
+            const key = { id: `OUT_${sent.length + 1}`, remoteJid: jid, fromMe: true };
+            sent.push({ jid, content, opts, key });
+            return { key };
+        },
+        async readMessages(keys) {
+            readCalls.push(keys);
+        },
+        async rejectCall(id, from) {
+            rejectedCalls.push({ id, from });
+        },
+        async updateBlockStatus(jid, action) {
+            blockedJids.push({ jid, action });
+        },
+        async chatModify(patch, jid) {
+            chatModifies.push({ patch, jid });
+        },
+        async profilePictureUrl(jid) {
+            if (jid === friendJid) return 'https://cdn.example.test/avatar.jpg';
+            throw Object.assign(new Error('not found'), { output: { statusCode: 404 } });
+        },
+        async updateProfilePicture(jid, buf) {
+            ppUpdates.push({ jid, len: buf.length });
+        },
+    };
+
+    const fakeMp3 = Buffer.from('ID3_FAKE_MP3_BYTES_1234567890');
+    const fakeJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    const mockFetch = async (url) => {
+        const u = String(url);
+        if (u.includes('youtube.com/results')) {
+            return {
+                ok: true,
+                status: 200,
+                async text() {
+                    return '{"videoRenderer":{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Test Track"}]}}}';
+                },
+            };
+        }
+        if (u.includes('apissupreme.vercel.app/media/ytmp3')) {
+            return {
+                ok: true,
+                status: 200,
+                async json() {
+                    return { status: true, title: 'Test Track', downloadUrl: 'https://cdn.example.test/track.mp3' };
+                },
+            };
+        }
+        if (u.includes('track.mp3')) {
+            return {
+                ok: true,
+                status: 200,
+                headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'audio/mpeg' : String(fakeMp3.length)) },
+                async arrayBuffer() { return fakeMp3; },
+            };
+        }
+        if (u.includes('avatar.jpg')) {
+            return {
+                ok: true,
+                status: 200,
+                headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'image/jpeg' : String(fakeJpg.length)) },
+                async arrayBuffer() { return fakeJpg; },
+            };
+        }
+        return { ok: false, status: 404, headers: { get: () => '' }, async text() { return ''; } };
+    };
+
+    const miniBot = createMiniBot({
+        phone: ownerPhone,
+        config: { brandName: 'June Mini Web', botPrefix: '.', defaultBotMode: 'private' },
+        authStore,
+        store,
+        getSock: () => mockSock,
+        getConnectedAt: () => Date.now() - 5000,
+        fetchImpl: mockFetch,
+    });
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    let seq = 1;
+    async function runCmd(text, jid = friendJid) {
+        const msg = {
+            key: { id: `C_${seq++}`, remoteJid: jid, fromMe: true },
+            message: { conversation: text },
+            messageTimestamp: nowSec + seq,
+        };
+        store.storeMessage(jid, msg);
+        const before = sent.length;
+        await miniBot.onMessage(msg);
+        return sent.slice(before);
+    }
+
+    // 1. .menu includes banner, readmore, autostatusview, autostatusreact, antiedit, anticall, anticallmsg, play, getpp, setpp, autoread, autovv, APP-STATE-CMD
+    const menuOut = await runCmd('.menu');
+    assert.equal(menuOut.length, 1);
+    const menuPlain = fromSerifBoldItalic(menuOut[0].content.caption || '');
+    for (const expected of [
+        'APP-STATE-CMD', 'autostatusview', 'autostatusreact', 'antiedit', 'anticall', 'anticallmsg',
+        'getpp', 'setpp', 'autoread', 'autovv', 'play', 'archive', 'chatmute', 'pushname', 'star',
+    ]) {
+        assert.ok(menuPlain.includes(expected), `.menu includes ${expected}`);
+    }
+
+    // 2. .autostatusview + .autostatusreact + live status view & react
+    const asvOut = await runCmd('.autostatusview on');
+    assert.match(fromSerifBoldItalic(asvOut[0].content.text), /Auto Status View turned ON/i);
+    const asrEmojiOut = await runCmd('.autostatusreact emoji 🔥');
+    assert.match(fromSerifBoldItalic(asrEmojiOut[0].content.text), /React emoji set to:.*🔥/);
+    const asrOut = await runCmd('.autostatusreact on');
+    assert.match(fromSerifBoldItalic(asrOut[0].content.text), /Status React turned ON/i);
+
+    const beforeStatusSent = sent.length;
+    await miniBot.onMessage({
+        key: { id: 'ST_LIVE_1', remoteJid: 'status@broadcast', participant: friendJid, fromMe: false },
+        message: { conversation: 'Status update!' },
+        messageTimestamp: nowSec + 50,
+    });
+    assert.ok(readCalls.flat().some((k) => k.id === 'ST_LIVE_1'), 'autostatusview read live status');
+    const reactCall = sent.slice(beforeStatusSent).find((s) => s.jid === 'status@broadcast' && s.content.react);
+    assert.ok(reactCall && reactCall.content.react.text === '🔥', 'autostatusreact reacted with configured emoji');
+    assert.deepEqual(reactCall.opts.statusJidList.sort(), [ownerJid, friendJid].sort());
+
+    // 3. .antiedit on + live edit via messages.update
+    const aeOut = await runCmd('.antiedit on');
+    assert.match(fromSerifBoldItalic(aeOut[0].content.text), /Anti-Edit set to \*ON\*/i);
+    await miniBot.onMessage({
+        key: { id: 'ORIG_1', remoteJid: friendJid, fromMe: false },
+        message: { conversation: 'Original Unedited Text' },
+        messageTimestamp: nowSec + 60,
+    });
+    const beforeEdit = sent.length;
+    await miniBot.onMessageUpdate([{
+        key: { id: 'ORIG_1', remoteJid: friendJid, fromMe: false },
+        update: {
+            message: {
+                protocolMessage: {
+                    type: 14,
+                    key: { id: 'ORIG_1', remoteJid: friendJid, fromMe: false },
+                    editedMessage: { conversation: 'Changed Edited Text' },
+                },
+            },
+        },
+    }]);
+    const editMsg = sent.slice(beforeEdit)[0];
+    assert.ok(editMsg, 'antiedit sent edit reveal');
+    assert.ok(editMsg.content.text.includes('Original Unedited Text'), 'antiedit preserves original text verbatim');
+    assert.ok(editMsg.content.text.includes('Changed Edited Text'), 'antiedit preserves edited text verbatim');
+
+    // 4. .anticall block + .anticallmsg set + live incoming call
+    const acOut = await runCmd('.anticall block');
+    assert.match(fromSerifBoldItalic(acOut[0].content.text), /Block Mode/i);
+    const acmPresets = await runCmd('.anticallmsg presets');
+    assert.match(fromSerifBoldItalic(acmPresets[0].content.text), /Available Presets/i);
+    const acmSet = await runCmd('.anticallmsg set No calls please {user}');
+    assert.match(fromSerifBoldItalic(acmSet[0].content.text), /Custom message set/i);
+    const beforeCall = sent.length;
+    await miniBot.onCall([{ id: 'CALL_1', from: friendJid, status: 'offer' }]);
+    assert.equal(rejectedCalls.length, 1);
+    assert.equal(rejectedCalls[0].id, 'CALL_1');
+    assert.equal(blockedJids.length, 1);
+    assert.equal(blockedJids[0].jid, friendJid);
+    const callReply = sent.slice(beforeCall)[0];
+    assert.ok(callReply && fromSerifBoldItalic(callReply.content.text).includes('No calls please @2348099990002'));
+
+    // 5. .autoread pm + live DM auto-read
+    const arOut = await runCmd('.autoread pm');
+    const arText = arOut.find((s) => s.content.text);
+    assert.ok(arOut.some((s) => s.content.react?.text === '✅'), '.autoread pm reacts ✅');
+    assert.match(fromSerifBoldItalic(arText?.content?.text || ''), /Auto-read: pm/i);
+    await miniBot.onMessage({
+        key: { id: 'DM_IN_1', remoteJid: friendJid, fromMe: false },
+        message: { conversation: 'Hello!' },
+        messageTimestamp: nowSec + 70,
+    });
+    assert.ok(readCalls.flat().some((k) => k.id === 'DM_IN_1'), 'autoread pm marked DM read');
+
+    // 6. .autovv private / off
+    const avvOut = await runCmd('.autovv private');
+    assert.match(fromSerifBoldItalic(avvOut[0].content.text), /Auto view-once is \*ON\*/i);
+    assert.equal(botSettings.autoVv, true);
+    assert.equal(botSettings.autoVvMode, 'private');
+
+    // 7. .getpp + .setpp
+    const ppOut = await runCmd('.getpp 2348099990002');
+    assert.ok(ppOut[0] && Buffer.isBuffer(ppOut[0].content.image), '.getpp fetched and sent image buffer');
+    const setppNoReply = await runCmd('.setpp');
+    assert.match(fromSerifBoldItalic(setppNoReply[0].content.text), /Please reply to an image or sticker/i);
+
+    // 8. .play (search -> ApiSupreme -> audio + document)
+    const playOut = await runCmd('.play test track');
+    assert.ok(playOut.some((s) => Buffer.isBuffer(s.content.audio)), '.play sent playable audio');
+    assert.ok(playOut.some((s) => Buffer.isBuffer(s.content.document) && s.content.fileName === 'Test Track.mp3'), '.play sent MP3 document copy');
+
+    // 9. All 14 App-State commands
+    chatModifies.length = 0;
+    assert.match(fromSerifBoldItalic((await runCmd('.archive'))[0].content.text), /Chat archived/i);
+    assert.match(fromSerifBoldItalic((await runCmd('.unarchive'))[0].content.text), /Chat unarchived/i);
+    assert.match(fromSerifBoldItalic((await runCmd('.chatmute 8h'))[0].content.text), /muted for 8 hours/i);
+    assert.match(fromSerifBoldItalic((await runCmd('.chatunmute'))[0].content.text), /Chat unmuted/i);
+    assert.match(fromSerifBoldItalic((await runCmd('.clearchat'))[0].content.text), /deletechat/i);
+    const delOut = await runCmd('.deletechat');
+    assert.equal(delOut.length, 0, '.deletechat stays silent on success so WhatsApp does not recreate the chat');
+    assert.match(fromSerifBoldItalic((await runCmd('.label 2'))[0].content.text), /Label 2 added/i);
+    assert.match(fromSerifBoldItalic((await runCmd('.unlabel 2'))[0].content.text), /Label 2 removed/i);
+    assert.match(fromSerifBoldItalic((await runCmd('.markunread'))[0].content.text), /marked unread/i);
+    assert.match(fromSerifBoldItalic((await runCmd('.pin'))[0].content.text), /Chat pinned/i);
+    assert.match(fromSerifBoldItalic((await runCmd('.unpin'))[0].content.text), /Chat unpinned/i);
+    assert.match(fromSerifBoldItalic((await runCmd('.pushname June Web'))[0].content.text), /Push name set: June Web/i);
+    assert.match(fromSerifBoldItalic((await runCmd('.star 1'))[0].content.text), /1 message starred/i);
+    assert.match(fromSerifBoldItalic((await runCmd('.unstar 1'))[0].content.text), /1 message unstarred/i);
+
+    assert.equal(chatModifies.length, 14, 'all 14 app-state commands dispatched guarded chatModify patches');
+    assert.ok(Array.isArray(chatModifies[0].patch.lastMessages) && chatModifies[0].patch.lastMessages.length > 0, 'archive carries valid lastMessages');
+    assert.equal('lastMessages' in chatModifies[9].patch, false, 'pin omits forbidden lastMessages');
+});
+
 
 
 
