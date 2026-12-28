@@ -123,7 +123,7 @@ export function isTouchDevice() {
   return window.matchMedia('(max-width: 768px)').matches || ('ontouchstart' in window && navigator.maxTouchPoints > 0);
 }
 
-const VALID_WALLPAPERS = new Set(['default', 'solid', 'ocean', 'emerald', 'plum']);
+const VALID_WALLPAPERS = new Set(['default', 'solid', 'ocean', 'emerald', 'plum', 'festive_pine', 'winter_frost']);
 
 export function getWallpaper() {
   try {
@@ -138,6 +138,21 @@ export function setWallpaper(wp) {
   const next = VALID_WALLPAPERS.has(wp) ? wp : 'default';
   try { localStorage.setItem('june_web_wallpaper', next); } catch (_) {}
   document.documentElement.setAttribute('data-wallpaper', next);
+  return next;
+}
+
+export function getFestiveMode() {
+  try {
+    return localStorage.getItem('june_web_festive') === '1';
+  } catch (_) {
+    return false;
+  }
+}
+
+export function setFestiveMode(on) {
+  const next = !!on;
+  try { localStorage.setItem('june_web_festive', next ? '1' : '0'); } catch (_) {}
+  document.documentElement.setAttribute('data-festive', next ? '1' : '0');
   return next;
 }
 

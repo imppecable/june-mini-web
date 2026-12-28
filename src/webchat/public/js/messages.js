@@ -2611,17 +2611,17 @@ function renderContactCard(m) {
 
 /* ── Swipe-to-Reply & Long-Press / Context Menu ─────────────────────────── */
 function attachSwipeReply(row, bubble, m) {
-  if (m.pending || m.deleted || m.history) return;
-  const THRESHOLD = 56;
+  if (m.pending || m.deleted) return;
+  const THRESHOLD = 48;
   const ind = el('span', 'swipe-reply-ind');
   ind.innerHTML = iconHtml('reply');
   row.appendChild(ind);
 
-  let x0 = null, y0 = null, dx = 0, locked = false;
+  let x0 = null, y0 = null, dx = 0, locked = false, buzzed = false;
   row.addEventListener('touchstart', (ev) => {
     if (state.readOnly || state.currentBlocked || isInteractiveTarget(ev.target)) { x0 = null; return; }
     const t = ev.touches[0];
-    x0 = t.clientX; y0 = t.clientY; dx = 0; locked = false;
+    x0 = t.clientX; y0 = t.clientY; dx = 0; locked = false; buzzed = false;
   }, { passive: true });
 
   row.addEventListener('touchmove', (ev) => {
@@ -2633,20 +2633,31 @@ function attachSwipeReply(row, bubble, m) {
       if (Math.abs(my) > 12 && Math.abs(my) > Math.abs(mx)) { x0 = null; return; }
       if (mx > 12) locked = true; else return;
     }
-    dx = Math.max(0, Math.min(mx, 80));
+    const raw = Math.max(0, mx);
+    // Smooth rubber-band damping past threshold (native WhatsApp feel)
+    dx = raw <= THRESHOLD ? raw : THRESHOLD + Math.min(26, (raw - THRESHOLD) * 0.35);
     bubble.style.transform = `translateX(${dx}px)`;
     const p = Math.min(1, dx / THRESHOLD);
+    const armed = dx >= THRESHOLD;
     ind.style.opacity = String(p);
-    ind.style.transform = `translateY(-50%) scale(${0.7 + 0.3 * p})`;
+    ind.style.transform = `translateY(-50%) scale(${0.7 + 0.35 * p})`;
+    ind.classList.toggle('armed', armed);
+    if (armed && !buzzed) {
+      buzzed = true;
+      try { navigator.vibrate?.(12); } catch (_) {}
+    } else if (!armed) {
+      buzzed = false;
+    }
   }, { passive: true });
 
   const end = () => {
     const fire = dx >= THRESHOLD;
-    x0 = null; dx = 0; locked = false;
-    bubble.style.transition = 'transform 0.14s ease';
+    x0 = null; dx = 0; locked = false; buzzed = false;
+    bubble.style.transition = 'transform 0.16s cubic-bezier(0.22, 1, 0.36, 1)';
     bubble.style.transform = '';
     ind.style.opacity = '0';
-    setTimeout(() => { bubble.style.transition = ''; }, 150);
+    ind.classList.remove('armed');
+    setTimeout(() => { bubble.style.transition = ''; }, 170);
     if (fire) callbacks.onReply(m);
   };
   row.addEventListener('touchend', end);

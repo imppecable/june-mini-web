@@ -3,7 +3,7 @@
 import { api, postJson, createEventStream } from './api.js';
 import { $, createAvatar, toast } from './dom.js';
 import { hydrateIcons, iconHtml } from './icons.js';
-import { state, getTheme, setTheme, isTouchDevice, getNotifPrefs } from './state.js';
+import { state, getTheme, setTheme, isTouchDevice, getNotifPrefs, getFestiveMode, setFestiveMode } from './state.js';
 import { initChatList, loadChats, renderChats, highlightActiveChat, loadUpdates, renderUpdates, markUpdatesTabSeen, loadCalls, renderCalls, applyLiveChatStatus } from './chatList.js';
 import { initMessages, loadMessages, renderMessages, renderPresence, renderHeaderAbout, applyLivePresence, triggerBusinessIntro, resetBusinessIntro, resetThreadDom, hydrateCachedThread, renderThreadSkeleton, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup, applyLiveStatusUpdate } from './messages.js';
 import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
@@ -11,7 +11,7 @@ import { initModals, openForwardModal, openInfoModal, openStatusViewer, closeNew
 import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
 import { initSettings, openSettings, handleSettingsBack, isSettingsOpen } from './settings.js';
 import { initMetaAi, closeMetaAi, isMetaAiOpen, handleMetaAiProgress, handleMetaAiDone, handleMetaAiError, handleMetaAiSync } from './metaAi.js';
-import { initNotifications, handleIncomingMessageNotification, handleIncomingStatusNotification, handleIncomingCallNotification, playOutgoingSound, dismissNotificationBanner } from './notifications.js';
+import { initNotifications, handleIncomingMessageNotification, handleIncomingStatusNotification, handleIncomingCallNotification, playOutgoingSound, dismissNotificationBanner, canInstallPwa, onPwaInstallChange, promptPwaInstall } from './notifications.js';
 import { initVoip, applyVoipState, syncChatHeaderCallButtons, placeCall } from './voip.js';
 
 hydrateIcons(document);
@@ -699,11 +699,47 @@ window.addEventListener('online', () => {
   triggerResumeSync(true);
 });
 
+// 1-Tap PWA Install banner inside Chats pane (only shown when browser fires beforeinstallprompt)
+(function bindPwaBanner() {
+  const banner = $('pwa-install-banner');
+  if (!banner) return;
+  const sync = () => {
+    let dismissed = false;
+    try { dismissed = localStorage.getItem('june_web_pwa_dismissed') === '1'; } catch (_) {}
+    banner.hidden = dismissed || !canInstallPwa();
+  };
+  sync();
+  onPwaInstallChange(sync);
+  $('pwa-install-btn')?.addEventListener('click', async () => {
+    const res = await promptPwaInstall();
+    if (res.ok) toast('June Chat added to your Home Screen!');
+    sync();
+  });
+  $('pwa-install-dismiss')?.addEventListener('click', () => {
+    try { localStorage.setItem('june_web_pwa_dismissed', '1'); } catch (_) {}
+    banner.hidden = true;
+  });
+})();
+
 // Initial boot
+setFestiveMode(getFestiveMode());
 loadStatus();
 loadChats(true).finally(() => {
   initialChatsLoaded = true;
   if (state.connected && state.chats.length === 0) loadStatus();
+  // Deep-link straight into chat/tab when cold-launched from a closed-browser Web Push notification
+  try {
+    const sp = new URLSearchParams(window.location.search);
+    const openTab = sp.get('openTab');
+    const openJid = sp.get('openJid');
+    const openName = sp.get('openName') || '';
+    const openGroup = sp.get('openGroup') === '1';
+    if (openTab || openJid) {
+      window.history.replaceState({}, '', window.location.pathname);
+      if (openTab) setTab(openTab);
+      if (openJid) openChat(openJid, openName, openGroup);
+    }
+  } catch (_) {}
 });
 loadUpdates();
 loadCalls();

@@ -995,7 +995,19 @@ let capKind = 'image';
 let capFileName = '';
 let capDirectChatJid = null;
 let capDirectOnSent = null;
+let capViewOnce = false;
 let shareTargets = new Set();
+
+function syncCapViewOnceBtn() {
+  const btn = $('cap-view-once');
+  if (!btn) return;
+  const allow = Boolean(capDirectChatJid) && !String(capDirectChatJid).endsWith('@newsletter') && (capKind === 'image' || capKind === 'video');
+  btn.hidden = !allow;
+  if (!allow) capViewOnce = false;
+  btn.classList.toggle('active', capViewOnce);
+  btn.setAttribute('aria-pressed', capViewOnce ? 'true' : 'false');
+  btn.title = capViewOnce ? 'View once enabled — recipient can open once' : 'Send as View once';
+}
 
 export function openChatCamera(jid, { onSent } = {}) {
   capDirectChatJid = jid || null;
@@ -1041,7 +1053,14 @@ function bindStatusCamera() {
     capFileName = '';
     capDirectChatJid = null;
     capDirectOnSent = null;
+    capViewOnce = false;
+    syncCapViewOnceBtn();
     $('cap-caption').value = '';
+  });
+  $('cap-view-once')?.addEventListener('click', () => {
+    capViewOnce = !capViewOnce;
+    syncCapViewOnceBtn();
+    toast(capViewOnce ? 'View once enabled (photo/video disappears after opening)' : 'View once turned off');
   });
   $('cap-send')?.addEventListener('click', async () => {
     if (capDirectChatJid && capBlob) {
@@ -1221,7 +1240,7 @@ async function sendDirectChatMedia() {
     const body = {
       jid,
       text: caption,
-      media: { mime, data, fileName },
+      media: { mime, data, fileName, ...(capViewOnce ? { viewOnce: true } : {}) },
     };
     if (state.replyTo) {
       if (state.replyTo.isAbout) body.quotedAbout = state.replyTo.text;
@@ -1232,6 +1251,8 @@ async function sendDirectChatMedia() {
     capFileName = '';
     capDirectChatJid = null;
     capDirectOnSent = null;
+    capViewOnce = false;
+    syncCapViewOnceBtn();
     $('cap-caption').value = '';
     $('cap-preview').hidden = true;
     onSent?.();
@@ -1333,6 +1354,8 @@ function showPreview(blob, kind) {
     box.appendChild(img);
   }
   document.querySelectorAll('[data-edit-tool]').forEach((b) => { b.hidden = kind !== 'image'; });
+  capViewOnce = false;
+  syncCapViewOnceBtn();
   $('cap-preview').hidden = false;
 }
 

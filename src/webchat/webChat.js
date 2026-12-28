@@ -50,6 +50,7 @@ try { sharpMod = require('sharp'); } catch (_) {}
 const { spawn } = require('child_process');
 const pollCrypto = require('./webChatPoll');
 const { createVoipBridge } = require('./voipBridge');
+const { createWebPushManager } = require('./webPush');
 const {
     unwrapMessage, extractMedia, slimMessage, msgTs, STATUS, normalizeStatus,
     extractMessageStatus, cleanDisplayName, applyReaction, quotedFromContext,
@@ -504,11 +505,27 @@ function attachChatUI(app, deps) {
         log,
     });
 
+    const pushStoreDir = deps.sessionDir || path.dirname(chatStore.dbPath || path.join(__dirname, '..', 'database', 'webchat.db'));
+    const webPush = deps.webPush || createWebPushManager({
+        storeDir: pushStoreDir,
+        vapidPath: deps.dataDir ? path.join(deps.dataDir, 'vapid-keys.json') : path.join(pushStoreDir, 'vapid-keys.json'),
+        log,
+        fetchImpl: deps.pushFetch,
+    });
+
     // Real-time Server-Sent Events hub so browsers receive instant updates
     // without heavy polling loops.
     const sseClients = new Set();
     const MAX_SSE_CLIENTS = 50;
     function emitEvent(type, payload = {}) {
+        // Dispatch true encrypted RFC 8291/8292 Web Push whenever no foreground browser tab
+        // is actively looking at June Web (even when Chrome is completely closed!).
+        if (payload && payload.notify && webPush && webPush.count() > 0) {
+            const hasForegroundTab = sseClients.size > 0 && activeVisibleTabs > 0 && !presenceExplicitlyHidden;
+            if (!hasForegroundTab) {
+                webPush.sendNotification(type, payload.notify).catch(() => {});
+            }
+        }
         if (!sseClients.size) return;
         const chunk = `event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`;
         for (const res of [...sseClients]) {
@@ -3734,6 +3751,54 @@ function attachChatUI(app, deps) {
             syncWebOnlinePresence(false, { graceMs: 3500 });
         }
         res.json({ ok: true, active });
+    });
+
+    /* ── True Background Web Push API (RFC 8291 aes128gcm + RFC 8292 VAPID) ── */
+    app.get('/api/push/vapid-public-key', requireAuth, (_req, res) => {
+        res.json({
+            ok: true,
+            publicKey: webPush.publicKey,
+            subscribedCount: webPush.count(),
+        });
+    });
+
+    app.post('/api/push/subscribe', requireAuth, jsonParser, (req, res) => {
+        try {
+            const sub = req.body?.subscription || req.body;
+            const prefs = req.body?.prefs || null;
+            const count = webPush.subscribe(sub, prefs);
+            res.json({ ok: true, count });
+        } catch (err) {
+            res.status(400).json({ ok: false, error: err?.message || 'invalid push subscription' });
+        }
+    });
+
+    app.post('/api/push/unsubscribe', requireAuth, jsonParser, (req, res) => {
+        const endpoint = String(req.body?.endpoint || '');
+        const removed = webPush.unsubscribe(endpoint);
+        res.json({ ok: true, removed, count: webPush.count() });
+    });
+
+    app.post('/api/push/prefs', requireAuth, jsonParser, (req, res) => {
+        const endpoint = String(req.body?.endpoint || '');
+        const prefs = req.body?.prefs || null;
+        const updated = webPush.updatePrefs(endpoint, prefs);
+        res.json({ ok: true, updated });
+    });
+
+    app.post('/api/push/test', requireAuth, jsonParser, async (req, res) => {
+        if (!webPush.count()) {
+            return res.status(400).json({ ok: false, error: 'No subscribed device yet — allow notifications first.' });
+        }
+        try {
+            const r = await webPush.sendNotification('test', {
+                title: 'June Chat',
+                body: 'Background push works — even when your browser is closed!',
+            }, { force: true });
+            res.json({ ok: r.sent > 0, sent: r.sent, failed: r.failed });
+        } catch (err) {
+            res.status(500).json({ ok: false, error: err?.message || 'push send failed' });
+        }
     });
 
     const OWN_USERNAME_TTL = 10 * 60 * 1000;
@@ -9595,7 +9660,7 @@ function attachChatUI(app, deps) {
                 docsCount: mediaSummary.docs.length,
                 linksCount: mediaSummary.links.length,
                 starredCount: starred.length,
-                disappearingDuration: 0,
+                disappearingDuration: chatStore.getDisappearing?.(canon) || 0,
             };
 
             if (isGroup) {
@@ -9676,7 +9741,7 @@ function attachChatUI(app, deps) {
                     announce: !!meta?.announce,
                     restrict: !!meta?.restrict,
                     joinApprovalMode: !!meta?.joinApprovalMode,
-                    disappearingDuration: Number(meta?.ephemeralDuration) || 0,
+                    disappearingDuration: Number(meta?.ephemeralDuration) || chatStore.getDisappearing?.(canon) || 0,
                     amAdmin,
                     canAddMembers: !suspended && (amAdmin || meta?.memberAddMode === true),
                     myMemberLabel,
@@ -9790,6 +9855,39 @@ function attachChatUI(app, deps) {
             chatStore.setChatMute?.(canon, muteEndMs || 0);
             emitEvent('chats', { jid: canon, action: muteEndMs ? 'mute' : 'unmute' });
             res.json({ ok: true, jid: canon, muted: !!muteEndMs, muteEnd: muteEndMs || 0 });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e?.message || String(e) });
+        }
+    });
+
+    // Set per-chat disappearing messages timer (Off / 24h / 7d / 90d) via Baileys disappearingMessagesInChat.
+    const VALID_DISAPPEARING_SECS = new Set([0, 86400, 604800, 7776000]);
+    app.post('/api/chat/disappearing', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { jid, durationSec } = req.body || {};
+            if (typeof jid !== 'string' || !JID_RE.test(jid)) {
+                return res.status(400).json({ ok: false, error: 'invalid jid' });
+            }
+            const canon = canonicalChat(jid);
+            if (canon.endsWith('@newsletter')) {
+                return res.status(400).json({ ok: false, error: 'Disappearing messages are not supported in channels' });
+            }
+            const dur = Number(durationSec) || 0;
+            if (!VALID_DISAPPEARING_SECS.has(dur)) {
+                return res.status(400).json({ ok: false, error: 'Invalid duration (allowed: 0, 86400, 604800, 7776000)' });
+            }
+            const sock = getSock();
+            if (!sock || typeof sock.sendMessage !== 'function') {
+                return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            }
+            await withTimeout(sock.sendMessage(canon, { disappearingMessagesInChat: dur > 0 ? dur : false }), 15000);
+            chatStore.setDisappearing?.(canon, dur);
+            if (canon.endsWith('@g.us') && groupMetaCache?.has?.(canon)) {
+                const entry = groupMetaCache.get(canon);
+                if (entry?.meta) entry.meta.ephemeralDuration = dur;
+            }
+            emitEvent('chats', { jid: canon, action: 'disappearing', disappearingDuration: dur });
+            res.json({ ok: true, jid: canon, disappearingDuration: dur });
         } catch (e) {
             res.status(500).json({ ok: false, error: e?.message || String(e) });
         }
@@ -10529,8 +10627,10 @@ function attachChatUI(app, deps) {
             }
             let payload;
             let outgoingLinkPreview = null;
+            let outgoingViewOnceKind = null;
             if (media && typeof media === 'object') {
-                const { mime, data, fileName, kind, asDocument } = media;
+                const { mime, data, fileName, kind, asDocument, viewOnce } = media;
+                const wantViewOnce = viewOnce === true && !String(jid).endsWith('@newsletter');
                 if (typeof mime !== 'string' || typeof data !== 'string') {
                     return res.status(400).json({ ok: false, error: 'invalid media' });
                 }
@@ -10559,9 +10659,11 @@ function attachChatUI(app, deps) {
                 } else if (kind === 'audio') {
                     payload = { audio: buf, mimetype: mime || 'audio/mpeg', ptt: false };
                 } else if (mime.startsWith('image/')) {
-                    payload = { image: buf, ...(caption ? { caption } : {}) };
+                    payload = { image: buf, ...(caption ? { caption } : {}), ...(wantViewOnce ? { viewOnce: true } : {}) };
+                    if (wantViewOnce) outgoingViewOnceKind = 'image';
                 } else if (mime.startsWith('video/')) {
-                    payload = { video: buf, ...(caption ? { caption } : {}) };
+                    payload = { video: buf, ...(caption ? { caption } : {}), ...(wantViewOnce ? { viewOnce: true } : {}) };
+                    if (wantViewOnce) outgoingViewOnceKind = 'video';
                 } else if (mime.startsWith('audio/')) {
                     payload = { audio: buf, mimetype: mime };
                 } else {
@@ -10612,6 +10714,11 @@ function attachChatUI(app, deps) {
             const sent = await sock.sendMessage(jid, payload, quoted ? { quoted } : undefined);
             if (outgoingLinkPreview && sent?.key?.id) {
                 chatStore.setMsgMeta(canonicalChat(jid), String(sent.key.id), { linkPreview: outgoingLinkPreview });
+            }
+            if (outgoingViewOnceKind && sent?.key?.id) {
+                chatStore.setMsgMeta(canonicalChat(jid), String(sent.key.id), {
+                    viewOnce: { kind: outgoingViewOnceKind, opened: false, canView: false },
+                });
             }
             // Keep our own outgoing message in the recent store + search index (under PN + LID aliases
             // so Baileys getMessage() always finds it if the recipient sends a <receipt type="retry">).

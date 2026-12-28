@@ -231,6 +231,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         'ALTER TABLE webchat_flags ADD COLUMN business INTEGER NOT NULL DEFAULT 0',
         'ALTER TABLE webchat_flags ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0',
         'ALTER TABLE webchat_flags ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE webchat_flags ADD COLUMN disappearing_sec INTEGER NOT NULL DEFAULT 0',
         "ALTER TABLE webchat_pinned_msgs ADD COLUMN sender TEXT NOT NULL DEFAULT ''",
         'ALTER TABLE webchat_channels ADD COLUMN created_ts INTEGER NOT NULL DEFAULT 0',
         'ALTER TABLE webchat_calls ADD COLUMN duration_secs INTEGER NOT NULL DEFAULT 0',
@@ -1328,6 +1329,19 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             return db.prepare(`SELECT chat_jid FROM webchat_flags WHERE ${column} = 1`).all().map((r) => r.chat_jid);
         } catch (_) { return []; }
     }
+    function setDisappearing(chatJid, sec) {
+        try {
+            const dur = Math.max(0, Math.round(Number(sec) || 0));
+            db.prepare(`INSERT INTO webchat_flags (chat_jid, disappearing_sec) VALUES (?, ?)
+                ON CONFLICT(chat_jid) DO UPDATE SET disappearing_sec = excluded.disappearing_sec`)
+                .run(String(chatJid), dur);
+        } catch (_) {}
+    }
+    function getDisappearing(chatJid) {
+        try {
+            return Number(db.prepare('SELECT disappearing_sec AS v FROM webchat_flags WHERE chat_jid = ?').get(String(chatJid))?.v) || 0;
+        } catch (_) { return 0; }
+    }
 
     // Call history. A final outcome overrides an earlier "ringing"; otherwise the first write wins.
     // Never downgrade an already-answered call to missed/ended, and upgrade LID -> PN chat_jid when learned.
@@ -2226,6 +2240,9 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         getFlag,
         clearFlagAll,
         listFlagged,
+        setDisappearing,
+        getDisappearing,
+        dbPath,
         setMemberLabel,
         getMemberLabels,
         setPinnedMsg,

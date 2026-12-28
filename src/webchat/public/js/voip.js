@@ -233,6 +233,7 @@ function connectWs() {
   ws.onopen = () => {
     wsReady = true;
     wsRetryMs = 1000;
+    syncReconnectBanner();
     wsSendJson({
       type: 'hello',
       browserRelay: typeof RTCPeerConnection === 'function',
@@ -255,6 +256,7 @@ function connectWs() {
 
   ws.onclose = () => {
     wsReady = false;
+    syncReconnectBanner();
     clearInterval(wsPingTimer);
     for (const [rid] of browserRelays) closeBrowserRelay(rid, false);
     for (const [id, p] of pendingReqs) {
@@ -570,7 +572,30 @@ function renderMicSelectors() {
 
 /* ── WebCodecs H.264 Video Send & Receive ───────────────────────────────── */
 let forceNextKey = false;
+let camFacing = 'user';
+let videoExpanded = false;
 function forceCameraKeyframe() { forceNextKey = true; }
+
+function syncReconnectBanner() {
+  const el = $('voip-reconnecting');
+  if (!el) return;
+  el.hidden = !(voipState.active && !wsReady);
+}
+
+function setVideoExpanded(on) {
+  videoExpanded = Boolean(on);
+  const dock = $('voip-active-dock');
+  const btn = $('voip-act-expand');
+  if (dock) {
+    dock.classList.toggle('expanded', videoExpanded);
+    if (!videoExpanded) dock.classList.remove('controls-hidden');
+  }
+  if (btn) {
+    btn.innerHTML = iconHtml(videoExpanded ? 'minimize' : 'expand');
+    btn.title = videoExpanded ? 'Exit full screen' : 'Full screen video';
+    btn.setAttribute('aria-label', videoExpanded ? 'Exit full screen' : 'Full screen video');
+  }
+}
 
 function sendCameraAu(bytes) {
   if (!wsReady || !ws || ws.readyState !== WebSocket.OPEN) return;
@@ -581,19 +606,33 @@ function sendCameraAu(bytes) {
   try { ws.send(frame); } catch (_) {}
 }
 
-async function startCameraCapture() {
+async function startCameraCapture(facingOverride = null) {
+  if (facingOverride) camFacing = facingOverride;
   if (camStream) return true;
   if (!navigator.mediaDevices?.getUserMedia) {
     toast('Camera requires HTTPS');
     return false;
   }
-  camStream = await navigator.mediaDevices.getUserMedia({
-    video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 20 } },
-    audio: false,
-  });
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: camFacing },
+        width: { ideal: 640 },
+        height: { ideal: 480 },
+        frameRate: { ideal: 15, max: 20 },
+      },
+      audio: false,
+    });
+  } catch (_) {
+    camStream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 20 } },
+      audio: false,
+    });
+  }
   const localVid = $('voip-local-video');
   if (localVid) {
     localVid.srcObject = camStream;
+    localVid.classList.toggle('is-back-cam', camFacing === 'environment');
     localVid.hidden = false;
     localVid.play().catch(() => {});
   }
@@ -856,7 +895,9 @@ function renderActiveDock() {
   const act = voipState.active;
   if (!act) {
     dock.hidden = true;
-    dock.classList.remove('has-video');
+    dock.classList.remove('has-video', 'expanded', 'controls-hidden');
+    videoExpanded = false;
+    syncReconnectBanner();
     clearInterval(activeTimer);
     activeTimer = null;
     stopMicCapture();
@@ -867,8 +908,10 @@ function renderActiveDock() {
   }
 
   dock.hidden = false;
+  syncReconnectBanner();
   const showVideoStage = Boolean(act.isVideo || act.videoEnabled || act.peerVideo === 'enabled' || act.peerVideo === 'running');
   dock.classList.toggle('has-video', showVideoStage);
+  if (!showVideoStage && videoExpanded) setVideoExpanded(false);
   const videoStage = $('voip-video-stage');
   if (videoStage) videoStage.hidden = !showVideoStage;
 
@@ -895,6 +938,10 @@ function renderActiveDock() {
     camBtn.classList.toggle('is-active', Boolean(act.videoEnabled));
     camBtn.setAttribute('aria-pressed', act.videoEnabled ? 'true' : 'false');
     camBtn.title = act.videoEnabled ? 'Turn camera off' : 'Turn camera on';
+  }
+  const flipBtn = $('voip-act-flip');
+  if (flipBtn) {
+    flipBtn.hidden = !act.videoEnabled;
   }
 
   clearInterval(activeTimer);
@@ -1079,6 +1126,23 @@ async function toggleCamera() {
   }
 }
 
+async function flipCamera() {
+  const act = voipState.active;
+  if (!act || !act.videoEnabled) return;
+  const nextFacing = camFacing === 'user' ? 'environment' : 'user';
+  stopCameraCapture();
+  try {
+    await startCameraCapture(nextFacing);
+    forceCameraKeyframe();
+    toast(nextFacing === 'environment' ? 'Switched to back camera' : 'Switched to front camera');
+  } catch (err) {
+    // Fallback back to previous camera if device has only one camera
+    camFacing = nextFacing === 'user' ? 'environment' : 'user';
+    try { await startCameraCapture(camFacing); } catch (_) {}
+    toast('Could not switch camera on this device');
+  }
+}
+
 async function acceptVideoUpgrade() {
   const act = voipState.active;
   const banner = $('voip-video-upgrade');
@@ -1114,6 +1178,18 @@ export function initVoip(opts = {}) {
   // Active call dock controls
   $('voip-act-mute')?.addEventListener('click', () => toggleMute());
   $('voip-act-cam')?.addEventListener('click', () => toggleCamera());
+  $('voip-act-flip')?.addEventListener('click', () => flipCamera());
+  $('voip-act-expand')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    setVideoExpanded(!videoExpanded);
+  });
+  $('voip-video-stage')?.addEventListener('click', () => {
+    if (!videoExpanded) return;
+    $('voip-active-dock')?.classList.toggle('controls-hidden');
+  });
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && videoExpanded) setVideoExpanded(false);
+  });
   $('voip-act-hangup')?.addEventListener('click', () => hangupActiveCall());
   $('voip-act-mic')?.addEventListener('change', (ev) => switchMicDevice(ev.target.value));
   $('voip-act-peer')?.addEventListener('click', () => {

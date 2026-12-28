@@ -317,6 +317,8 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             store,
             chatStore,
             jidMap,
+            sessionDir: paths.sessionDir,
+            dataDir: config.dataDir,
             trustTenantAuth: true,
             skipStatic: true,
             mediaCacheMaxBytes: config.mediaCacheBytesPerUser,

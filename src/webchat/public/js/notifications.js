@@ -4,6 +4,7 @@
 // - Respects per-category toggles (Messages, Groups, Status, Calls), reactions, tones, previews, muted/archived/hidden chats
 
 import { state, getNotifPrefs } from './state.js';
+import { api, postJson } from './api.js';
 import { parseMediaPreview } from './format.js';
 import { createAvatar, getNotifIconUrl } from './dom.js';
 import { iconHtml } from './icons.js';
@@ -372,6 +373,7 @@ async function ensureServiceWorker() {
 
 export function initNotifications(cbs = {}) {
   callbacks = { ...callbacks, ...cbs };
+  initPwaInstall();
   const onGesture = () => {
     unlockAudio();
     if (audioUnlocked && audioCtx && audioCtx.state === 'running') {
@@ -384,7 +386,11 @@ export function initNotifications(cbs = {}) {
   window.addEventListener('keydown', onGesture, { capture: true, passive: true });
   window.addEventListener('touchstart', onGesture, { capture: true, passive: true });
 
-  ensureServiceWorker().catch(() => {});
+  ensureServiceWorker().then(({ reg }) => {
+    if (reg && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      syncPushSubscription({ silent: true }).catch(() => {});
+    }
+  }).catch(() => {});
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('message', (ev) => {
       const msg = ev?.data;
@@ -392,6 +398,147 @@ export function initNotifications(cbs = {}) {
       if (msg.tab) callbacks.onSwitchTab(msg.tab);
       if (msg.jid) callbacks.onOpenChat(msg.jid, msg.name || '', !!msg.isGroup);
     });
+  }
+}
+
+/* ── True Background Web Push Subscription (RFC 8291/8292 VAPID) ────────── */
+let pushEndpointCache = '';
+let pushSubscribed = false;
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = atob(base64);
+  const out = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; i++) out[i] = rawData.charCodeAt(i);
+  return out;
+}
+
+export function isPushSupported() {
+  return typeof window !== 'undefined'
+    && 'serviceWorker' in navigator
+    && 'PushManager' in window
+    && typeof Notification !== 'undefined';
+}
+
+export function isPushActive() {
+  return pushSubscribed && Boolean(pushEndpointCache);
+}
+
+export async function syncPushSubscription({ askPermission = false, silent = false } = {}) {
+  if (!isPushSupported()) return { ok: false, reason: 'unsupported' };
+  let perm = Notification.permission;
+  if (perm === 'default' && askPermission) {
+    try { perm = await Notification.requestPermission(); } catch (_) {}
+  }
+  if (perm !== 'granted') return { ok: false, reason: perm };
+
+  const { reg, error } = await ensureServiceWorker();
+  if (!reg || !reg.pushManager) return { ok: false, reason: 'no_sw', error: error || 'PushManager unavailable' };
+
+  try {
+    const keyRes = await api('/api/push/vapid-public-key');
+    if (!keyRes?.ok || !keyRes.publicKey) {
+      return { ok: false, reason: 'no_key', error: 'Server VAPID key unavailable' };
+    }
+    const appKey = urlBase64ToUint8Array(keyRes.publicKey);
+    let sub = await reg.pushManager.getSubscription();
+    if (sub && sub.options?.applicationServerKey) {
+      const existing = new Uint8Array(sub.options.applicationServerKey);
+      const mismatch = existing.length !== appKey.length || existing.some((b, i) => b !== appKey[i]);
+      if (mismatch) {
+        try { await sub.unsubscribe(); } catch (_) {}
+        sub = null;
+      }
+    }
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: appKey,
+      });
+    }
+    const jsonSub = typeof sub.toJSON === 'function' ? sub.toJSON() : sub;
+    await postJson('/api/push/subscribe', {
+      subscription: jsonSub,
+      prefs: getNotifPrefs(),
+    });
+    pushEndpointCache = jsonSub?.endpoint || sub.endpoint || '';
+    pushSubscribed = Boolean(pushEndpointCache);
+    return { ok: true, endpoint: pushEndpointCache };
+  } catch (err) {
+    if (!silent) console.warn('[push] subscribe failed:', err?.message || err);
+    return { ok: false, reason: 'failed', error: err?.message || 'Could not enable background push' };
+  }
+}
+
+export async function syncPushPrefs() {
+  if (!pushEndpointCache) return;
+  try {
+    await postJson('/api/push/prefs', { endpoint: pushEndpointCache, prefs: getNotifPrefs() });
+  } catch (_) {}
+}
+
+export async function sendBackgroundPushTest() {
+  const sub = await syncPushSubscription({ askPermission: true });
+  if (!sub.ok) return sub;
+  try {
+    const r = await postJson('/api/push/test', {});
+    return { ok: Boolean(r?.ok), sent: r?.sent || 0, failed: r?.failed || 0 };
+  } catch (err) {
+    return { ok: false, reason: 'failed', error: err?.message || 'Background push test failed' };
+  }
+}
+
+/* ── 1-Tap PWA Install Prompt (beforeinstallprompt) ─────────────────────── */
+let deferredInstallPrompt = null;
+const pwaListeners = new Set();
+
+export function isPwaInstalled() {
+  if (typeof window === 'undefined') return false;
+  return window.matchMedia?.('(display-mode: standalone)').matches
+    || window.navigator?.standalone === true;
+}
+
+export function canInstallPwa() {
+  return Boolean(deferredInstallPrompt) && !isPwaInstalled();
+}
+
+export function onPwaInstallChange(fn) {
+  if (typeof fn === 'function') pwaListeners.add(fn);
+  return () => pwaListeners.delete(fn);
+}
+
+function notifyPwaListeners() {
+  for (const fn of pwaListeners) {
+    try { fn({ canInstall: canInstallPwa(), installed: isPwaInstalled() }); } catch (_) {}
+  }
+}
+
+export function initPwaInstall() {
+  if (typeof window === 'undefined' || window.__junePwaBound) return;
+  window.__junePwaBound = true;
+  window.addEventListener('beforeinstallprompt', (ev) => {
+    ev.preventDefault();
+    deferredInstallPrompt = ev;
+    notifyPwaListeners();
+  });
+  window.addEventListener('appinstalled', () => {
+    deferredInstallPrompt = null;
+    notifyPwaListeners();
+  });
+}
+
+export async function promptPwaInstall() {
+  if (!deferredInstallPrompt) return { ok: false, outcome: 'unavailable' };
+  const promptEv = deferredInstallPrompt;
+  deferredInstallPrompt = null;
+  notifyPwaListeners();
+  try {
+    await promptEv.prompt();
+    const choice = await promptEv.userChoice;
+    return { ok: choice?.outcome === 'accepted', outcome: choice?.outcome || 'dismissed' };
+  } catch (_) {
+    return { ok: false, outcome: 'error' };
   }
 }
 

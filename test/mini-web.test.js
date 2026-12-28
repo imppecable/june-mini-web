@@ -5628,6 +5628,327 @@ test('26) WhatsApp Web Live VoIP Calling (/ws/call, accept/hangup duration, Answ
     }
 });
 
+test('27. Web Push engine: RFC 8291 aes128gcm round-trip, RFC 8292 VAPID ES256 verification, and /api/push/* routes', async () => {
+    const crypto = require('crypto');
+    const http = require('http');
+    const webPush = require('../src/webchat/webPush');
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-push-test-'));
+    const sessionDir = path.join(dataDir, 'sessions', '2348099988877');
+    fs.mkdirSync(sessionDir, { recursive: true });
+
+    try {
+        // 1. VAPID keypair generation & persistence
+        const gen = webPush.generateVapidKeys();
+        assert.ok(gen.publicKey && gen.privateJwk, 'VAPID keys created');
+        const pubRaw = Buffer.from(gen.publicKey, 'base64url');
+        assert.equal(pubRaw.length, 65, 'Uncompressed P-256 public key is 65 bytes');
+        assert.equal(pubRaw[0], 0x04, 'Uncompressed point prefix 0x04');
+
+        // 2. RFC 8292 VAPID Authorization header ES256 verification with Node crypto
+        const privObj = crypto.createPrivateKey({ key: gen.privateJwk, format: 'jwk' });
+        const authHdr = webPush.buildVapidAuthHeader('https://fcm.googleapis.com/fcm/send/abc123', {
+            publicKey: gen.publicKey,
+            privateKeyObj: privObj,
+            subject: 'mailto:push@june.local',
+        });
+        assert.match(authHdr, /^vapid t=.+, k=.+$/);
+        const jwt = authHdr.slice('vapid t='.length, authHdr.indexOf(', k='));
+        const [hB64, pB64, sB64] = jwt.split('.');
+        assert.equal(jwt.split('.').length, 3, 'JWT has 3 parts');
+        const header = JSON.parse(Buffer.from(hB64, 'base64url').toString('utf8'));
+        const payload = JSON.parse(Buffer.from(pB64, 'base64url').toString('utf8'));
+        assert.equal(header.alg, 'ES256');
+        assert.equal(payload.aud, 'https://fcm.googleapis.com');
+        const verifyKey = crypto.createPublicKey({
+            key: {
+                kty: 'EC', crv: 'P-256',
+                x: pubRaw.subarray(1, 33).toString('base64url'),
+                y: pubRaw.subarray(33, 65).toString('base64url'),
+            },
+            format: 'jwk',
+        });
+        const sigOk = crypto.verify(
+            'sha256',
+            Buffer.from(`${hB64}.${pB64}`),
+            { key: verifyKey, dsaEncoding: 'ieee-p1363' },
+            Buffer.from(sB64, 'base64url')
+        );
+        assert.equal(sigOk, true, 'RFC 8292 VAPID JWT verifies with P-256 public key');
+
+        // 3. RFC 8291 aes128gcm full encrypt -> decrypt round-trip (browser PushManager simulation)
+        const uaEcdh = crypto.createECDH('prime256v1');
+        uaEcdh.generateKeys();
+        const uaPub = uaEcdh.getPublicKey();
+        const authSecret = crypto.randomBytes(16);
+        const plaintext = JSON.stringify({ title: 'JuneX', body: 'Hello from background push!', tag: 'msg:1', jid: '2348011122233@s.whatsapp.net' });
+        const encrypted = webPush.encryptWebPushPayload(
+            plaintext,
+            uaPub.toString('base64url'),
+            authSecret.toString('base64url')
+        );
+        // Parse RFC 8188/8291 header: salt(16) || rs(4) || idlen(1=65) || asPub(65) || ciphertext || tag(16)
+        const salt = encrypted.subarray(0, 16);
+        const rs = encrypted.readUInt32BE(16);
+        const idLen = encrypted[20];
+        assert.equal(rs, 4096);
+        assert.equal(idLen, 65);
+        const asPub = encrypted.subarray(21, 21 + idLen);
+        const bodyAndTag = encrypted.subarray(21 + idLen);
+        const sharedSecret = uaEcdh.computeSecret(asPub);
+        const hkdf = (s, ikm, info, len) => Buffer.from(crypto.hkdfSync('sha256', ikm, s, info, len));
+        const keyInfo = Buffer.concat([Buffer.from('WebPush: info\0', 'utf8'), uaPub, asPub]);
+        const ikm = hkdf(authSecret, sharedSecret, keyInfo, 32);
+        const cek = hkdf(salt, ikm, Buffer.from('Content-Encoding: aes128gcm\0', 'utf8'), 16);
+        const nonce = hkdf(salt, ikm, Buffer.from('Content-Encoding: nonce\0', 'utf8'), 12);
+        const decipher = crypto.createDecipheriv('aes-128-gcm', cek, nonce);
+        decipher.setAuthTag(bodyAndTag.subarray(bodyAndTag.length - 16));
+        const padded = Buffer.concat([decipher.update(bodyAndTag.subarray(0, bodyAndTag.length - 16)), decipher.final()]);
+        assert.equal(padded[padded.length - 1], 0x02, 'RFC 8291 final-record delimiter 0x02 present');
+        const decrypted = padded.subarray(0, padded.length - 1).toString('utf8');
+        assert.equal(decrypted, plaintext, 'RFC 8291 aes128gcm decrypts back to exact UTF-8 JSON payload');
+
+        // 4. Live HTTP push endpoint round-trip, preference filtering & 410 pruning
+        let receivedPush = null;
+        let nextStatus = 201;
+        const mockPushServer = http.createServer((req, res) => {
+            const chunks = [];
+            req.on('data', (c) => chunks.push(c));
+            req.on('end', () => {
+                receivedPush = { headers: req.headers, body: Buffer.concat(chunks) };
+                res.writeHead(nextStatus);
+                res.end();
+            });
+        });
+        await new Promise((r) => mockPushServer.listen(0, '127.0.0.1', r));
+        const pushPort = mockPushServer.address().port;
+        const vapidPath = path.join(dataDir, 'vapid-keys.json');
+        let pushMgr;
+        try {
+            pushMgr = webPush.createWebPushManager({ storeDir: sessionDir, vapidPath });
+            const pushMgr2 = webPush.createWebPushManager({ storeDir: sessionDir, vapidPath });
+            assert.equal(pushMgr2.publicKey, pushMgr.publicKey, 'Persisted VAPID public key reused across restarts');
+
+            const fakeEndpoint = `http://127.0.0.1:${pushPort}/push/dev1`;
+            const subCount = pushMgr.subscribe(
+                {
+                    endpoint: fakeEndpoint,
+                    keys: { p256dh: uaPub.toString('base64url'), auth: authSecret.toString('base64url') },
+                },
+                { messages: true, calls: true, status: false }
+            );
+            assert.equal(subCount, 1);
+
+            const sent = await pushMgr.sendNotification('message', {
+                jid: 'alice@s.whatsapp.net',
+                name: 'Alice',
+                preview: 'Push test',
+            });
+            assert.equal(sent.sent, 1);
+            assert.ok(receivedPush, 'Mock push server received encrypted payload');
+            assert.equal(receivedPush.headers['content-encoding'], 'aes128gcm');
+            assert.match(receivedPush.headers['authorization'] || '', /^vapid t=.+, k=.+$/);
+
+            // Verify preference suppression (status: false skips delivery)
+            receivedPush = null;
+            const skipped = await pushMgr.sendNotification('updates', {
+                sender: 'alice@s.whatsapp.net',
+                name: 'Alice',
+                preview: 'Skipped',
+            });
+            assert.equal(skipped.sent, 0);
+            assert.equal(receivedPush, null);
+
+            // Verify 410 Gone automatically prunes expired subscription
+            nextStatus = 410;
+            const gone = await pushMgr.sendNotification('calls', {
+                incoming: true,
+                jid: 'alice@s.whatsapp.net',
+                name: 'Alice',
+                isVideo: true,
+            });
+            assert.equal(gone.failed, 1);
+            assert.equal(pushMgr.count(), 0, 'Expired 410 subscription automatically pruned');
+        } finally {
+            await new Promise((r) => mockPushServer.close(r));
+        }
+
+        // 5. End-to-end /api/push/* HTTP routes on a real June server
+        const mock = createMockSocketFactory();
+        const srv = await startServer({
+            port: 0,
+            host: '127.0.0.1',
+            dataDir,
+            socketFactory: mock.factory,
+            bootSaved: false,
+            silent: true,
+        });
+        const base = `http://127.0.0.1:${srv.port}`;
+        try {
+            const phone = '2348099988877';
+            const pair = await reqJson(base, '/api/hub/pair', {
+                method: 'POST',
+                body: { phone, password: 'push-test-pass' },
+            });
+            assert.equal(pair.status, 200);
+            const cookie = pair.cookie;
+            const sock = mock.sockets.get(phone);
+            sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Push Tester' };
+            sock.authState.creds.registered = true;
+            sock.ev.emit('connection.update', { connection: 'open' });
+            await new Promise((r) => setTimeout(r, 80));
+
+            const keyRes = await reqJson(base, '/api/push/vapid-public-key', { cookie });
+            assert.equal(keyRes.status, 200);
+            assert.equal(keyRes.json.ok, true);
+            assert.equal(keyRes.json.publicKey, pushMgr.publicKey);
+
+            const endpoint = 'https://fcm.googleapis.com/fcm/send/e2e-test-device-1';
+            const subRes = await reqJson(base, '/api/push/subscribe', {
+                method: 'POST',
+                cookie,
+                body: {
+                    subscription: {
+                        endpoint,
+                        keys: { p256dh: uaPub.toString('base64url'), auth: authSecret.toString('base64url') },
+                    },
+                    prefs: { messages: true, calls: true, status: true },
+                },
+            });
+            assert.equal(subRes.status, 200);
+            assert.equal(subRes.json.count, 1);
+
+            const prefRes = await reqJson(base, '/api/push/prefs', {
+                method: 'POST',
+                cookie,
+                body: { endpoint, prefs: { messages: true, calls: true, status: false } },
+            });
+            assert.equal(prefRes.status, 200);
+            assert.equal(prefRes.json.ok, true);
+
+            const unsubRes = await reqJson(base, '/api/push/unsubscribe', {
+                method: 'POST',
+                cookie,
+                body: { endpoint },
+            });
+            assert.equal(unsubRes.status, 200);
+            assert.equal(unsubRes.json.count, 0);
+        } finally {
+            await srv.stop().catch(() => {});
+        }
+    } finally {
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+test('28. Mobile Chat Parity (#2/#3/#4): View-Once send, Disappearing timer API, Mobile VoIP & Festive assets', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mobile-test-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        socketFactory: mock.factory,
+        bootSaved: false,
+        silent: true,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+    const phone = '2348088877766';
+    const PEER = '2348012345678@s.whatsapp.net';
+
+    try {
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'mobile-test-pass' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock, 'Tenant socket online');
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Mobile Tester' };
+        sock.authState.creds.registered = true;
+        sock.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 80));
+
+        const sentPayloads = [];
+        sock.sendMessage = async (jid, content, opts) => {
+            sentPayloads.push({ jid, content, opts });
+            return {
+                key: { id: `SENT_${sentPayloads.length}`, remoteJid: jid, fromMe: true },
+                messageTimestamp: Math.floor(Date.now() / 1000),
+            };
+        };
+
+        // 1. Send View-Once photo via POST /api/send with media.viewOnce = true
+        const tinyPngB64 = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString('base64');
+        const voRes = await reqJson(base, '/api/send', {
+            method: 'POST',
+            cookie,
+            body: {
+                jid: PEER,
+                text: 'Secret snap',
+                media: { mime: 'image/png', data: tinyPngB64, fileName: 'snap.png', viewOnce: true },
+            },
+        });
+        assert.equal(voRes.status, 200);
+        assert.equal(sentPayloads.length, 1);
+        assert.equal(sentPayloads[0].content.viewOnce, true, 'Baileys sendMessage receives viewOnce: true');
+        assert.ok(Buffer.isBuffer(sentPayloads[0].content.image), 'Image buffer attached');
+
+        // 2. Per-chat Disappearing messages timer via POST /api/chat/disappearing + reflected in /api/chat/info
+        const disRes = await reqJson(base, '/api/chat/disappearing', {
+            method: 'POST',
+            cookie,
+            body: { jid: PEER, durationSec: 604800 },
+        });
+        assert.equal(disRes.status, 200);
+        assert.equal(disRes.json.disappearingDuration, 604800);
+        assert.equal(sentPayloads[1].content.disappearingMessagesInChat, 604800, 'Sends disappearingMessagesInChat: 604800');
+
+        const infoRes = await reqJson(base, `/api/chat/info?jid=${encodeURIComponent(PEER)}`, { cookie });
+        assert.equal(infoRes.status, 200);
+        assert.equal(infoRes.json.disappearingDuration, 604800, '/api/chat/info returns persisted disappearingDuration');
+
+        // Reject invalid duration
+        const badRes = await reqJson(base, '/api/chat/disappearing', {
+            method: 'POST',
+            cookie,
+            body: { jid: PEER, durationSec: 12345 },
+        });
+        assert.equal(badRes.status, 400);
+
+        // Turn off disappearing messages
+        const offRes = await reqJson(base, '/api/chat/disappearing', {
+            method: 'POST',
+            cookie,
+            body: { jid: PEER, durationSec: 0 },
+        });
+        assert.equal(offRes.status, 200);
+        assert.equal(offRes.json.disappearingDuration, 0);
+        assert.equal(sentPayloads[2].content.disappearingMessagesInChat, false, 'Turning off sends false');
+
+        // 3. Frontend asset hooks verification (SW push, VoIP flip/expand/reconnect, View-Once, Disappearing, Festive)
+        const pubDir = path.join(__dirname, '..', 'src', 'webchat', 'public');
+        const sw = fs.readFileSync(path.join(pubDir, 'sw.js'), 'utf8');
+        const html = fs.readFileSync(path.join(pubDir, 'index.html'), 'utf8');
+        const css = fs.readFileSync(path.join(pubDir, 'css', 'components.css'), 'utf8');
+        assert.match(sw, /addEventListener\('push'/, 'sw.js registers background push listener');
+        assert.match(sw, /'openJid'/, 'sw.js deep-links cold-start notification taps');
+        assert.match(html, /id="pwa-install-banner"/, '1-tap PWA install banner present');
+        assert.match(html, /id="cap-view-once"/, 'View-Once media toggle present');
+        assert.match(html, /id="disappearing-modal"/, 'Disappearing messages picker modal present');
+        assert.match(html, /id="voip-act-flip"/, 'Mobile camera flip button present');
+        assert.match(html, /id="voip-act-expand"/, 'Full-screen video expand button present');
+        assert.match(html, /id="voip-reconnecting"/, 'VoIP live reconnecting banner present');
+        assert.match(css, /\[data-wallpaper="festive_pine"\]/, 'Festive Pine wallpaper CSS present');
+        assert.match(css, /\[data-wallpaper="winter_frost"\]/, 'Winter Frost wallpaper CSS present');
+        assert.match(css, /\[data-festive="1"\]/, 'Opt-in Festive Mode CSS present');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+
 
 
 

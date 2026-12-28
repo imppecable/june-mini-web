@@ -66,6 +66,17 @@ async function toggleFavorite(jid, nextFav) {
   }
 }
 
+export function openDisappearingModal(jid, currentSec = 0) {
+  const modal = $('disappearing-modal');
+  if (!modal) return;
+  modal.dataset.jid = jid || state.currentJid || '';
+  const cur = String(Number(currentSec) || 0);
+  const match = modal.querySelector(`input[name="disappearing-dur"][value="${cur}"]`)
+    || modal.querySelector('input[name="disappearing-dur"][value="0"]');
+  if (match) match.checked = true;
+  modal.hidden = false;
+}
+
 export function openMuteModal(jid) {
   const modal = $('mute-modal');
   if (!modal) return;
@@ -782,11 +793,15 @@ function renderInfoBody() {
     chevron: true,
     onClick: () => (d.muted ? unmuteChat(d.jid) : openMuteModal(d.jid)),
   }));
-  setSec.appendChild(makeInfoRow({
-    icon: 'timer',
-    label: 'Disappearing messages',
-    sub: formatDisappearing(d.disappearingDuration),
-  }));
+  if (!d.isChannel) {
+    setSec.appendChild(makeInfoRow({
+      icon: 'timer',
+      label: 'Disappearing messages',
+      sub: formatDisappearing(d.disappearingDuration),
+      chevron: true,
+      onClick: () => openDisappearingModal(d.jid, d.disappearingDuration),
+    }));
+  }
   setSec.appendChild(makeInfoRow({
     icon: 'lock',
     label: 'Encryption',
@@ -1061,12 +1076,32 @@ export function initChatInfo(cbs = {}) {
       if (target) target.hidden = true;
     });
   });
-  for (const id of ['mute-modal', 'add-member-modal']) {
+  for (const id of ['mute-modal', 'disappearing-modal', 'add-member-modal']) {
     const m = $(id);
     m?.addEventListener('click', (e) => {
       if (e.target === m) m.hidden = true;
     });
   }
+
+  $('disappearing-confirm')?.addEventListener('click', async () => {
+    const modal = $('disappearing-modal');
+    const jid = modal?.dataset.jid || state.currentJid;
+    const picked = modal?.querySelector('input[name="disappearing-dur"]:checked');
+    const durationSec = Number(picked?.value || 0);
+    if (modal) modal.hidden = true;
+    if (!jid) return;
+    try {
+      const res = await postJson('/api/chat/disappearing', { jid, durationSec });
+      if (state.infoData && state.infoData.jid === jid) {
+        state.infoData.disappearingDuration = res.disappearingDuration ?? durationSec;
+      }
+      toast(durationSec > 0 ? `Disappearing messages set to ${formatDisappearing(durationSec)}` : 'Disappearing messages turned off');
+      callbacks.onChatsChanged?.();
+      if (state.infoOpen && state.infoData?.jid === jid && !subView) renderInfoBody();
+    } catch (err) {
+      toast(err?.message || 'Could not update disappearing messages');
+    }
+  });
 
   $('mute-confirm')?.addEventListener('click', async () => {
     const modal = $('mute-modal');

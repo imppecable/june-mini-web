@@ -88,6 +88,15 @@
         </div>
       </div>
 
+      <div id="pwa-install-banner" class="pwa-install-banner" hidden>
+        <div class="pwa-install-info">
+          <span class="pwa-install-title">Install June Chat</span>
+          <span class="pwa-install-sub">Full-screen app &amp; faster banner alerts</span>
+        </div>
+        <button id="pwa-install-btn" class="pwa-install-btn" type="button">Install</button>
+        <button id="pwa-install-dismiss" class="icon-btn sm" type="button" aria-label="Dismiss" data-icon="close"></button>
+      </div>
+
       <div id="chats-scroll" class="pane-scroll">
         <div class="filter-chips" id="filter-chips" role="tablist" aria-label="Chat filters">
           <button class="chip active" type="button" data-filter="all" role="tab" aria-selected="true">All</button>
@@ -506,6 +515,27 @@
   </div>
 </div>
 
+<!-- Disappearing Messages Modal -->
+<div id="disappearing-modal" class="modal" hidden>
+  <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-labelledby="disappearing-modal-title">
+    <header class="modal-head">
+      <h3 id="disappearing-modal-title">Disappearing messages</h3>
+      <button class="icon-btn sm" data-close-modal="disappearing-modal" type="button" aria-label="Close" data-icon="close"></button>
+    </header>
+    <div class="modal-body mute-options">
+      <p class="field-hint">New messages sent in this chat will automatically disappear after the selected duration.</p>
+      <label class="mute-opt"><input type="radio" name="disappearing-dur" value="86400"> <span>24 hours</span></label>
+      <label class="mute-opt"><input type="radio" name="disappearing-dur" value="604800"> <span>7 days</span></label>
+      <label class="mute-opt"><input type="radio" name="disappearing-dur" value="7776000"> <span>90 days</span></label>
+      <label class="mute-opt"><input type="radio" name="disappearing-dur" value="0" checked> <span>Off</span></label>
+    </div>
+    <footer class="modal-actions">
+      <button class="btn-secondary" data-close-modal="disappearing-modal" type="button">Cancel</button>
+      <button id="disappearing-confirm" class="btn-primary" type="button">Apply</button>
+    </footer>
+  </div>
+</div>
+
 <!-- Add Member Modal -->
 <div id="add-member-modal" class="modal" hidden>
   <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="add-member-title">
@@ -714,6 +744,7 @@
   <div class="cap-media" id="cap-media"></div>
   <div class="cap-caption-row">
     <input id="cap-caption" placeholder="Add a caption…" maxlength="300" autocomplete="off">
+    <button id="cap-view-once" class="cap-vo-btn" type="button" title="View once" aria-label="View once" aria-pressed="false" hidden data-icon="viewOnce"></button>
     <button id="cap-send" class="send-circle" type="button" aria-label="Send" data-icon="send"></button>
   </div>
 </div>
@@ -1057,12 +1088,17 @@
   </div>
 </aside>
 
-<!-- Active Live Call Dock + Video Overlay -->
+<!-- Active Live Call Dock + Expandable Full-Screen Video Stage -->
 <aside id="voip-active-dock" class="voip-active-dock" role="region" aria-label="Active call" hidden>
   <div id="voip-video-stage" class="voip-video-stage" hidden>
     <canvas id="voip-remote-canvas" class="voip-remote-canvas" hidden></canvas>
     <div id="voip-video-placeholder" class="voip-video-placeholder">Waiting for video…</div>
     <video id="voip-local-video" class="voip-local-video" muted playsinline autoplay hidden></video>
+    <button id="voip-act-expand" class="voip-stage-btn" type="button" title="Full screen video" aria-label="Toggle full screen video" data-icon="expand"></button>
+  </div>
+  <div id="voip-reconnecting" class="voip-reconnecting" hidden>
+    <span class="voip-reconn-dot"></span>
+    <span>Reconnecting call…</span>
   </div>
   <div id="voip-video-upgrade" class="voip-video-upgrade" hidden>
     <span>Requesting to switch to video call</span>
@@ -1090,6 +1126,7 @@
   <div class="voip-act-controls">
     <button id="voip-act-mute" class="voip-ctrl-btn" type="button" title="Mute microphone" aria-label="Mute microphone" aria-pressed="false" data-icon="mic"></button>
     <button id="voip-act-cam" class="voip-ctrl-btn" type="button" title="Turn camera on" aria-label="Toggle camera" aria-pressed="false" data-icon="callVideo"></button>
+    <button id="voip-act-flip" class="voip-ctrl-btn" type="button" title="Flip camera" aria-label="Flip front and back camera" hidden data-icon="flipCamera"></button>
     <button id="voip-act-hangup" class="voip-ctrl-btn hangup" type="button" title="End call" aria-label="End call" data-icon="calls"></button>
   </div>
 </aside>

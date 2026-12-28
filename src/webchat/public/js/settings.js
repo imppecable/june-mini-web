@@ -9,6 +9,8 @@ import {
   setTheme,
   getWallpaper,
   setWallpaper,
+  getFestiveMode,
+  setFestiveMode,
   getEnterIsSend,
   setEnterIsSend,
   getNotifPrefs,
@@ -20,6 +22,15 @@ import {
   playTonePreview,
   playOutgoingSound,
   sendTestNotification,
+  isPushSupported,
+  isPushActive,
+  syncPushSubscription,
+  syncPushPrefs,
+  sendBackgroundPushTest,
+  canInstallPwa,
+  isPwaInstalled,
+  promptPwaInstall,
+  onPwaInstallChange,
 } from './notifications.js';
 
 const ABOUT_PRESETS = [
@@ -67,6 +78,8 @@ const WALLPAPER_OPTS = [
   { id: 'ocean', label: 'Deep Ocean', swatch: '#0b1e2d' },
   { id: 'emerald', label: 'Emerald', swatch: '#0a221c' },
   { id: 'plum', label: 'Midnight', swatch: '#1b1226' },
+  { id: 'festive_pine', label: 'Festive Pine ❄', swatch: 'linear-gradient(135deg, #072219, #0e3828 65%, #3a1920)' },
+  { id: 'winter_frost', label: 'Winter Frost ✦', swatch: 'linear-gradient(135deg, #0c1c2c, #173049 65%, #2b3847)' },
 ];
 
 const SECTION_TITLES = {
@@ -685,6 +698,22 @@ function renderChatsSection() {
   }
   sub.appendChild(wpGrid);
 
+  // Opt-in Christmas Festive Mode toggle (subtle holiday accents without cluttering messages)
+  const festRow = el('label', 'settings-control-row settings-toggle-row');
+  const festInfo = el('div', 'settings-control-info');
+  festInfo.appendChild(el('div', 'settings-control-title', 'Christmas festive mode'));
+  festInfo.appendChild(el('div', 'settings-control-sub', 'Subtle holiday gold & evergreen accents across June Chat.'));
+  const festInput = document.createElement('input');
+  festInput.type = 'checkbox';
+  festInput.className = 'settings-switch';
+  festInput.checked = getFestiveMode();
+  festInput.addEventListener('change', () => {
+    setFestiveMode(festInput.checked);
+    toast(festInput.checked ? 'Christmas festive mode enabled' : 'Festive mode turned off');
+  });
+  festRow.append(festInfo, festInput);
+  sub.appendChild(festRow);
+
   sub.appendChild(el('div', 'settings-section-label', 'Chat settings'));
 
   // Enter is send toggle
@@ -744,9 +773,10 @@ function renderNotificationsSection() {
       reqBtn.addEventListener('click', async () => {
         try {
           const res = await Notification.requestPermission();
+          if (res === 'granted') await syncPushSubscription({ silent: true });
           syncNotifBanner();
           renderNotificationsSection();
-          toast(res === 'granted' ? 'Notifications enabled' : 'Notification permission unchanged');
+          toast(res === 'granted' ? 'Notifications & Background Push enabled' : 'Notification permission unchanged');
         } catch (_) {}
       });
       permCard.appendChild(reqBtn);
@@ -791,6 +821,7 @@ function renderNotificationsSection() {
     input.checked = !!prefs[key];
     input.addEventListener('change', () => {
       setNotifPrefs({ [key]: input.checked });
+      syncPushPrefs();
       if (input.checked && onEnable) onEnable();
     });
     row.append(info, input);
@@ -832,6 +863,70 @@ function renderNotificationsSection() {
   });
   testRow.appendChild(sendBtn);
   sub.appendChild(testRow);
+
+  // True Background Web Push (works even when Chrome/browser is completely closed)
+  if (isPushSupported()) {
+    const pushRow = el('div', 'notif-test-row');
+    const pushInfo = el('div', 'notif-toggle-info');
+    pushInfo.appendChild(el('div', 'notif-toggle-title', 'Background Web Push'));
+    const pushSub = el(
+      'div',
+      'notif-toggle-sub',
+      isPushActive()
+        ? 'Active — delivers messages & calls even when Chrome is closed.'
+        : 'Receive alerts even when your browser tab is closed.'
+    );
+    pushInfo.appendChild(pushSub);
+    const pushBtn = el('button', 'notif-send-btn', isPushActive() ? 'Test Push' : 'Enable');
+    pushBtn.type = 'button';
+    pushBtn.addEventListener('click', async () => {
+      pushBtn.disabled = true;
+      try {
+        if (!isPushActive()) {
+          const subRes = await syncPushSubscription({ askPermission: true });
+          if (subRes.ok) {
+            toast('Background Web Push enabled!');
+            renderNotificationsSection();
+          } else {
+            toast(subRes.error || 'Allow notifications to enable Background Push');
+          }
+        } else {
+          const tRes = await sendBackgroundPushTest();
+          toast(tRes.ok ? 'Background push sent to this device!' : (tRes.error || 'Background push test failed'));
+        }
+      } finally {
+        pushBtn.disabled = false;
+      }
+    });
+    pushRow.append(pushInfo, pushBtn);
+    sub.appendChild(pushRow);
+  }
+
+  // 1-Tap PWA Home Screen Install card (gives full-screen app + dedicated Android notification channel)
+  if (!isPwaInstalled()) {
+    const pwaRow = el('div', 'notif-test-row');
+    const pwaInfo = el('div', 'notif-toggle-info');
+    pwaInfo.appendChild(el('div', 'notif-toggle-title', 'Install June Chat App'));
+    pwaInfo.appendChild(el(
+      'div',
+      'notif-toggle-sub',
+      canInstallPwa()
+        ? 'Add to Home Screen for full-screen mode & reliable banner alerts.'
+        : 'Open browser menu (⋮) → "Install app" / "Add to Home screen".'
+    ));
+    pwaRow.appendChild(pwaInfo);
+    if (canInstallPwa()) {
+      const instBtn = el('button', 'notif-send-btn', 'Install');
+      instBtn.type = 'button';
+      instBtn.addEventListener('click', async () => {
+        const res = await promptPwaInstall();
+        if (res.ok) toast('June Chat installed!');
+        renderNotificationsSection();
+      });
+      pwaRow.appendChild(instBtn);
+    }
+    sub.appendChild(pwaRow);
+  }
 
   // Dismissible "Not seeing a notification?" lightbulb tip box
   if (!prefs.tipDismissed) {
