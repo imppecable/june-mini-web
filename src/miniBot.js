@@ -428,6 +428,8 @@ function createMiniBot({ phone, config, authStore, store, getSock, getConnectedA
                 const botMem = process.memoryUsage().rss;
                 const sysUsed = totalMem - os.freemem();
 
+                const readmore = String.fromCharCode(8206).repeat(4001);
+
                 let out = `┏━━❐◈  ${config.brandName} ◈\n`;
                 out += `┃ *Prefix:* [ ${prefix} ]\n`;
                 out += `┃ *Owner:* ${ownerName}\n`;
@@ -438,7 +440,7 @@ function createMiniBot({ phone, config, authStore, store, getSock, getConnectedA
                 out += `┃ *Usage:* ${formatMemory(botMem)} of ${formatMemory(totalMem)}\n`;
                 out += `┃ *RAM:* ${progressBar(sysUsed, totalMem)}\n`;
                 out += `┃ *Commands:* ${COMMAND_CATALOG.length}\n`;
-                out += `┗❐\n\n`;
+                out += `┗❐\n${readmore}\n`;
 
                 for (const cat of CATEGORY_ORDER) {
                     const cmds = COMMAND_CATALOG.filter((c) => c.category === cat.key);

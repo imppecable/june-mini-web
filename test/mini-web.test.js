@@ -405,6 +405,7 @@ test('3. QR pairing promotion, Mini-Bot commands (.ping, .menu, .mode, .autostat
         assert.ok(sentTexts.some((t) => /𝑩𝒐𝒕 𝒊𝒔 𝒐𝒏𝒍𝒊𝒏𝒆\./.test(t) && /⏱️/.test(t)), '.alive uses June-X Ultra style in Bold Italic Serif');
         const menuSent = sock.sent.find((s) => String(s.content.caption || s.content.text || '').includes('┏━━❐◈'));
         assert.ok(menuSent && Buffer.isBuffer(menuSent.content.image) && menuSent.content.image.length > 10000, '.menu attaches the June Web banner image');
+        assert.ok(String(menuSent.content.caption || '').includes(`┗❐\n${String.fromCharCode(8206).repeat(4001)}\n`), '.menu inserts WhatsApp readmore right below the header box');
         assert.ok(/𝑮𝑬𝑵𝑬𝑹𝑨𝑳-𝑪𝑴𝑫/.test(menuSent.content.caption || '') && /┃◈𝒖𝒑𝒕𝒊𝒎𝒆/.test(menuSent.content.caption || ''), '.menu uses June-X Ultra header + includes uptime');
         assert.ok(plainTexts.some((t) => /Commands \(\d+\)/.test(t) && /\.uptime - /.test(t)), '.help lists all commands in June-X Ultra style');
         assert.ok(plainTexts.some((t) => /\*\.uptime\*/.test(t) && /Aliases:.*\.up/.test(t)), '.help up shows .uptime usage & aliases');
