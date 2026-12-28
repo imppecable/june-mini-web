@@ -59,6 +59,7 @@ const {
     isSystemNoticeText, normalizeStubNoticeText, forwardedNewsletterOf,
     memberLabelOf, statusMentionOf, groupInviteOf, callLogInfoOf,
     extractFirstLinkUrl, linkPreviewOf, questionInfoOf, formatMetaReactions,
+    normalizeReactionEmoji, pollCreationOf, pollDto,
     isForwardedMsg, isViewOnceMsg, viewOnceInfo, viewOnceLabel, toLongNumber,
 } = require('./webChatText');
 const { decryptEdit } = require('./msgSecret');
@@ -1186,8 +1187,19 @@ function attachChatUI(app, deps) {
         if (!prev) return next;
         if (!next) return prev;
         return {
+            ...next,
+            ...prev,
             status: pickBestStatus(prev.status, next.status),
             reactions: (Array.isArray(prev.reactions) && prev.reactions.length) ? prev.reactions : (next.reactions || []),
+            channelReactions: (Array.isArray(prev.channelReactions) && prev.channelReactions.length) ? prev.channelReactions : (next.channelReactions || undefined),
+            myChannelReaction: prev.myChannelReaction || next.myChannelReaction || undefined,
+            channelViews: Math.max(Number(prev.channelViews || 0), Number(next.channelViews || 0)) || undefined,
+            channelResponses: Math.max(Number(prev.channelResponses || 0), Number(next.channelResponses || 0)) || undefined,
+            channelForwards: Math.max(Number(prev.channelForwards || 0), Number(next.channelForwards || 0)) || undefined,
+            channelPollHashes: prev.channelPollHashes || next.channelPollHashes || undefined,
+            channelPollCounts: prev.channelPollCounts || next.channelPollCounts || undefined,
+            myChannelPollVote: prev.myChannelPollVote || next.myChannelPollVote || undefined,
+            serverId: prev.serverId || next.serverId || undefined,
             edited: !!(prev.edited || next.edited),
             deleted: !!(prev.deleted || next.deleted),
             quoted: prev.quoted || next.quoted || null,
@@ -1203,6 +1215,8 @@ function attachChatUI(app, deps) {
             memberLabel: prev.memberLabel || next.memberLabel || null,
             statusMention: prev.statusMention || next.statusMention || null,
             groupInvite: prev.groupInvite || next.groupInvite || null,
+            linkPreview: prev.linkPreview || next.linkPreview || null,
+            question: prev.question || next.question || null,
             starred: !!(prev.starred || next.starred),
         };
     }
@@ -2492,6 +2506,26 @@ function attachChatUI(app, deps) {
                             ts: r.senderTimestampMs || ts,
                             targetText: txt,
                         });
+                    }
+                }
+                // Sync embedded pollUpdates on historical WebMessageInfo rows (DM/group polls).
+                if (Array.isArray(m.pollUpdates) && m.pollUpdates.length && m.key.id) {
+                    const mId = String(m.key.id);
+                    const pMeta = chatStore.getMsgMeta(canon, mId);
+                    const pOpts = pMeta?.poll?.options || [];
+                    if (pOpts.length) {
+                        for (const pu of m.pollUpdates) {
+                            const selHashes = pu?.vote?.selectedOptions;
+                            if (!Array.isArray(selHashes)) continue;
+                            const voterKey = pu?.pollUpdateMessageKey;
+                            const voterRaw = voterKey?.fromMe
+                                ? myPnJid()
+                                : (voterKey?.participant || voterKey?.remoteJid || canon);
+                            if (!voterRaw) continue;
+                            const names = pollCrypto.namesFromHashes(selHashes, pOpts);
+                            const vTs = toLongNumber(pu?.senderTimestampMs) || ts || Date.now();
+                            applyVote(canon, mId, voterRaw, names, vTs);
+                        }
                     }
                 }
                 if (!txt) continue;
@@ -5412,11 +5446,14 @@ function attachChatUI(app, deps) {
     }
 
     function applyChannelReactionDelta(existingList, code, countOrDelta, { absolute = true, myEmoji = null } = {}) {
+        const normMine = normalizeReactionEmoji(myEmoji || '');
         const map = new Map();
         for (const r of (Array.isArray(existingList) ? existingList : [])) {
-            if (r && r.emoji && Number(r.count) > 0) map.set(String(r.emoji), Math.round(Number(r.count)));
+            const em = normalizeReactionEmoji(r?.emoji);
+            const cnt = Math.round(Number(r?.count) || 0);
+            if (em && cnt > 0) map.set(em, (map.get(em) || 0) + cnt);
         }
-        const emoji = String(code || '').trim();
+        const emoji = normalizeReactionEmoji(code);
         if (emoji) {
             const next = absolute
                 ? Math.max(0, Math.round(Number(countOrDelta) || 0))
@@ -5425,7 +5462,7 @@ function attachChatUI(app, deps) {
             else map.delete(emoji);
         }
         return Array.from(map.entries())
-            .map(([e, c]) => ({ emoji: e, count: c, ...(myEmoji && myEmoji === e ? { byMe: true } : {}) }))
+            .map(([e, c]) => ({ emoji: e, count: c, ...(normMine && normMine === e ? { byMe: true } : {}) }))
             .sort((a, b) => b.count - a.count || a.emoji.localeCompare(b.emoji));
     }
 
@@ -5592,20 +5629,78 @@ function attachChatUI(app, deps) {
         return best;
     }
 
+    function parseNewsletterForwards(node) {
+        let best = null;
+        const nodes = [
+            ...getBinaryNodeChildren(node, 'forwards_count'),
+            ...getBinaryNodeChildren(node, 'forwards'),
+        ];
+        for (const fn of nodes) {
+            const rawF = fn?.attrs?.count ?? (typeof fn?.content === 'string' ? fn.content : (Buffer.isBuffer(fn?.content) ? fn.content.toString('utf8') : null));
+            const n = Number(rawF);
+            if (Number.isFinite(n) && n >= 0 && (best === null || n > best)) best = Math.round(n);
+        }
+        return best;
+    }
+
+    // Channel polls carry server-tallied per-option counts as:
+    //   <votes><vote count="29">{32-byte SHA-256(optionName)}</vote>...</votes>
+    // Absent <votes> returns null (means unchanged, never zero).
+    function parseNewsletterPollVotes(node) {
+        const votesNode = getBinaryNodeChild(node, 'votes');
+        if (!votesNode) return null;
+        const out = {};
+        let found = 0;
+        for (const vn of getBinaryNodeChildren(votesNode, 'vote')) {
+            const cnt = Number(vn?.attrs?.count);
+            if (!Number.isFinite(cnt) || cnt < 0) continue;
+            let buf = null;
+            if (Buffer.isBuffer(vn?.content)) buf = vn.content;
+            else if (vn?.content instanceof Uint8Array) buf = Buffer.from(vn.content);
+            else if (typeof vn?.content === 'string' && vn.content.trim()) {
+                const s = vn.content.trim();
+                if (/^[0-9a-f]{64}$/i.test(s)) buf = Buffer.from(s, 'hex');
+                else {
+                    try {
+                        const b = Buffer.from(s, 'base64');
+                        if (b.length === 32) buf = b;
+                    } catch (_) {}
+                }
+            }
+            if (!buf || buf.length !== 32) continue;
+            out[buf.toString('hex')] = Math.round(cnt);
+            found++;
+        }
+        return found > 0 ? out : {};
+    }
+
+    function mapPollHashesToCounts(optionNames, hashCounts) {
+        if (!Array.isArray(optionNames) || !optionNames.length || !hashCounts || typeof hashCounts !== 'object') return null;
+        const out = {};
+        for (const opt of optionNames) {
+            const hex = pollCrypto.optionHash(opt).toString('hex');
+            if (Number.isFinite(Number(hashCounts[hex]))) {
+                out[opt] = Math.max(0, Math.round(Number(hashCounts[hex])));
+            }
+        }
+        return out;
+    }
+
     function parseNewsletterReactions(node) {
         const rxNode = getBinaryNodeChild(node, 'reactions');
         if (!rxNode) return null;
         const rxChildren = getBinaryNodeChildren(rxNode, 'reaction');
-        const list = [];
+        const merged = new Map();
         for (const rc of rxChildren) {
-            const code = String(rc?.attrs?.code || rc?.attrs?.emoji || '').trim();
+            const code = normalizeReactionEmoji(String(rc?.attrs?.code || rc?.attrs?.emoji || '').trim());
             const cnt = Number(rc?.attrs?.count || 0);
             if (code && Number.isFinite(cnt) && cnt > 0) {
-                list.push({ emoji: code, count: Math.round(cnt) });
+                merged.set(code, (merged.get(code) || 0) + Math.round(cnt));
             }
         }
-        list.sort((a, b) => b.count - a.count || a.emoji.localeCompare(b.emoji));
-        return list;
+        return Array.from(merged.entries())
+            .map(([emoji, count]) => ({ emoji, count }))
+            .sort((a, b) => b.count - a.count || a.emoji.localeCompare(b.emoji));
     }
 
     // Handle raw <notification type="newsletter"><live_updates><messages><message server_id="...">
@@ -5629,9 +5724,17 @@ function attachChatUI(app, deps) {
                 if (viewsCount > 0 && viewsCount !== curMeta.channelViews) patch.channelViews = viewsCount;
                 const respCount = parseNewsletterResponses(mn);
                 if (respCount > 0 && respCount !== curMeta.channelResponses) patch.channelResponses = respCount;
+                const fwdsCount = parseNewsletterForwards(mn);
+                if (fwdsCount !== null && fwdsCount !== curMeta.channelForwards) patch.channelForwards = fwdsCount;
+                const pollHashes = parseNewsletterPollVotes(mn);
+                if (pollHashes !== null) {
+                    patch.channelPollHashes = { ...(curMeta.channelPollHashes || {}), ...pollHashes };
+                    const opts = curMeta.poll?.options || [];
+                    if (opts.length) patch.channelPollCounts = mapPollHashesToCounts(opts, patch.channelPollHashes);
+                }
                 const rxList = parseNewsletterReactions(mn);
                 if (rxList !== null) {
-                    const myEmoji = typeof curMeta.myChannelReaction === 'string' ? curMeta.myChannelReaction : '';
+                    const myEmoji = normalizeReactionEmoji(typeof curMeta.myChannelReaction === 'string' ? curMeta.myChannelReaction : '');
                     patch.channelReactions = rxList.map((r) => ({
                         ...r,
                         ...(myEmoji && myEmoji === r.emoji ? { byMe: true } : {}),
@@ -5737,9 +5840,17 @@ function attachChatUI(app, deps) {
                             if (!sid) continue;
                             const vc = parseNewsletterViews(un);
                             const rc = parseNewsletterResponses(un);
+                            const fc = parseNewsletterForwards(un);
+                            const pv = parseNewsletterPollVotes(un);
                             const rx = parseNewsletterReactions(un);
-                            if (vc > 0 || rc > 0 || rx !== null) {
-                                counterOverrides.set(sid, { viewsCount: vc, responsesCount: rc, channelReactions: rx });
+                            if (vc > 0 || rc > 0 || fc !== null || pv !== null || rx !== null) {
+                                counterOverrides.set(sid, {
+                                    viewsCount: vc,
+                                    responsesCount: rc,
+                                    forwardsCount: fc,
+                                    pollHashes: pv,
+                                    channelReactions: rx,
+                                });
                             }
                         }
                     } catch (_) {}
@@ -5799,6 +5910,14 @@ function attachChatUI(app, deps) {
                     const ov = serverId ? counterOverrides.get(serverId) : null;
                     const viewsCount = Math.max(parseNewsletterViews(node), ov?.viewsCount || 0);
                     const responsesCount = Math.max(parseNewsletterResponses(node), ov?.responsesCount || 0);
+                    const fwdPrimary = parseNewsletterForwards(node);
+                    const forwardsCount = ov?.forwardsCount != null
+                        ? Math.max(ov.forwardsCount, fwdPrimary ?? 0)
+                        : fwdPrimary;
+                    const pollPrimary = parseNewsletterPollVotes(node);
+                    const pollHashes = (pollPrimary !== null || (ov && ov.pollHashes != null))
+                        ? { ...(pollPrimary || {}), ...(ov?.pollHashes || {}) }
+                        : null;
                     const rxPrimary = parseNewsletterReactions(node);
                     const channelReactions = (ov?.channelReactions && ov.channelReactions.length)
                         ? ov.channelReactions
@@ -5858,8 +5977,12 @@ function attachChatUI(app, deps) {
                     if (serverId && curMeta.serverId !== serverId) patch.serverId = serverId;
                     if (viewsCount > 0 && viewsCount !== curMeta.channelViews) patch.channelViews = viewsCount;
                     if (responsesCount > 0 && responsesCount !== curMeta.channelResponses) patch.channelResponses = responsesCount;
+                    if (forwardsCount !== null && forwardsCount !== curMeta.channelForwards) patch.channelForwards = forwardsCount;
+                    if (pollHashes !== null) {
+                        patch.channelPollHashes = { ...(curMeta.channelPollHashes || {}), ...pollHashes };
+                    }
                     if (channelReactions !== null) {
-                        const myEmoji = typeof curMeta.myChannelReaction === 'string' ? curMeta.myChannelReaction : '';
+                        const myEmoji = normalizeReactionEmoji(typeof curMeta.myChannelReaction === 'string' ? curMeta.myChannelReaction : '');
                         patch.channelReactions = channelReactions.map((r) => ({
                             ...r,
                             ...(myEmoji && myEmoji === r.emoji ? { byMe: true } : {}),
@@ -5883,6 +6006,24 @@ function attachChatUI(app, deps) {
                         const qInfo = questionInfoOf(synth, innerDec);
                         if (lp) patch.linkPreview = lp;
                         if (qInfo) patch.question = qInfo;
+                        const pcDec = pollCreationOf(innerDec);
+                        if (pcDec) {
+                            const decOpts = (pcDec.options || []).map((o) => o?.optionName || '').filter(Boolean);
+                            if (decOpts.length) {
+                                const rawSel = pcDec.selectableOptionsCount ?? pcDec.selectableCount;
+                                const selCount = (rawSel != null && Number.isFinite(Number(rawSel))) ? Math.max(0, Math.round(Number(rawSel))) : 1;
+                                patch.poll = {
+                                    name: pcDec.name || curMeta.poll?.name || '',
+                                    selectableCount: selCount,
+                                    options: decOpts,
+                                    votes: curMeta.poll?.votes || {},
+                                };
+                                const mergedHashes = patch.channelPollHashes || curMeta.channelPollHashes;
+                                if (mergedHashes) patch.channelPollCounts = mapPollHashesToCounts(decOpts, mergedHashes);
+                            }
+                        } else if (patch.channelPollHashes && curMeta.poll?.options?.length) {
+                            patch.channelPollCounts = mapPollHashesToCounts(curMeta.poll.options, patch.channelPollHashes);
+                        }
 
                         if (!matchedId && !isSilentRow(synth)) {
                             store?.storeMessage?.(jid, synth);
@@ -5901,6 +6042,8 @@ function attachChatUI(app, deps) {
                                 changed = true;
                             }
                         }
+                    } else if (patch.channelPollHashes && curMeta.poll?.options?.length) {
+                        patch.channelPollCounts = mapPollHashesToCounts(curMeta.poll.options, patch.channelPollHashes);
                     }
 
                     if (Object.keys(patch).length) {
@@ -7487,6 +7630,7 @@ function attachChatUI(app, deps) {
             question: meta.question || null,
             channelViews: typeof meta.channelViews === 'number' && meta.channelViews > 0 ? meta.channelViews : null,
             channelResponses: typeof meta.channelResponses === 'number' && meta.channelResponses > 0 ? meta.channelResponses : null,
+            channelForwards: typeof meta.channelForwards === 'number' && meta.channelForwards > 0 ? meta.channelForwards : null,
             serverId: meta.serverId ? String(meta.serverId) : null,
             memberLabel: meta.memberLabel || null,
             status: meta.status ?? null,
@@ -7494,7 +7638,9 @@ function attachChatUI(app, deps) {
             reactions: formatMetaReactions(meta),
             quoted: meta.quoted || null, edited: !!meta.edited, deleted: false,
             mentions: Array.isArray(meta.mentions) ? meta.mentions : [],
-            forwarded: !!(meta.forwarded || channel), channel, poll: null, hidden,
+            forwarded: !!(meta.forwarded || channel), channel,
+            poll: meta.poll ? pollDto({}, meta, mine, { isChannel: String(r.chatJid || '').endsWith('@newsletter') }) : null,
+            hidden,
         };
     }
 
@@ -8566,7 +8712,7 @@ function attachChatUI(app, deps) {
             if (typeof emoji !== 'string' || emoji.length > 32) {
                 return res.status(400).json({ ok: false, error: 'invalid emoji' });
             }
-            const text = emoji.trim();
+            const text = normalizeReactionEmoji(emoji);
             if (text && (Array.from(text).length > 8 || !/\S/.test(text))) {
                 return res.status(400).json({ ok: false, error: 'invalid emoji' });
             }
@@ -8589,7 +8735,7 @@ function attachChatUI(app, deps) {
                 } else {
                     return res.status(404).json({ ok: false, error: 'channel message server id unavailable — reopen channel to sync' });
                 }
-                const prevMy = typeof curMeta.myChannelReaction === 'string' ? curMeta.myChannelReaction : '';
+                const prevMy = normalizeReactionEmoji(typeof curMeta.myChannelReaction === 'string' ? curMeta.myChannelReaction : '');
                 let nextList = Array.isArray(curMeta.channelReactions) ? curMeta.channelReactions.slice() : [];
                 if (prevMy && prevMy !== text) {
                     nextList = applyChannelReactionDelta(nextList, prevMy, -1, { absolute: false, myEmoji: text || null });
@@ -8670,7 +8816,7 @@ function attachChatUI(app, deps) {
                 if (Array.isArray(embedded) && embedded.length) {
                     const map = new Map();
                     for (const er of embedded) {
-                        const em = typeof er?.text === 'string' ? er.text.trim() : '';
+                        const em = normalizeReactionEmoji(typeof er?.text === 'string' ? er.text : '');
                         if (!em) continue;
                         const s = reactionSender(er.key);
                         if (!map.has(em)) map.set(em, []);
@@ -10636,39 +10782,138 @@ function attachChatUI(app, deps) {
         }
     });
 
-    // Vote on a poll from the web UI. Encrypts the vote exactly as WhatsApp
-    // expects (see utils/webChatPoll.js) and relays it as pollUpdateMessage.
+    // Vote on a poll from the web UI.
+    //  • @newsletter channels: sends an unencrypted <message type="poll"><meta polltype="vote"/><votes>...</votes>
+    //    stanza via sock.newsletterSendPollVote (or raw sock.query when clearing a vote).
+    //  • DM / group chats: encrypts the vote via webChatPoll.js and relays as pollUpdateMessage.
     app.post('/api/pollvote', requireAuth, jsonParser, async (req, res) => {
         try {
             const { jid, pollId } = req.body || {};
             const options = Array.isArray(req.body?.options) ? req.body.options : req.body?.selected;
             if (typeof jid !== 'string' || !JID_RE.test(jid)) return res.status(400).json({ ok: false, error: 'invalid jid' });
             if (typeof pollId !== 'string' || !MSG_ID_RE.test(pollId)) return res.status(400).json({ ok: false, error: 'invalid pollId' });
-            if (!Array.isArray(options) || options.length > 12 || !options.every((o) => typeof o === 'string')) {
+            if (!Array.isArray(options) || options.length > 12 || !options.every((o) => typeof o === 'string' && o.length > 0)) {
                 return res.status(400).json({ ok: false, error: 'invalid options' });
             }
+            const uniqueOptions = Array.from(new Set(options));
+            const sock = getSock();
+            if (!sock) return res.status(503).json({ ok: false, error: 'bot is not connected' });
+
+            // ── WhatsApp Channel (@newsletter) poll vote (unencrypted SHA-256 hashes) ──
+            if (jid.endsWith('@newsletter')) {
+                const found = findStored(jid, pollId);
+                const curMeta = chatStore.getMsgMeta(jid, pollId) || {};
+                const inner = found?.msg?.message ? unwrapMessage(found.msg.message) : null;
+                const pc = inner ? pollCreationOf(inner) : null;
+                const validOpts = (curMeta.poll?.options?.length)
+                    ? curMeta.poll.options
+                    : (pc?.options || []).map((o) => o?.optionName || '').filter(Boolean);
+                if (!validOpts.length) {
+                    return res.status(404).json({ ok: false, error: 'poll options unavailable — reopen channel to sync' });
+                }
+                if (!uniqueOptions.every((o) => validOpts.includes(o))) {
+                    return res.status(400).json({ ok: false, error: 'unknown option' });
+                }
+                const rawSel = pc?.selectableOptionsCount ?? pc?.selectableCount ?? curMeta.poll?.selectableCount;
+                const max = (rawSel != null && Number.isFinite(Number(rawSel))) ? Math.max(0, Math.round(Number(rawSel))) : 1;
+                if (max > 0 && uniqueOptions.length > max) {
+                    return res.status(400).json({ ok: false, error: `pick at most ${max}` });
+                }
+                const rawSrv = found?.msg?.key?.server_id
+                    || (found?.msg?.newsletterServerId ? toLongNumber(found.msg.newsletterServerId) : null)
+                    || curMeta.serverId
+                    || (/^\d+$/.test(pollId) ? pollId : null);
+                const serverId = rawSrv ? String(rawSrv) : '';
+                if (!serverId) {
+                    return res.status(400).json({ ok: false, error: 'channel poll server id unavailable — reopen channel to sync' });
+                }
+
+                let voteMsgId = '';
+                if (uniqueOptions.length > 0 && typeof sock.newsletterSendPollVote === 'function') {
+                    const out = await sock.newsletterSendPollVote(jid, serverId, uniqueOptions);
+                    voteMsgId = String(out?.id || newMsgId(sock));
+                } else if (typeof sock.query === 'function') {
+                    voteMsgId = typeof sock.generateMessageTag === 'function' ? sock.generateMessageTag() : newMsgId(sock);
+                    await sock.query({
+                        tag: 'message',
+                        attrs: { to: jid, id: voteMsgId, type: 'poll', server_id: serverId },
+                        content: [
+                            { tag: 'meta', attrs: { polltype: 'vote' } },
+                            {
+                                tag: 'votes',
+                                attrs: {},
+                                content: uniqueOptions.map((name) => ({
+                                    tag: 'vote',
+                                    attrs: {},
+                                    content: pollCrypto.optionHash(name),
+                                })),
+                            },
+                        ],
+                    });
+                } else {
+                    return res.status(501).json({ ok: false, error: 'channel poll voting is not supported by this socket' });
+                }
+
+                // Optimistically adjust per-option tallies so the UI reflects the vote immediately
+                const prevMy = Array.isArray(curMeta.myChannelPollVote) ? curMeta.myChannelPollVote : [];
+                const nextHashes = { ...(curMeta.channelPollHashes || {}) };
+                const nextCounts = {
+                    ...(curMeta.channelPollCounts || (mapPollHashesToCounts(validOpts, nextHashes) || {})),
+                };
+                for (const opt of validOpts) {
+                    if (nextCounts[opt] == null) nextCounts[opt] = 0;
+                }
+                for (const removed of prevMy) {
+                    if (!uniqueOptions.includes(removed) && validOpts.includes(removed)) {
+                        const c = Math.max(0, (Number(nextCounts[removed]) || 0) - 1);
+                        nextCounts[removed] = c;
+                        nextHashes[pollCrypto.optionHash(removed).toString('hex')] = c;
+                    }
+                }
+                for (const added of uniqueOptions) {
+                    if (!prevMy.includes(added)) {
+                        const c = Math.max(0, (Number(nextCounts[added]) || 0) + 1);
+                        nextCounts[added] = c;
+                        nextHashes[pollCrypto.optionHash(added).toString('hex')] = c;
+                    }
+                }
+                chatStore.setMsgMeta(jid, pollId, {
+                    serverId,
+                    poll: curMeta.poll || { name: pc?.name || '', selectableCount: max, options: validOpts, votes: {} },
+                    myChannelPollVote: uniqueOptions,
+                    channelPollHashes: nextHashes,
+                    channelPollCounts: nextCounts,
+                });
+                emitEvent('message', { jid });
+                return res.json({ ok: true, id: voteMsgId, selected: uniqueOptions });
+            }
+
+            // ── Regular DM / Group E2EE poll vote ──
             const found = findStored(jid, pollId);
             if (!found) return res.status(404).json({ ok: false, error: 'poll not in recent store' });
             const chat = canonicalChat(found.chat);
-            const meta = chatStore.getMsgMeta(chat, pollId);
+            let meta = chatStore.getMsgMeta(chat, pollId);
+            if ((!meta?.poll || !meta.pollSecret) && found.msg?.message) {
+                rememberPollCreation(chat, found.msg, unwrapMessage(found.msg.message));
+                meta = chatStore.getMsgMeta(chat, pollId);
+            }
             if (!meta?.poll || !meta.pollSecret) {
                 return res.status(400).json({ ok: false, error: 'this poll cannot be voted on from the web' });
             }
-            if (!options.every((o) => meta.poll.options.includes(o))) {
+            if (!uniqueOptions.every((o) => meta.poll.options.includes(o))) {
                 return res.status(400).json({ ok: false, error: 'unknown option' });
             }
             const max = meta.poll.selectableCount || 0;
-            if (max && options.length > max) return res.status(400).json({ ok: false, error: `pick at most ${max}` });
+            if (max && uniqueOptions.length > max) return res.status(400).json({ ok: false, error: `pick at most ${max}` });
             const voterPn = myPnJid();
-            const sock = getSock();
-            if (!sock || !voterPn) return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            if (!voterPn) return res.status(503).json({ ok: false, error: 'bot is not connected' });
             const creatorRaw = found.msg.key.fromMe ? (myLidJid() || voterPn) : (msgSenderOf(found.msg) || found.msg.key.remoteJid);
             const creatorJid = creatorRaw.endsWith('@lid')
                 ? creatorRaw
                 : (jidCandidates(creatorRaw).find((j) => j.endsWith('@lid')) || creatorRaw);
             const { encPayload, encIv } = pollCrypto.encryptPollVote(
                 { pollEncKey: meta.pollSecret, pollMsgId: pollId, pollCreatorJid: creatorJid, voterJid: voterPn },
-                options
+                uniqueOptions
             );
             const id = newMsgId(sock);
             await sock.relayMessage(found.msg.key.remoteJid, {
@@ -10679,8 +10924,9 @@ function attachChatUI(app, deps) {
                     metadata: {},
                 },
             }, { messageId: id });
-            applyVote(chat, pollId, voterPn, options, Date.now());
-            res.json({ ok: true, id, selected: options });
+            applyVote(chat, pollId, voterPn, uniqueOptions, Date.now());
+            emitEvent('message', { jid: chat });
+            res.json({ ok: true, id, selected: uniqueOptions });
         } catch (e) {
             res.status(500).json({ ok: false, error: e.message });
         }
@@ -12256,15 +12502,26 @@ function attachChatUI(app, deps) {
     // Poll creation seen on the wire: keep its options and message secret so
     // votes can be decrypted later. Never resets votes already recorded.
     function rememberPollCreation(chat, msg, inner) {
-        const pc = inner.pollCreationMessage || inner.pollCreationMessageV2 || inner.pollCreationMessageV3;
+        const pc = pollCreationOf(inner);
         if (!pc) return;
         const id = String(msg.key.id);
-        if (chatStore.getMsgMeta(chat, id)?.poll) return;
-        const options = (pc.options || []).map((o) => o.optionName || '').filter(Boolean);
+        const existing = chatStore.getMsgMeta(chat, id);
+        const options = (pc.options || []).map((o) => o?.optionName || '').filter(Boolean);
         if (!options.length) return;
-        const secret = msg.message?.messageContextInfo?.messageSecret;
+        const rawSel = pc.selectableOptionsCount ?? pc.selectableCount;
+        const selectableCount = (rawSel != null && Number.isFinite(Number(rawSel))) ? Math.max(0, Math.round(Number(rawSel))) : 1;
+        const secret = msg.message?.messageContextInfo?.messageSecret || pc.encKey || null;
+        if (existing?.poll) {
+            const patch = {};
+            if (existing.poll.selectableCount !== selectableCount || !existing.poll.name) {
+                patch.poll = { ...existing.poll, name: existing.poll.name || pc.name || '', selectableCount };
+            }
+            if (!existing.pollSecret && secret) patch.pollSecret = toB64(secret);
+            if (Object.keys(patch).length) chatStore.setMsgMeta(chat, id, patch);
+            return;
+        }
         chatStore.setMsgMeta(chat, id, {
-            poll: { name: pc.name || '', selectableCount: pc.selectableCount ?? 1, options, votes: {} },
+            poll: { name: pc.name || '', selectableCount, options, votes: {} },
             pollSecret: secret ? toB64(secret) : null,
         });
     }

@@ -6,6 +6,39 @@
  */
 'use strict';
 
+const crypto = require('crypto');
+
+// Unicode text-default emoji (Emoji=Yes, Emoji_Presentation=No) sent without U+FE0F
+// by WhatsApp servers (most notably bare U+2764 "❤") render as flat monochrome glyphs
+// in browsers and split into duplicate reaction buckets alongside "❤️" (U+2764 + U+FE0F).
+// Normalize them to emoji-presentation form so every reaction renders in full color and
+// merges identical emojis cleanly.
+const TEXT_DEFAULT_EMOJI_RE = /(?:(?![0-9#*])(?=\p{Emoji})(?!\p{Emoji_Presentation})(?!\p{Emoji_Component})\p{Emoji})(?!\uFE0F|[\u{1F3FB}-\u{1F3FF}])/gu;
+
+function normalizeReactionEmoji(raw) {
+    const s = typeof raw === 'string' ? raw.trim() : '';
+    if (!s) return '';
+    return s
+        .replace(/\uFE0E/g, '')
+        .replace(/([0-9#*])\u20E3/g, '$1\uFE0F\u20E3')
+        .replace(TEXT_DEFAULT_EMOJI_RE, '$&\uFE0F')
+        .replace(/\uFE0F+/g, '\uFE0F');
+}
+
+function pollOptionHashHex(name) {
+    return crypto.createHash('sha256').update(String(name || ''), 'utf8').digest('hex');
+}
+
+function pollCreationOf(inner) {
+    if (!inner || typeof inner !== 'object') return null;
+    return inner.pollCreationMessage
+        || inner.pollCreationMessageV2
+        || inner.pollCreationMessageV3
+        || inner.pollCreationMessageV5
+        || inner.pollCreationMessageV6
+        || null;
+}
+
 const MEDIA_MAP = {
     imageMessage: 'image',
     videoMessage: 'video',
@@ -641,6 +674,11 @@ function messageText(msg, opts) {
         return evName ? `📅 ${evName}` : '📅 Event';
     }
     if (inner.albumMessage) return '🖼️ Album';
+    const pollCreation = pollCreationOf(inner);
+    if (pollCreation) {
+        const pn = cleanDisplayName(pollCreation.name || '');
+        return pn ? `📊 ${pn}` : '📊 Poll';
+    }
     for (const [key, label] of Object.entries(MEDIA_LABELS)) {
         if (inner[key]) {
             const caption = inner[key].caption;
@@ -771,7 +809,7 @@ function mediaKindOf(msg) {
     if (inner.documentMessage) return 'document';
     if (inner.locationMessage || inner.liveLocationMessage) return 'location';
     if (inner.contactMessage || inner.contactsArrayMessage) return 'contact';
-    if (inner.pollCreationMessage || inner.pollCreationMessageV2 || inner.pollCreationMessageV3) return 'poll';
+    if (pollCreationOf(inner) || inner.pollResultSnapshotMessage || inner.pollResultSnapshotMessageV3) return 'poll';
     return null;
 }
 
@@ -807,18 +845,23 @@ function digits(v) {
 // WhatsApp allows a single reaction per user: a new emoji replaces their
 // previous one, and an empty emoji removes it. Returns a new list.
 function applyReaction(reactions, emoji, sender) {
-    let list = Array.isArray(reactions)
-        ? reactions.map((r) => ({ emoji: r.emoji, senders: [...(r.senders || [])] }))
-        : [];
-    list = list
-        .map((r) => ({ emoji: r.emoji, senders: r.senders.filter((s) => s !== sender) }))
-        .filter((r) => r.senders.length > 0);
-    const target = typeof emoji === 'string' ? emoji.trim() : '';
-    if (!target) return list;
-    const existing = list.find((r) => r.emoji === target);
-    if (existing) existing.senders.push(sender);
-    else list.push({ emoji: target, senders: [sender] });
-    return list;
+    const byEmoji = new Map();
+    for (const r of (Array.isArray(reactions) ? reactions : [])) {
+        const norm = normalizeReactionEmoji(r?.emoji);
+        if (!norm) continue;
+        const set = byEmoji.get(norm) || new Set();
+        for (const s of (r.senders || [])) {
+            if (s && s !== sender) set.add(s);
+        }
+        if (set.size > 0) byEmoji.set(norm, set);
+    }
+    const target = normalizeReactionEmoji(emoji);
+    if (target) {
+        const set = byEmoji.get(target) || new Set();
+        set.add(sender);
+        byEmoji.set(target, set);
+    }
+    return Array.from(byEmoji.entries()).map(([em, set]) => ({ emoji: em, senders: Array.from(set) }));
 }
 
 // First contextInfo found on any message node (replies, mentions, forwards).
@@ -922,28 +965,106 @@ function isForwardedMsg(inner) {
     ));
 }
 
-// Poll card: creation info from the message + votes from the meta store.
+// Poll card: creation info from the message + votes from the meta store
+// (supports both encrypted DM/group polls and server-tallied @newsletter channel polls,
+// plus read-only pollResultSnapshotMessage cards).
 // `meJids` (optional Set) marks the bot's own votes.
-function pollDto(inner, meta, meJids) {
-    const creation = inner.pollCreationMessage || inner.pollCreationMessageV2 || inner.pollCreationMessageV3;
+function pollDto(inner, meta, meJids, opts) {
+    const safeInner = inner && typeof inner === 'object' ? inner : {};
+    const snap = safeInner.pollResultSnapshotMessage || safeInner.pollResultSnapshotMessageV3 || null;
+    if (snap && Array.isArray(snap.pollVotes) && snap.pollVotes.length) {
+        const name = String(snap.name || '');
+        const options = snap.pollVotes.map((v) => {
+            const text = String(v?.optionName || '');
+            const count = Math.max(0, Math.round(toLongNumber(v?.optionVoteCount) || Number(v?.optionVoteCount) || 0));
+            return { text, name: text, count, votes: count, voters: [], byMe: false, mine: false };
+        }).filter((o) => o.text);
+        if (!options.length) return null;
+        const totalVotes = options.reduce((acc, o) => acc + o.count, 0);
+        const maxVotes = options.reduce((acc, o) => Math.max(acc, o.count), 0);
+        return {
+            name,
+            question: name,
+            selectableCount: 0,
+            multi: true,
+            isChannel: !!opts?.isChannel,
+            readOnly: true,
+            options,
+            totalVotes,
+            totalVoters: totalVotes,
+            maxVotes,
+            myVote: [],
+        };
+    }
+
+    const creation = pollCreationOf(safeInner);
     const stored = meta?.poll || null;
     if (!creation && !stored) return null;
-    const name = creation?.name || stored?.name || '';
-    const baseOptions = (creation?.options || []).map((o) => o.optionName || '').filter(Boolean);
-    const optionTexts = baseOptions.length ? baseOptions : (stored?.options || []);
+    const name = String(creation?.name || stored?.name || '');
+    const baseOptions = (creation?.options || []).map((o) => o?.optionName || '').filter(Boolean);
+    const optionTexts = baseOptions.length ? baseOptions : (Array.isArray(stored?.options) ? stored.options : []);
     if (!optionTexts.length) return null;
+
+    const rawSel = creation?.selectableOptionsCount ?? creation?.selectableCount ?? stored?.selectableCount;
+    const selectableCount = (rawSel != null && Number.isFinite(Number(rawSel))) ? Math.max(0, Math.round(Number(rawSel))) : 1;
+    const multi = selectableCount !== 1;
+    const isChannel = Boolean(opts?.isChannel || meta?.channelPollCounts || meta?.channelPollHashes);
+
+    if (isChannel) {
+        const hashCounts = (meta?.channelPollHashes && typeof meta.channelPollHashes === 'object') ? meta.channelPollHashes : null;
+        const nameCounts = (meta?.channelPollCounts && typeof meta.channelPollCounts === 'object') ? meta.channelPollCounts : null;
+        const mySel = Array.isArray(meta?.myChannelPollVote) ? meta.myChannelPollVote.filter((x) => typeof x === 'string') : [];
+        const options = optionTexts.map((text) => {
+            let count = 0;
+            if (nameCounts && Number.isFinite(Number(nameCounts[text]))) {
+                count = Math.max(0, Math.round(Number(nameCounts[text])));
+            } else if (hashCounts) {
+                const h = pollOptionHashHex(text);
+                if (Number.isFinite(Number(hashCounts[h]))) {
+                    count = Math.max(0, Math.round(Number(hashCounts[h])));
+                }
+            }
+            const byMe = mySel.includes(text);
+            return { text, name: text, count, votes: count, voters: [], byMe, mine: byMe };
+        });
+        const totalVotes = options.reduce((acc, o) => acc + o.count, 0);
+        const maxVotes = options.reduce((acc, o) => Math.max(acc, o.count), 0);
+        return {
+            name,
+            question: name,
+            selectableCount,
+            multi,
+            isChannel: true,
+            readOnly: false,
+            options,
+            totalVotes,
+            totalVoters: totalVotes,
+            maxVotes,
+            myVote: mySel,
+        };
+    }
+
     const votes = stored?.votes || {};
     const isMe = (jid) => !meJids || meJids.has(String(jid));
     const options = optionTexts.map((text) => {
         const voters = Object.keys(votes).filter((jid) => (votes[jid]?.sel || []).includes(text));
-        return { text, count: voters.length, voters, byMe: voters.some(isMe) };
+        const byMe = voters.some(isMe);
+        return { text, name: text, count: voters.length, votes: voters.length, voters, byMe, mine: byMe };
     });
     const myEntry = Object.entries(votes).find(([jid]) => isMe(jid));
+    const totalVotes = Object.keys(votes).length;
+    const maxVotes = options.reduce((acc, o) => Math.max(acc, o.count), 0);
     return {
         name,
-        selectableCount: creation?.selectableCount ?? stored?.selectableCount ?? 1,
+        question: name,
+        selectableCount,
+        multi,
+        isChannel: false,
+        readOnly: false,
         options,
-        totalVotes: Object.keys(votes).length,
+        totalVotes,
+        totalVoters: totalVotes,
+        maxVotes,
         myVote: myEntry ? (myEntry[1].sel || []) : [],
     };
 }
@@ -1335,20 +1456,36 @@ function contactsInfoOf(inner) {
 // and aggregated WhatsApp Channel reaction counts (`meta.channelReactions`).
 function formatMetaReactions(meta) {
     if (Array.isArray(meta?.channelReactions) && meta.channelReactions.length) {
-        const myEmoji = typeof meta.myChannelReaction === 'string' ? meta.myChannelReaction : '';
-        return meta.channelReactions
-            .filter((r) => r && r.emoji && Number(r.count) > 0)
-            .map((r) => ({
-                emoji: String(r.emoji),
-                count: Math.max(1, Math.round(Number(r.count) || 0)),
-                byMe: Boolean(r.byMe || (myEmoji && myEmoji === r.emoji)),
-            }));
+        const myEmoji = normalizeReactionEmoji(typeof meta.myChannelReaction === 'string' ? meta.myChannelReaction : '');
+        const merged = new Map();
+        for (const r of meta.channelReactions) {
+            if (!r || !r.emoji) continue;
+            const cnt = Math.round(Number(r.count) || 0);
+            if (cnt <= 0) continue;
+            const em = normalizeReactionEmoji(String(r.emoji));
+            if (!em) continue;
+            const prev = merged.get(em);
+            const byMe = Boolean(r.byMe || (myEmoji && myEmoji === em) || prev?.byMe);
+            merged.set(em, { emoji: em, count: (prev ? prev.count : 0) + cnt, byMe });
+        }
+        return Array.from(merged.values())
+            .sort((a, b) => b.count - a.count || a.emoji.localeCompare(b.emoji));
     }
     const list = Array.isArray(meta?.reactions) ? meta.reactions : [];
-    return list.map((r) => ({
-        emoji: r.emoji,
-        count: (r.senders || []).length,
-        byMe: (r.senders || []).includes('me'),
+    const merged = new Map();
+    for (const r of list) {
+        const em = normalizeReactionEmoji(r?.emoji);
+        if (!em) continue;
+        const set = merged.get(em) || new Set();
+        for (const s of (r.senders || [])) {
+            if (s) set.add(s);
+        }
+        if (set.size > 0) merged.set(em, set);
+    }
+    return Array.from(merged.entries()).map(([emoji, set]) => ({
+        emoji,
+        count: set.size,
+        byMe: set.has('me'),
     }));
 }
 
@@ -1404,6 +1541,7 @@ function slimMessage(m, meta, meJids, opts) {
         question,
         channelViews: typeof meta?.channelViews === 'number' && meta.channelViews > 0 ? meta.channelViews : null,
         channelResponses: typeof meta?.channelResponses === 'number' && meta.channelResponses > 0 ? meta.channelResponses : null,
+        channelForwards: typeof meta?.channelForwards === 'number' && meta.channelForwards > 0 ? meta.channelForwards : null,
         serverId: rawSrvId ? String(rawSrvId) : null,
         status: (meta && meta.status != null) ? meta.status : extractMessageStatus(m),
         reactions: formatMetaReactions(meta),
@@ -1413,7 +1551,7 @@ function slimMessage(m, meta, meJids, opts) {
         mentions: extractMentions(inner),
         forwarded,
         channel,
-        poll: pollDto(inner, meta, meJids),
+        poll: pollDto(inner, meta, meJids, { isChannel: String(m?.key?.remoteJid || '').endsWith('@newsletter') }),
         notice: noticeOf(inner, m?.key),
         hidden: isSilentRow(m),
         history: false,
@@ -1462,6 +1600,8 @@ module.exports = {
     linkPreviewOf,
     questionInfoOf,
     formatMetaReactions,
+    normalizeReactionEmoji,
+    pollCreationOf,
     tinyThumbDataUri,
     isForwardedMsg,
     pollDto,

@@ -6137,6 +6137,226 @@ test('29. Personal Status Add/Delete & Add Channel Status (Text/Photo/Voice/Ques
     }
 });
 
+test('30. Channel Polls (V3 options + <votes> tallies + live updates + newsletterSendPollVote + <forwards_count>) & Monochrome Heart Reaction Normalization', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-channel-poll-test-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        socketFactory: mock.factory,
+        bootSaved: false,
+        silent: true,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+    const phone = '2348099887766';
+    const CHAN_JID = '120363399988877766@newsletter';
+    try {
+        const pollOptions = [
+            '20k to one people',
+            '10k to 2 people',
+            '5k to 4 people',
+            '2500 to 8 people',
+            '1k to 20 people',
+            '500 to 40 people',
+        ];
+        const initCounts = [29, 19, 47, 28, 84, 38];
+        const cryptoMod = require('crypto');
+        const { proto: waProto } = require('@whiskeysockets/baileys');
+        const sha = (s) => cryptoMod.createHash('sha256').update(s, 'utf8').digest();
+
+        const encodedPoll = waProto.Message.encode({
+            pollCreationMessageV3: {
+                name: 'I have 20k for you guys, how do I share it?',
+                options: pollOptions.map((optionName) => ({ optionName })),
+                selectableOptionsCount: 0,
+            },
+        }).finish();
+
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'channel-poll-pass' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock, 'Mock socket ready');
+
+        const pollVoteCalls = [];
+        const rawVoteQueries = [];
+        const nowSec = Math.floor(Date.now() / 1000);
+
+        sock.newsletterMetadata = async (_type, jid) => ({
+            id: jid,
+            name: 'GRANT CHINGII',
+            subscribers: 50000,
+            role: 'SUBSCRIBER',
+        });
+        sock.newsletterSendPollVote = async (jid, serverId, opts) => {
+            pollVoteCalls.push({ jid, serverId: String(serverId), opts: [...opts] });
+            return { id: 'CH_VOTE_' + pollVoteCalls.length };
+        };
+        sock.query = async (node) => {
+            // Step 1: <messages type="jid">
+            if (node?.tag === 'iq' && node?.attrs?.xmlns === 'newsletter' && node?.content?.[0]?.tag === 'messages') {
+                return {
+                    tag: 'iq',
+                    attrs: { type: 'result' },
+                    content: [{
+                        tag: 'messages',
+                        attrs: { jid: CHAN_JID },
+                        content: [{
+                            tag: 'message',
+                            attrs: { id: 'CH_POLL_1', server_id: '512', t: String(nowSec - 60), type: 'poll' },
+                            content: [
+                                { tag: 'plaintext', attrs: {}, content: Buffer.from(encodedPoll) },
+                                { tag: 'forwards_count', attrs: { count: '3' } },
+                                {
+                                    tag: 'votes',
+                                    attrs: {},
+                                    content: pollOptions.map((opt, idx) => ({
+                                        tag: 'vote',
+                                        attrs: { count: String(initCounts[idx]) },
+                                        content: sha(opt),
+                                    })),
+                                },
+                                {
+                                    tag: 'reactions',
+                                    attrs: {},
+                                    // WhatsApp servers often send BOTH bare U+2764 ("❤") and U+2764+U+FE0F ("❤️")
+                                    content: [
+                                        { tag: 'reaction', attrs: { code: '\u2764\uFE0F', count: '12' } },
+                                        { tag: 'reaction', attrs: { code: '\u2764', count: '8' } },
+                                        { tag: 'reaction', attrs: { code: '🙏', count: '6' } },
+                                        { tag: 'reaction', attrs: { code: '👍', count: '4' } },
+                                        { tag: 'reaction', attrs: { code: '👏', count: '2' } },
+                                    ],
+                                },
+                            ],
+                        }],
+                    }],
+                };
+            }
+            if (node?.tag === 'message' && node?.attrs?.type === 'poll') {
+                rawVoteQueries.push(node);
+                return { tag: 'ack', attrs: { id: node.attrs.id } };
+            }
+            return { tag: 'iq', attrs: { type: 'result' }, content: [] };
+        };
+
+        // 1. Open channel — syncChannelFeed decodes poll V3 + <votes> + <forwards_count> + merges duplicate hearts!
+        const res1 = await reqJson(base, `/api/messages?jid=${encodeURIComponent(CHAN_JID)}`, { cookie });
+        assert.equal(res1.status, 200);
+        const pollMsg = (res1.json.messages || []).find((m) => m.id === 'CH_POLL_1');
+        assert.ok(pollMsg, 'Channel poll message synced');
+        assert.ok(pollMsg.poll, 'Channel poll DTO present');
+        assert.equal(pollMsg.poll.name, 'I have 20k for you guys, how do I share it?');
+        assert.equal(pollMsg.poll.question, 'I have 20k for you guys, how do I share it?');
+        assert.equal(pollMsg.poll.selectableCount, 0, 'selectableOptionsCount=0 preserved (Select one or more)');
+        assert.equal(pollMsg.poll.multi, true);
+        assert.equal(pollMsg.poll.isChannel, true);
+        assert.equal(pollMsg.poll.maxVotes, 84);
+        assert.equal(pollMsg.poll.options.length, 6);
+        for (let i = 0; i < pollOptions.length; i++) {
+            assert.equal(pollMsg.poll.options[i].text, pollOptions[i]);
+            assert.equal(pollMsg.poll.options[i].name, pollOptions[i]);
+            assert.equal(pollMsg.poll.options[i].count, initCounts[i]);
+            assert.equal(pollMsg.poll.options[i].votes, initCounts[i]);
+        }
+        assert.equal(pollMsg.channelForwards, 3, 'forwards_count parsed');
+
+        // Reaction normalization: bare U+2764 ("❤", 8) + U+2764+U+FE0F ("❤️", 12) merged into ONE "❤️" with count 20!
+        const rx = pollMsg.reactions || [];
+        assert.equal(rx.filter((r) => r.emoji.includes('\u2764')).length, 1, 'Duplicate hearts merged into one');
+        const heart = rx.find((r) => r.emoji === '\u2764\uFE0F');
+        assert.ok(heart, 'Heart normalized to emoji presentation U+2764+U+FE0F');
+        assert.equal(heart.count, 20, 'Merged heart count = 12 + 8');
+        assert.equal(rx.find((r) => r.emoji === '\u2764'), undefined, 'No monochrome bare U+2764 remains');
+
+        // 2. Live update notification updates <votes> & <forwards_count> in real time via real WS stanza hook
+        sock.ws.emit('CB:notification,type:newsletter', {
+            tag: 'notification',
+            attrs: { from: CHAN_JID, type: 'newsletter', id: 'LIVE_1', t: String(nowSec) },
+            content: [{
+                tag: 'live_updates',
+                attrs: {},
+                content: [{
+                    tag: 'messages',
+                    attrs: {},
+                    content: [{
+                        tag: 'message',
+                        attrs: { server_id: '512' },
+                        content: [
+                            { tag: 'forwards_count', attrs: { count: '7' } },
+                            {
+                                tag: 'votes',
+                                attrs: {},
+                                content: [{ tag: 'vote', attrs: { count: '99' }, content: sha('1k to 20 people') }],
+                            },
+                        ],
+                    }],
+                }],
+            }],
+        });
+
+        const res2 = await reqJson(base, `/api/messages?jid=${encodeURIComponent(CHAN_JID)}`, { cookie });
+        const livePoll = (res2.json.messages || []).find((m) => m.id === 'CH_POLL_1');
+        assert.equal(livePoll.channelForwards, 7, 'Live forward count updated');
+        assert.equal(livePoll.poll.options.find((o) => o.text === '1k to 20 people').count, 99, 'Live vote tally updated');
+
+        // 3. Vote on channel poll via POST /api/pollvote (multi-select, NO pollSecret required!)
+        const voteRes = await reqJson(base, '/api/pollvote', {
+            method: 'POST',
+            cookie,
+            body: { jid: CHAN_JID, pollId: 'CH_POLL_1', selected: ['1k to 20 people', '5k to 4 people'] },
+        });
+        assert.equal(voteRes.status, 200);
+        assert.equal(pollVoteCalls.length, 1);
+        assert.deepEqual(pollVoteCalls[0], {
+            jid: CHAN_JID,
+            serverId: '512',
+            opts: ['1k to 20 people', '5k to 4 people'],
+        });
+
+        const res3 = await reqJson(base, `/api/messages?jid=${encodeURIComponent(CHAN_JID)}`, { cookie });
+        const votedPoll = (res3.json.messages || []).find((m) => m.id === 'CH_POLL_1');
+        const opt1k = votedPoll.poll.options.find((o) => o.text === '1k to 20 people');
+        const opt5k = votedPoll.poll.options.find((o) => o.text === '5k to 4 people');
+        assert.equal(opt1k.byMe, true);
+        assert.equal(opt1k.mine, true);
+        assert.equal(opt1k.count, 100, 'Optimistic +1 on voted option');
+        assert.equal(opt5k.byMe, true);
+        assert.equal(opt5k.count, 48, 'Optimistic +1 on second voted option');
+
+        // Clear vote (selected: []) sends empty <votes/> stanza via sock.query and decrements counts back
+        const unvoteRes = await reqJson(base, '/api/pollvote', {
+            method: 'POST',
+            cookie,
+            body: { jid: CHAN_JID, pollId: 'CH_POLL_1', selected: [] },
+        });
+        assert.equal(unvoteRes.status, 200);
+        assert.equal(rawVoteQueries.length, 1);
+        const res4 = await reqJson(base, `/api/messages?jid=${encodeURIComponent(CHAN_JID)}`, { cookie });
+        const unvotedPoll = (res4.json.messages || []).find((m) => m.id === 'CH_POLL_1');
+        assert.equal(unvotedPoll.poll.options.find((o) => o.text === '1k to 20 people').count, 99);
+        assert.equal(unvotedPoll.poll.options.find((o) => o.text === '1k to 20 people').mine, false);
+
+        // 4. Verify frontend assets carry WhatsApp poll UI + reaction emoji normalization + forward count
+        const pubDir = path.join(__dirname, '..', 'src', 'webchat', 'public');
+        const msgJs = fs.readFileSync(path.join(pubDir, 'js', 'messages.js'), 'utf8');
+        const css = fs.readFileSync(path.join(pubDir, 'css', 'components.css'), 'utf8');
+        assert.match(msgJs, /function normalizeReactionEmoji/);
+        assert.match(msgJs, /Select one or more/);
+        assert.match(msgJs, /channelForwards/);
+        assert.match(css, /\.poll-radio/);
+        assert.match(css, /font-variant-emoji:\s*emoji/);
+        assert.match(css, /\.channel-fwd-btn\.has-count/);
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

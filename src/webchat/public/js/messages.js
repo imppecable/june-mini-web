@@ -112,12 +112,48 @@ export function renderThreadSkeleton() {
   box.appendChild(wrap);
 }
 
+/* ── Reaction Emoji Normalization (fixes monochrome U+2764 "❤" & duplicate hearts) ── */
+const TEXT_DEFAULT_EMOJI_RE = /(?:(?![0-9#*])(?=\p{Emoji})(?!\p{Emoji_Presentation})(?!\p{Emoji_Component})\p{Emoji})(?!\uFE0F|[\u{1F3FB}-\u{1F3FF}])/gu;
+
+function normalizeReactionEmoji(raw) {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) return '';
+  try {
+    return s
+      .replace(/\uFE0E/g, '')
+      .replace(/([0-9#*])\u20E3/g, '$1\uFE0F\u20E3')
+      .replace(TEXT_DEFAULT_EMOJI_RE, '$&\uFE0F')
+      .replace(/\uFE0F+/g, '\uFE0F');
+  } catch (_) {
+    return s.replace(/\u2764(?!\uFE0F)/g, '\u2764\uFE0F').replace(/\u2665(?!\uFE0F)/g, '\u2665\uFE0F');
+  }
+}
+
+function mergeNormalizedReactions(list) {
+  const map = new Map();
+  for (const r of (Array.isArray(list) ? list : [])) {
+    if (!r || !r.emoji) continue;
+    const cnt = Math.round(Number(r.count) || 0);
+    if (cnt <= 0) continue;
+    const em = normalizeReactionEmoji(String(r.emoji));
+    if (!em) continue;
+    const prev = map.get(em);
+    map.set(em, {
+      emoji: em,
+      count: (prev ? prev.count : 0) + cnt,
+      byMe: Boolean(r.byMe || prev?.byMe),
+    });
+  }
+  return Array.from(map.values()).sort((a, b) => (b.count || 0) - (a.count || 0));
+}
+
 function applyOptimisticReaction(jid, msgId, emoji) {
   if (!msgId || state.currentJid !== jid) return null;
   const target = state.memory.find((x) => x.id === msgId) || state.history.find((x) => x.id === msgId);
   if (!target) return null;
   const prev = Array.isArray(target.reactions) ? target.reactions.map((r) => ({ ...r })) : [];
-  const next = prev.map((r) => ({ ...r }));
+  const normEmoji = normalizeReactionEmoji(emoji);
+  const next = mergeNormalizedReactions(prev).map((r) => ({ ...r }));
   if (state.currentIsChannel) {
     const mineIdx = next.findIndex((r) => r.byMe);
     if (mineIdx >= 0) {
@@ -125,27 +161,33 @@ function applyOptimisticReaction(jid, msgId, emoji) {
       next[mineIdx].byMe = false;
       next[mineIdx].count = Math.max(0, (Number(next[mineIdx].count) || 1) - 1);
       if (next[mineIdx].count <= 0) next.splice(mineIdx, 1);
-      if (!emoji || emoji === prevEmo) {
+      if (!normEmoji || normEmoji === prevEmo) {
         target.reactions = next;
         lastMemorySig = '';
         renderMessages(false);
         return () => { target.reactions = prev; lastMemorySig = ''; renderMessages(false); };
       }
     }
-    if (emoji) {
-      const idx = next.findIndex((r) => r.emoji === emoji);
+    if (normEmoji) {
+      const idx = next.findIndex((r) => r.emoji === normEmoji);
       if (idx >= 0) {
         next[idx].count = (Number(next[idx].count) || 0) + 1;
         next[idx].byMe = true;
       } else {
-        next.push({ emoji, count: 1, byMe: true });
+        next.push({ emoji: normEmoji, count: 1, byMe: true });
       }
     }
   } else {
     const myKey = state.myNumber || 'me';
-    const filtered = next.filter((r) => !r.fromMe && r.sender !== 'me' && (!state.myNumber || !String(r.sender || '').includes(myKey)));
-    if (emoji) {
-      filtered.push({ emoji, sender: 'me', fromMe: true, count: 1, byMe: true });
+    const filtered = next.filter((r) => !r.byMe && !r.fromMe && r.sender !== 'me' && (!state.myNumber || !String(r.sender || '').includes(myKey)));
+    if (normEmoji) {
+      const idx = filtered.findIndex((r) => r.emoji === normEmoji);
+      if (idx >= 0) {
+        filtered[idx].count = (Number(filtered[idx].count) || 0) + 1;
+        filtered[idx].byMe = true;
+      } else {
+        filtered.push({ emoji: normEmoji, sender: 'me', fromMe: true, count: 1, byMe: true });
+      }
     }
     target.reactions = filtered;
     lastMemorySig = '';
@@ -986,6 +1028,7 @@ function rowSignature(m, cont) {
     m.question ? [m.question.kind, m.question.questionText || '', m.question.responseText || '', m.question.targetMsgId || ''] : null,
     m.channelViews || 0,
     m.channelResponses || 0,
+    m.channelForwards || 0,
     !!state.currentIsChannel,
     !!state.channelCanPost,
     m.statusMention ? [m.statusMention.posterLabel, m.statusMention.statusId, !!m.statusMention.thumbnail, !!m.statusMention.hasStatusMedia] : null,
@@ -1684,9 +1727,7 @@ function renderQuestionReplyBox(q) {
 
 function renderChannelActionBar(m, bubble) {
   const bar = el('div', 'channel-action-bar');
-  const sorted = [...(m.reactions || [])]
-    .filter((r) => r && r.emoji && (r.count || 0) > 0)
-    .sort((a, b) => (b.count || 0) - (a.count || 0));
+  const sorted = mergeNormalizedReactions(m.reactions);
   const total = sorted.reduce((acc, r) => acc + (Number(r.count) || 0), 0);
   const myRx = sorted.find((r) => r.byMe);
 
@@ -1721,11 +1762,15 @@ function renderChannelActionBar(m, bubble) {
     bar.appendChild(reactBtn);
   }
 
-  const fwdBtn = el('button', 'channel-icon-btn channel-fwd-btn');
+  const fwdCount = Number(m.channelForwards || 0);
+  const fwdBtn = el('button', 'channel-icon-btn channel-fwd-btn' + (fwdCount > 0 ? ' has-count' : ''));
   fwdBtn.type = 'button';
-  fwdBtn.title = 'Forward update';
-  fwdBtn.setAttribute('aria-label', 'Forward update');
+  fwdBtn.title = fwdCount > 0 ? `${fwdCount.toLocaleString()} forwards — tap to forward` : 'Forward update';
+  fwdBtn.setAttribute('aria-label', fwdBtn.title);
   fwdBtn.innerHTML = iconHtml('forward');
+  if (fwdCount > 0) {
+    fwdBtn.appendChild(el('span', 'ch-fwd-count', formatCompactCount(fwdCount)));
+  }
   fwdBtn.addEventListener('click', (ev) => {
     ev.stopPropagation();
     callbacks.onForward(m);
@@ -1763,9 +1808,7 @@ function renderTicks(status) {
 
 function renderReactions(m) {
   const row = el('div', 'rx-row');
-  const sorted = [...(m.reactions || [])]
-    .filter((r) => r && r.emoji && (r.count || 0) > 0)
-    .sort((a, b) => (b.count || 0) - (a.count || 0));
+  const sorted = mergeNormalizedReactions(m.reactions);
   if (!sorted.length) return row;
 
   const total = sorted.reduce((acc, r) => acc + (Number(r.count) || 0), 0);
@@ -1829,7 +1872,7 @@ async function openReactionsPopup(m) {
   rxModalState = { jid, msgId, data: null, tab: 'all', gen };
 
   // Render quick preview tabs from bubble summary while fetching full reactor identities
-  const previewSorted = [...(m.reactions || [])].sort((a, b) => (b.count || 0) - (a.count || 0));
+  const previewSorted = mergeNormalizedReactions(m.reactions);
   const previewTotal = previewSorted.reduce((s, x) => s + (Number(x.count) || 0), 0);
   renderReactionTabs(tabsEl, previewTotal, previewSorted);
   bodyEl.textContent = '';
@@ -2499,38 +2542,108 @@ function renderVoicePlayer(m) {
   return player;
 }
 
-/* ── Polls ──────────────────────────────────────────────────────────────── */
+/* ── Polls (WhatsApp Web / Android Parity — Channels, Groups & DMs) ─────── */
 function renderPoll(m) {
-  const box = el('div', 'poll-box');
-  box.appendChild(el('div', 'poll-q', m.poll.question || 'Poll'));
-  const totalVoters = m.poll.totalVoters || 0;
-  for (const opt of m.poll.options || []) {
+  const p = m.poll || {};
+  const box = el('div', 'poll-box' + (p.readOnly ? ' is-readonly' : ''));
+  const question = p.name || p.question || 'Poll';
+  box.appendChild(el('div', 'poll-q', question));
+
+  const selectableCount = p.selectableCount != null ? Number(p.selectableCount) : (p.multi ? 0 : 1);
+  const isMulti = p.multi != null ? !!p.multi : (selectableCount !== 1);
+
+  const sub = el('div', 'poll-sub');
+  const subIco = el('span', 'poll-sub-ico');
+  subIco.innerHTML = isMulti
+    ? '<svg viewBox="0 0 24 16" width="18" height="12" fill="none"><circle cx="7" cy="8" r="6" fill="currentColor" opacity="0.55"/><path d="M4.6 8.1l1.6 1.6 3.2-3.4" stroke="var(--bg-in)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="15" cy="8" r="6" fill="currentColor"/><path d="M12.6 8.1l1.6 1.6 3.2-3.4" stroke="var(--bg-in)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+    : '<svg viewBox="0 0 16 16" width="13" height="13" fill="none"><circle cx="8" cy="8" r="6.5" fill="currentColor"/><path d="M5.2 8.1l1.8 1.8 3.8-4" stroke="var(--bg-in)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const subLabel = p.readOnly
+    ? 'Poll results'
+    : (selectableCount === 0
+      ? 'Select one or more'
+      : (selectableCount === 1 ? 'Select one' : `Select up to ${selectableCount}`));
+  sub.append(subIco, el('span', '', subLabel));
+  box.appendChild(sub);
+
+  const rawOpts = Array.isArray(p.options) ? p.options : [];
+  const normOpts = rawOpts.map((opt) => ({
+    label: String(opt?.text ?? opt?.name ?? ''),
+    count: Math.max(0, Math.round(Number(opt?.count ?? opt?.votes ?? 0) || 0)),
+    mine: Boolean(opt?.byMe ?? opt?.mine),
+  })).filter((o) => o.label);
+
+  const maxCount = Math.max(
+    Number(p.maxVotes || 0),
+    normOpts.reduce((mx, o) => Math.max(mx, o.count), 0),
+  );
+  const totalVotes = Number(p.totalVotes ?? p.totalVoters ?? normOpts.reduce((s, o) => s + o.count, 0)) || 0;
+
+  let voting = false;
+  for (const opt of normOpts) {
     const btn = el('button', 'poll-opt' + (opt.mine ? ' mine' : ''));
     btn.type = 'button';
-    const pct = totalVoters > 0 ? Math.round(((opt.votes || 0) / totalVoters) * 100) : 0;
+    if (p.readOnly) btn.disabled = true;
+
+    const radio = el('span', 'poll-radio' + (opt.mine ? ' checked' : ''));
+    if (opt.mine) {
+      radio.innerHTML = '<svg viewBox="0 0 16 16" width="11" height="11" fill="none"><path d="M3.2 8.3l3.1 3.1 6.5-6.8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+
+    const body = el('div', 'poll-opt-body');
+    const top = el('div', 'poll-opt-top');
+    top.append(
+      el('span', 'poll-opt-text', opt.label),
+      el('span', 'poll-opt-count', formatCompactCount(opt.count)),
+    );
+
+    const track = el('div', 'poll-track');
     const bar = el('div', 'poll-bar');
+    const pct = maxCount > 0 ? Math.min(100, Math.round((opt.count / maxCount) * 100)) : 0;
     bar.style.width = pct + '%';
-    btn.append(bar, el('span', '', opt.name), el('span', '', String(opt.votes || 0)));
-    btn.addEventListener('click', async (ev) => {
-      ev.stopPropagation();
-      const mine = (m.poll.options || []).filter((o) => o.mine).map((o) => o.name);
-      let next;
-      if (m.poll.multi) {
-        next = mine.includes(opt.name) ? mine.filter((x) => x !== opt.name) : [...mine, opt.name];
-      } else {
-        next = mine.includes(opt.name) ? [] : [opt.name];
-      }
-      try {
-        await postJson('/api/pollvote', { jid: state.currentJid, pollId: m.id, selected: next });
-        loadMessages(true);
-      } catch (err) {
-        toast(err.message || 'Vote failed');
-      }
-    });
+    track.appendChild(bar);
+
+    body.append(top, track);
+    btn.append(radio, body);
+
+    if (!p.readOnly) {
+      btn.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        if (voting || !state.connected) return;
+        const mine = normOpts.filter((o) => o.mine).map((o) => o.label);
+        let next;
+        if (isMulti) {
+          if (mine.includes(opt.label)) {
+            next = mine.filter((x) => x !== opt.label);
+          } else {
+            if (selectableCount > 1 && mine.length >= selectableCount) {
+              toast(`You can select up to ${selectableCount} options`);
+              return;
+            }
+            next = [...mine, opt.label];
+          }
+        } else {
+          next = mine.includes(opt.label) ? [] : [opt.label];
+        }
+        voting = true;
+        box.classList.add('is-voting');
+        try {
+          await postJson('/api/pollvote', { jid: state.currentJid, pollId: m.id, selected: next });
+          loadMessages(true);
+        } catch (err) {
+          toast(err.message || 'Vote failed');
+        } finally {
+          voting = false;
+          box.classList.remove('is-voting');
+        }
+      });
+    }
     box.appendChild(btn);
   }
-  const meta = `${totalVoters} vote${totalVoters === 1 ? '' : 's'}${m.poll.multi ? ' · multiple choices' : ''}`;
-  box.appendChild(el('div', 'poll-meta', meta));
+
+  if (!p.isChannel && totalVotes > 0) {
+    const meta = `${totalVotes.toLocaleString()} vote${totalVotes === 1 ? '' : 's'}`;
+    box.appendChild(el('div', 'poll-meta', meta));
+  }
   return box;
 }
 

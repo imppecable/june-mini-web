@@ -2242,45 +2242,148 @@
   color: var(--text-secondary);
 }
 
-/* Polls */
+/* Polls — WhatsApp Web / Android Parity */
 .poll-box {
-  min-width: min(210px, 58vw);
+  min-width: min(260px, 72vw);
+  width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  padding: 2px 0;
+  gap: 8px;
+  padding: 2px 0 4px;
 }
 
-.poll-q { font-weight: 600; font-size: 0.86rem; line-height: 1.25; }
+.poll-box.is-voting {
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.poll-q {
+  font-weight: 600;
+  font-size: 0.96rem;
+  line-height: 1.32;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.poll-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+  margin-top: -4px;
+  margin-bottom: 2px;
+}
+
+.poll-sub-ico {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-secondary);
+}
 
 .poll-opt {
-  position: relative;
-  overflow: hidden;
   width: 100%;
   text-align: left;
-  padding: 6px 8px;
-  border-radius: 7px;
-  border: 1px solid var(--border-strong);
-  background: rgba(0, 0, 0, 0.08);
+  padding: 6px 4px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  font-size: 0.8rem;
+  align-items: flex-start;
+  gap: 11px;
+  cursor: pointer;
+  transition: background 0.14s ease;
 }
 
-.poll-opt.mine { border-color: var(--accent); }
+.poll-opt:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.poll-opt:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.poll-opt:disabled {
+  cursor: default;
+}
+
+.poll-radio {
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+  margin-top: 2px;
+  border-radius: 50%;
+  border: 2px solid var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-color 0.16s ease, background 0.16s ease, transform 0.12s ease;
+}
+
+.poll-radio.checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.poll-opt-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.poll-opt-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.poll-opt-text {
+  font-size: 0.9rem;
+  line-height: 1.3;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.poll-opt-count {
+  flex: 0 0 auto;
+  font-size: 0.82rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.poll-opt.mine .poll-opt-count {
+  color: var(--text-primary);
+}
+
+.poll-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+[data-theme="light"] .poll-track {
+  background: rgba(0, 0, 0, 0.1);
+}
 
 .poll-bar {
-  position: absolute;
-  left: 0; top: 0; bottom: 0;
-  background: var(--accent-soft);
-  z-index: 0;
-  transition: width 0.2s ease;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.25s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.poll-opt span { position: relative; z-index: 1; }
-.poll-meta { font-size: 0.72rem; color: var(--text-secondary); }
+.poll-meta {
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+  padding-top: 2px;
+}
 
 /* Reactions: single unified capsule overlapping bottom edge like official WhatsApp */
 .msg-row.has-reactions {
@@ -2332,9 +2435,13 @@
   gap: 2px;
 }
 
-.rx-em {
+.rx-em,
+.rx-tab-em,
+.rx-list-emoji {
   display: inline-block;
   line-height: 1;
+  font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif;
+  font-variant-emoji: emoji;
 }
 
 .rx-total {
@@ -4779,6 +4886,21 @@ html.kb-open .rec-bar {
 .channel-icon-btn svg {
   width: 16px;
   height: 16px;
+}
+
+.channel-fwd-btn.has-count {
+  width: auto;
+  padding: 0 11px;
+  border-radius: 999px;
+  gap: 5px;
+}
+
+.ch-fwd-count {
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
 }
 
 /* ── Rich Link Preview Card (Channels, DMs & Groups) ─────────────────────── */
