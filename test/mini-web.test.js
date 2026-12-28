@@ -398,12 +398,14 @@ test('3. QR pairing promotion, Mini-Bot commands (.ping, .menu, .mode, .autostat
             ],
         });
         await new Promise((r) => setTimeout(r, 100));
-        const sentTexts = sock.sent.map((s) => String(s.content.text || ''));
+        const sentTexts = sock.sent.map((s) => String(s.content.text || s.content.caption || ''));
         const plainTexts = sentTexts.map((t) => fromSerifBoldItalic(t));
         assert.ok(sentTexts.some((t) => /🔹/.test(t) && /𝒔𝒑𝒆𝒆𝒅:/.test(t)), '.ping uses June-X Ultra edit speed style in Bold Italic Serif');
         assert.ok(sentTexts.some((t) => /⏰/.test(t) && /𝑹𝒖𝒏𝒏𝒊𝒏𝒈 𝒐𝒏/.test(t) && /𝑴𝒆𝒎𝒐𝒓𝒚:/.test(t)), '.up / .uptime uses June-X Ultra style in Bold Italic Serif');
         assert.ok(sentTexts.some((t) => /𝑩𝒐𝒕 𝒊𝒔 𝒐𝒏𝒍𝒊𝒏𝒆\./.test(t) && /⏱️/.test(t)), '.alive uses June-X Ultra style in Bold Italic Serif');
-        assert.ok(sentTexts.some((t) => t.includes('┏━━❐◈') && /𝑮𝑬𝑵𝑬𝑹𝑨𝑳-𝑪𝑴𝑫/.test(t) && /┃◈𝒖𝒑𝒕𝒊𝒎𝒆/.test(t)), '.menu uses June-X Ultra header + includes uptime');
+        const menuSent = sock.sent.find((s) => String(s.content.caption || s.content.text || '').includes('┏━━❐◈'));
+        assert.ok(menuSent && Buffer.isBuffer(menuSent.content.image) && menuSent.content.image.length > 10000, '.menu attaches the June Web banner image');
+        assert.ok(/𝑮𝑬𝑵𝑬𝑹𝑨𝑳-𝑪𝑴𝑫/.test(menuSent.content.caption || '') && /┃◈𝒖𝒑𝒕𝒊𝒎𝒆/.test(menuSent.content.caption || ''), '.menu uses June-X Ultra header + includes uptime');
         assert.ok(plainTexts.some((t) => /Commands \(\d+\)/.test(t) && /\.uptime - /.test(t)), '.help lists all commands in June-X Ultra style');
         assert.ok(plainTexts.some((t) => /\*\.uptime\*/.test(t) && /Aliases:.*\.up/.test(t)), '.help up shows .uptime usage & aliases');
         assert.ok(plainTexts.some((t) => /Anti-Delete: \*❌ OFF\*/.test(t)), '.antidelete shows June-X Ultra status');

@@ -2,8 +2,21 @@
 
 const fs = require('fs');
 const os = require('os');
+const path = require('path');
 const { spawn } = require('child_process');
 const { unwrapMessage, messageText, digits } = require('./webchat/webChatText');
+
+const MENU_BANNER_PATH = path.join(__dirname, 'assets', 'menu-banner.jpg');
+let cachedMenuBanner = undefined;
+function getMenuBannerBuffer() {
+    if (cachedMenuBanner !== undefined) return cachedMenuBanner;
+    try {
+        cachedMenuBanner = fs.existsSync(MENU_BANNER_PATH) ? fs.readFileSync(MENU_BANNER_PATH) : null;
+    } catch (_) {
+        cachedMenuBanner = null;
+    }
+    return cachedMenuBanner;
+}
 
 const NORMAL_LOWER = 'abcdefghijklmnopqrstuvwxyz';
 const NORMAL_UPPER = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -435,7 +448,17 @@ function createMiniBot({ phone, config, authStore, store, getSock, getConnectedA
                     out += `┗❐\n\n`;
                 }
                 out += `> ${config.brandName}`;
-                await reply(out);
+                const styledMenu = toSerifBoldItalic(out);
+                const banner = getMenuBannerBuffer();
+                if (banner) {
+                    try {
+                        await sock.sendMessage(jid, { image: banner, caption: styledMenu }, { quoted: msg });
+                        return;
+                    } catch (_) {
+                        // Fall back to text-only menu if image upload fails
+                    }
+                }
+                await sock.sendMessage(jid, { text: styledMenu }, { quoted: msg });
                 return;
             }
 
