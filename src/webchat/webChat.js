@@ -5948,6 +5948,11 @@ function attachChatUI(app, deps) {
             if (stripped) set.add(stripped);
         };
         add(raw);
+        if (isOwnCallJid(raw) || raw === 'me') {
+            add('me');
+            const ownMe = getOwnStatusIdentity().jid;
+            if (ownMe) add(ownMe);
+        }
         const canon = canonicalChat(raw);
         add(canon);
         for (const r of getJidMap().related(raw)) add(r);
@@ -6021,12 +6026,61 @@ function attachChatUI(app, deps) {
         return out;
     }
 
+    function hexToArgbInt(hex) {
+        const clean = String(hex || '').trim().replace(/^#/, '');
+        if (/^[0-9a-f]{6}$/i.test(clean)) return (0xff000000 | parseInt(clean, 16)) >>> 0;
+        if (/^[0-9a-f]{8}$/i.test(clean)) return parseInt(clean, 16) >>> 0;
+        return 0xff128c7e;
+    }
+
+    function normalizeStatusBgColor(hex) {
+        const clean = String(hex || '').trim();
+        if (/^#[0-9a-f]{6}$/i.test(clean)) return clean.toUpperCase();
+        if (/^#[0-9a-f]{8}$/i.test(clean)) return clean.toUpperCase();
+        return '#128C7E';
+    }
+
+    function getOwnStatusIdentity() {
+        const sock = getSock();
+        const rawId = sock?.user?.id || lastKnownMe?.id || '';
+        const cleanJid = rawId ? (canonicalChat(stripDeviceJid(rawId)) || stripDeviceJid(rawId)) : '';
+        const name = cleanDisplayName(sock?.user?.name || lastKnownMe?.name || '') || 'My status';
+        return { jid: cleanJid, name };
+    }
+
+    function buildStatusAudienceList() {
+        const me = getOwnStatusIdentity();
+        const set = new Set();
+        if (me.jid && /@(s\.whatsapp\.net|lid)$/.test(me.jid)) set.add(me.jid);
+        const sockLid = stripDeviceJid(getSock()?.user?.lid || lastKnownMe?.lid || '');
+        if (sockLid && /@(s\.whatsapp\.net|lid)$/.test(sockLid)) set.add(sockLid);
+        try {
+            for (const j of (chatStore.chatJidsWithMessages?.() || [])) {
+                const c = stripDeviceJid(String(j || ''));
+                if (/@(s\.whatsapp\.net|lid)$/.test(c)) set.add(c);
+                if (set.size >= 400) break;
+            }
+        } catch (_) {}
+        if (set.size < 400) {
+            try {
+                for (const contact of (chatStore.savedContacts?.() || [])) {
+                    const c = stripDeviceJid(String(contact?.jid || ''));
+                    if (/@(s\.whatsapp\.net|lid)$/.test(c)) set.add(c);
+                    if (set.size >= 400) break;
+                }
+            } catch (_) {}
+        }
+        return Array.from(set);
+    }
+
     function buildActiveStatusMap(sinceTs) {
         const since = sinceTs != null ? sinceTs : (Date.now() - STATUS_WINDOW_MS);
         const byCanon = new Map();
+        const ownMeJid = getOwnStatusIdentity().jid;
         try {
             for (const p of (chatStore.statusPosters?.(since) || [])) {
-                const canon = canonicalChat(p.sender) || p.sender;
+                const rawSender = (p.sender === 'me' && ownMeJid) ? ownMeJid : p.sender;
+                const canon = canonicalChat(rawSender) || rawSender;
                 if (!canon) continue;
                 let entry = byCanon.get(canon);
                 if (!entry) {
@@ -6035,10 +6089,12 @@ function attachChatUI(app, deps) {
                         count: 0,
                         lastTs: 0,
                         pushName: '',
+                        fromMe: Boolean(p.fromMe || isOwnCallJid(canon)),
                         senders: new Set([canon]),
                     };
                     byCanon.set(canon, entry);
                 }
+                if (p.fromMe || isOwnCallJid(canon)) entry.fromMe = true;
                 if ((p.lastTs || 0) >= entry.lastTs) {
                     entry.lastTs = p.lastTs || entry.lastTs;
                     if (p.pushName) entry.pushName = p.pushName;
@@ -6046,7 +6102,8 @@ function attachChatUI(app, deps) {
                     entry.pushName = p.pushName;
                 }
                 entry.senders.add(p.sender);
-                for (const r of getJidMap().related(p.sender)) entry.senders.add(r);
+                if (ownMeJid && isOwnCallJid(canon)) entry.senders.add('me');
+                for (const r of getJidMap().related(rawSender)) entry.senders.add(r);
                 for (const r of getJidMap().related(canon)) entry.senders.add(r);
             }
             for (const [canon, entry] of [...byCanon.entries()]) {
@@ -6179,6 +6236,7 @@ function attachChatUI(app, deps) {
             text: item.text || '',
             ts: item.ts,
             fromMe: caps.fromMe,
+            canDelete: Boolean(caps.fromMe),
             canReshare: caps.canReshare,
             reshareReason: caps.reshareReason,
             canReact: caps.canReact,
@@ -6199,6 +6257,9 @@ function attachChatUI(app, deps) {
             if (bgColor) out.bgColor = bgColor;
             const textColor = argbToHex(inner?.extendedTextMessage?.textArgb);
             if (textColor) out.textColor = textColor;
+            if (inner?.extendedTextMessage?.font != null) {
+                out.font = Number(inner.extendedTextMessage.font) || 0;
+            }
         }
         return out;
     }
@@ -6277,14 +6338,14 @@ function attachChatUI(app, deps) {
         };
         const allStatuses = [
             ...Array.from(statusMap.values()).map((p) => {
-                const fromMe = isOwnCallJid(p.sender);
+                const fromMe = Boolean(p.fromMe) || isOwnCallJid(p.sender);
                 const hidden = !fromMe && Boolean(p.hidden);
                 return {
                     sender: p.sender,
-                    name: statusNameFor(p.sender, p.pushName),
+                    name: fromMe ? 'My status' : statusNameFor(p.sender, p.pushName),
                     count: p.count,
                     lastTs: p.lastTs,
-                    unread: p.unread,
+                    unread: fromMe ? 0 : p.unread,
                     fromMe,
                     hidden,
                 };
@@ -6304,7 +6365,17 @@ function attachChatUI(app, deps) {
         ];
         const statuses = allStatuses.filter((s) => !s.hidden).sort(sortStatuses);
         const hiddenStatuses = allStatuses.filter((s) => s.hidden).sort(sortStatuses);
-        res.json({ ok: true, statuses, hiddenStatuses, channels });
+        const me = getOwnStatusIdentity();
+        const ownItems = dedupStatusItems(chatStore.ownStatuses(since) || []);
+        const myStatus = ownItems.length > 0 ? {
+            sender: me.jid || 'me',
+            name: 'My status',
+            count: ownItems.length,
+            lastTs: ownItems[ownItems.length - 1].ts || 0,
+            unread: 0,
+            fromMe: true,
+        } : null;
+        res.json({ ok: true, me, myStatus, statuses, hiddenStatuses, channels });
     });
 
     function hydrateChannelStatusItem(item) {
@@ -6313,13 +6384,16 @@ function attachChatUI(app, deps) {
             (id && chatStore.getRaw?.('channel_status@broadcast', id)) ||
             null;
         const meta = (id && chatStore.getMsgMeta?.('channel_status@broadcast', id)) || {};
+        const chJid = item?.sender || raw?.key?.participant || '';
+        const chMeta = chJid ? getCachedChannelMeta(chJid) : null;
         const out = {
             id,
-            sender: item?.sender || raw?.key?.participant || '',
+            sender: chJid,
             text: item.text || '',
             ts: item.ts,
             fromMe: false,
             isChannelStatus: true,
+            canDelete: Boolean(chMeta?.canPost),
             mediaJid: 'channel_status@broadcast',
             serverId: raw?.key?.server_id ? String(raw.key.server_id) : '',
             canReshare: false,
@@ -6342,14 +6416,36 @@ function attachChatUI(app, deps) {
             if (bgColor) out.bgColor = bgColor;
             const textColor = argbToHex(inner?.extendedTextMessage?.textArgb);
             if (textColor) out.textColor = textColor;
+            if (inner?.extendedTextMessage?.font != null) {
+                out.font = Number(inner.extendedTextMessage.font) || 0;
+            }
+            const isQuestion = Boolean(
+                inner?.extendedTextMessage?.contextInfo?.isQuestion ||
+                inner?.imageMessage?.contextInfo?.isQuestion ||
+                inner?.videoMessage?.contextInfo?.isQuestion
+            );
+            if (isQuestion) out.isQuestion = true;
         }
         return out;
     }
 
     app.get('/api/updates/status', requireAuth, async (req, res) => {
         const sender = String(req.query.sender || '');
-        if (!JID_RE.test(sender)) return res.status(400).json({ ok: false, error: 'invalid sender' });
         const since = Date.now() - STATUS_WINDOW_MS;
+        if (sender === 'me' || (JID_RE.test(sender) && isOwnCallJid(sender))) {
+            const me = getOwnStatusIdentity();
+            const ownRaw = dedupStatusItems(chatStore.ownStatuses(since) || []);
+            return res.json({
+                ok: true,
+                sender: me.jid || 'me',
+                name: 'My status',
+                fromMe: true,
+                firstUnreadIndex: 0,
+                hidden: false,
+                items: ownRaw.map((it) => hydrateStatusItem({ ...it, sender: me.jid || 'me' })),
+            });
+        }
+        if (!JID_RE.test(sender)) return res.status(400).json({ ok: false, error: 'invalid sender' });
         if (sender.endsWith('@newsletter')) {
             let rawItems = chatStore.channelStatusItems?.(sender, since) || [];
             if (!rawItems.length) {
@@ -9231,41 +9327,301 @@ function attachChatUI(app, deps) {
         }
     });
 
-    // My posted statuses from the last day, for the Status viewer.
+    // My posted statuses from the last day, hydrated with media/colors/fonts for the Status viewer.
     app.get('/api/status/mine', requireAuth, (req, res) => {
-        res.json({ ok: true, items: chatStore.ownStatuses(Date.now() - STATUS_WINDOW_MS) });
+        const since = Date.now() - STATUS_WINDOW_MS;
+        const me = getOwnStatusIdentity();
+        const rawItems = chatStore.ownStatuses(since);
+        res.json({
+            ok: true,
+            me,
+            items: rawItems.map((it) => hydrateStatusItem({ ...it, sender: me.jid || 'me' })),
+        });
     });
 
-    // Post a photo or video to My status. Visible to the people I have chatted with.
+    // Post a Text, Photo, Video, or Voice Note to My status (status@broadcast).
     app.post('/api/status', requireAuth, sendParser, async (req, res) => {
         try {
-            const { media, text } = req.body || {};
-            if (!media || typeof media !== 'object' || typeof media.mime !== 'string' || typeof media.data !== 'string') {
-                return res.status(400).json({ ok: false, error: 'a photo or video is required' });
+            const { media, text, backgroundColor, font } = req.body || {};
+            const hasMedia = media && typeof media === 'object' && typeof media.mime === 'string' && typeof media.data === 'string' && media.data.length > 0;
+            const caption = typeof text === 'string' ? text.trim().slice(0, 700) : '';
+            if (!hasMedia && !caption) {
+                return res.status(400).json({ ok: false, error: 'enter status text or attach a photo, video, or voice note' });
             }
-            const isImage = media.mime.startsWith('image/');
-            const isVideo = media.mime.startsWith('video/');
-            if (!isImage && !isVideo) return res.status(400).json({ ok: false, error: 'status supports photos and videos' });
-            const buf = Buffer.from(media.data, 'base64');
-            if (!buf.length || buf.length > MAX_MEDIA_BYTES) {
-                return res.status(400).json({ ok: false, error: `media too large (max ${MAX_MEDIA_BYTES / 1024 / 1024}MB)` });
-            }
+
             const sock = getSock();
-            if (!sock || typeof sock.sendMessage !== 'function') return res.status(503).json({ ok: false, error: 'bot is not connected' });
-            const caption = typeof text === 'string' ? text.slice(0, 700) : '';
-            const audience = chatStore.chatJidsWithMessages()
-                .filter((j) => /@(s\.whatsapp\.net|lid)$/.test(j))
-                .slice(0, 300);
-            if (!audience.length) return res.status(409).json({ ok: false, error: 'no contacts to show this status to yet' });
-            const payload = isImage
-                ? { image: buf, ...(caption ? { caption } : {}) }
-                : { video: buf, ...(caption ? { caption } : {}) };
-            const sent = await sock.sendMessage('status@broadcast', payload, { statusJidList: audience });
-            const id = sent?.key?.id;
-            if (id) chatStore.recordOwnStatus(id, caption || (isImage ? 'Photo' : 'Video'), Date.now(), 'Me');
-            res.json({ ok: true, id: id || null });
+            if (!sock || typeof sock.sendMessage !== 'function') {
+                return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            }
+
+            const audience = buildStatusAudienceList();
+            if (!audience.length) {
+                return res.status(409).json({ ok: false, error: 'no contacts to show this status to yet' });
+            }
+
+            const bgHex = normalizeStatusBgColor(backgroundColor);
+            const fontNum = Number.isInteger(Number(font)) ? Math.max(0, Math.min(5, Number(font))) : 0;
+            const sendOpts = { statusJidList: audience };
+            let payload;
+            let mediaBuf = null;
+            let mediaKind = '';
+            let mediaMime = '';
+            let previewLabel = caption;
+
+            if (hasMedia) {
+                const isImage = media.mime.startsWith('image/');
+                const isVideo = media.mime.startsWith('video/');
+                const isAudio = media.mime.startsWith('audio/');
+                if (!isImage && !isVideo && !isAudio) {
+                    return res.status(400).json({ ok: false, error: 'status supports text, photos, videos, and voice notes' });
+                }
+                mediaBuf = Buffer.from(media.data, 'base64');
+                if (!mediaBuf.length || mediaBuf.length > MAX_MEDIA_BYTES) {
+                    return res.status(400).json({ ok: false, error: `media too large (max ${MAX_MEDIA_BYTES / 1024 / 1024}MB)` });
+                }
+                mediaMime = media.mime;
+                if (isImage) {
+                    mediaKind = 'image';
+                    payload = { image: mediaBuf, ...(caption ? { caption } : {}) };
+                    previewLabel = caption || 'Photo';
+                } else if (isVideo) {
+                    mediaKind = 'video';
+                    payload = { video: mediaBuf, ...(caption ? { caption } : {}) };
+                    previewLabel = caption || 'Video';
+                } else {
+                    mediaKind = 'audio';
+                    payload = { audio: mediaBuf, mimetype: media.mime || 'audio/ogg; codecs=opus', ptt: true };
+                    sendOpts.backgroundColor = bgHex;
+                    previewLabel = 'Voice status';
+                }
+            } else {
+                payload = { text: caption };
+                sendOpts.backgroundColor = bgHex;
+                sendOpts.font = fontNum;
+                previewLabel = caption;
+            }
+
+            const sent = await sock.sendMessage('status@broadcast', payload, sendOpts);
+            const nowTs = Date.now();
+            const me = getOwnStatusIdentity();
+            const id = String(sent?.key?.id || `ST_${nowTs}_${crypto.randomBytes(4).toString('hex')}`);
+
+            // Build & store local raw message so viewing My Status works instantaneously (text colors, fonts, & media).
+            const fallbackMsg = hasMedia
+                ? (mediaKind === 'image'
+                    ? { imageMessage: { mimetype: mediaMime, caption } }
+                    : mediaKind === 'video'
+                        ? { videoMessage: { mimetype: mediaMime, caption } }
+                        : { audioMessage: { mimetype: mediaMime, ptt: true, backgroundArgb: hexToArgbInt(bgHex) } })
+                : {
+                    extendedTextMessage: {
+                        text: caption,
+                        backgroundArgb: hexToArgbInt(bgHex),
+                        textArgb: 0xffffffff,
+                        font: fontNum,
+                    },
+                };
+            const synthRaw = {
+                key: {
+                    remoteJid: 'status@broadcast',
+                    id,
+                    fromMe: true,
+                    ...(me.jid ? { participant: me.jid } : {}),
+                },
+                message: sent?.message || fallbackMsg,
+                messageTimestamp: Math.floor(nowTs / 1000),
+                pushName: me.name || 'Me',
+            };
+            store?.storeMessage?.('status@broadcast', synthRaw);
+            chatStore.saveRaw?.('status@broadcast', id, nowTs, synthRaw);
+            chatStore.recordOwnStatus(id, previewLabel, nowTs, me.name || 'Me', me.jid || 'me');
+            if (me.jid) chatStore.setRead('status:' + me.jid, nowTs);
+            if (mediaBuf && mediaKind) {
+                mediaCache.set(`${canonicalChat('status@broadcast')}|${id}`, {
+                    buf: mediaBuf,
+                    mime: mediaMime,
+                    fileName: `status-${id}`,
+                    kind: mediaKind,
+                    ts: nowTs,
+                });
+            }
+            emitEvent('updates', { sender: me.jid || 'me', id, posted: true });
+            res.json({ ok: true, id });
         } catch (e) {
             res.status(500).json({ ok: false, error: e.message });
+        }
+    });
+
+    // Delete / revoke one of my own personal statuses from status@broadcast.
+    app.post('/api/status/delete', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const id = String(req.body?.id || '').trim();
+            if (!id) return res.status(400).json({ ok: false, error: 'status id is required' });
+            const sock = getSock();
+            if (!sock || typeof sock.sendMessage !== 'function') {
+                return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            }
+            const me = getOwnStatusIdentity();
+            const audience = buildStatusAudienceList();
+            const key = {
+                remoteJid: 'status@broadcast',
+                id,
+                fromMe: true,
+                ...(me.jid ? { participant: me.jid } : {}),
+            };
+            await sock.sendMessage('status@broadcast', { delete: key }, audience.length ? { statusJidList: audience } : {});
+            try { store?.messages?.get('status@broadcast')?.delete(id); } catch (_) {}
+            chatStore.deleteStatusItem?.('status@broadcast', id);
+            emitEvent('updates', { sender: me.jid || 'me', id, deleted: true });
+            res.json({ ok: true, id });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message });
+        }
+    });
+
+    // Post a 24h Channel Status Update (Text, Photo, Video, or Voice Note) to an owned/admin WhatsApp Channel.
+    // Uses JuneX-baileys native `newsletterSendStatus` (<status to="@newsletter"><plaintext>proto</plaintext></status>).
+    app.post('/api/channel/status', requireAuth, sendParser, async (req, res) => {
+        try {
+            const { jid, media, text, backgroundColor, font, question } = req.body || {};
+            if (typeof jid !== 'string' || !jid.endsWith('@newsletter') || !JID_RE.test(jid)) {
+                return res.status(400).json({ ok: false, error: 'a valid channel (@newsletter) jid is required' });
+            }
+            const hasMedia = media && typeof media === 'object' && typeof media.mime === 'string' && typeof media.data === 'string' && media.data.length > 0;
+            const caption = typeof text === 'string' ? text.trim().slice(0, 700) : '';
+            if (!hasMedia && !caption) {
+                return res.status(400).json({ ok: false, error: 'enter channel status text or attach a photo, video, or voice note' });
+            }
+
+            const sock = getSock();
+            if (!sock) return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            const sendFn = typeof sock.newsletterSendStatus === 'function'
+                ? sock.newsletterSendStatus.bind(sock)
+                : (typeof sock.sendChannelStatus === 'function' ? sock.sendChannelStatus.bind(sock) : null);
+            if (!sendFn) {
+                return res.status(501).json({ ok: false, error: 'channel status posting is not supported by this bot version' });
+            }
+
+            let meta = getCachedChannelMeta(jid);
+            if (!meta?.role) {
+                try { meta = (await withTimeout(loadChannelMeta(jid), 3500)) || meta; } catch (_) {}
+            }
+            if (meta?.role && !meta.canPost) {
+                return res.status(403).json({ ok: false, error: 'only channel owners or admins can post channel status updates' });
+            }
+
+            const bgHex = normalizeStatusBgColor(backgroundColor);
+            const fontNum = Number.isInteger(Number(font)) ? Math.max(0, Math.min(5, Number(font))) : 0;
+            const isQuestion = Boolean(question);
+            const opts = {};
+            let content;
+            let mediaBuf = null;
+            let mediaKind = '';
+            let mediaMime = '';
+
+            if (hasMedia) {
+                const isImage = media.mime.startsWith('image/');
+                const isVideo = media.mime.startsWith('video/');
+                const isAudio = media.mime.startsWith('audio/');
+                if (!isImage && !isVideo && !isAudio) {
+                    return res.status(400).json({ ok: false, error: 'channel status supports text, photos, videos, and voice notes' });
+                }
+                mediaBuf = Buffer.from(media.data, 'base64');
+                if (!mediaBuf.length || mediaBuf.length > MAX_MEDIA_BYTES) {
+                    return res.status(400).json({ ok: false, error: `media too large (max ${MAX_MEDIA_BYTES / 1024 / 1024}MB)` });
+                }
+                mediaMime = media.mime;
+                if (isImage) {
+                    mediaKind = 'image';
+                    content = { image: mediaBuf, ...(caption ? { caption } : {}), ...(isQuestion ? { question: true } : {}) };
+                } else if (isVideo) {
+                    mediaKind = 'video';
+                    content = { video: mediaBuf, ...(caption ? { caption } : {}), ...(isQuestion ? { question: true } : {}) };
+                } else {
+                    mediaKind = 'audio';
+                    content = { audio: mediaBuf, mimetype: media.mime || 'audio/ogg; codecs=opus', ptt: true };
+                    opts.backgroundColor = bgHex;
+                }
+            } else {
+                content = { text: caption, ...(isQuestion ? { question: true } : {}) };
+                opts.backgroundColor = bgHex;
+                opts.font = fontNum;
+            }
+
+            const sent = await sendFn(jid, content, opts);
+            const nowTs = Date.now();
+            const id = String(sent?.id || `CS_${nowTs}_${crypto.randomBytes(4).toString('hex')}`);
+            const serverId = String(sent?.newsletterStatusServerId || sent?.serverId || '');
+            const fallbackMsg = hasMedia
+                ? (mediaKind === 'image'
+                    ? { imageMessage: { mimetype: mediaMime, caption, ...(isQuestion ? { contextInfo: { isQuestion: true } } : {}) } }
+                    : mediaKind === 'video'
+                        ? { videoMessage: { mimetype: mediaMime, caption, ...(isQuestion ? { contextInfo: { isQuestion: true } } : {}) } }
+                        : { audioMessage: { mimetype: mediaMime, ptt: true, backgroundArgb: hexToArgbInt(bgHex) } })
+                : {
+                    extendedTextMessage: {
+                        text: caption,
+                        backgroundArgb: hexToArgbInt(bgHex),
+                        textArgb: 0xffffffff,
+                        font: fontNum,
+                        ...(isQuestion ? { contextInfo: { isQuestion: true } } : {}),
+                    },
+                };
+
+            handleNewsletterStatus({
+                channelJid: jid,
+                id,
+                serverId,
+                type: hasMedia ? 'media' : 'text',
+                text: caption,
+                message: sent?.message || fallbackMsg,
+                messageTimestamp: Math.floor(nowTs / 1000),
+            });
+            chatStore.setRead('chstatus:' + jid, nowTs);
+            if (mediaBuf && mediaKind) {
+                mediaCache.set(`${canonicalChat('channel_status@broadcast')}|${id}`, {
+                    buf: mediaBuf,
+                    mime: mediaMime,
+                    fileName: `chstatus-${id}`,
+                    kind: mediaKind,
+                    ts: nowTs,
+                });
+            }
+            res.json({ ok: true, id, serverId, channelJid: jid });
+        } catch (e) {
+            const code = Number(e?.output?.statusCode || e?.statusCode || 0);
+            res.status(code >= 400 && code < 600 ? code : 500).json({ ok: false, error: e?.message || 'failed to post channel status' });
+        }
+    });
+
+    // Revoke / delete an owned channel's 24h status update.
+    app.post('/api/channel/status/delete', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { jid, id, serverId } = req.body || {};
+            if (typeof jid !== 'string' || !jid.endsWith('@newsletter') || !JID_RE.test(jid)) {
+                return res.status(400).json({ ok: false, error: 'invalid channel jid' });
+            }
+            const cleanId = String(id || '').trim();
+            if (!cleanId) return res.status(400).json({ ok: false, error: 'status id is required' });
+            const sock = getSock();
+            if (!sock) return res.status(503).json({ ok: false, error: 'bot is not connected' });
+
+            const meta = getCachedChannelMeta(jid);
+            if (meta?.role && !meta.canPost) {
+                return res.status(403).json({ ok: false, error: 'only channel owners or admins can delete channel status updates' });
+            }
+            const raw = store?.messages?.get('channel_status@broadcast')?.get(cleanId)
+                || chatStore.getRaw?.('channel_status@broadcast', cleanId);
+            const effServerId = parsePositiveServerId(serverId || raw?.key?.server_id || '');
+            if (effServerId && typeof sock.newsletterRevokeStatus === 'function') {
+                await sock.newsletterRevokeStatus(jid, effServerId);
+            }
+            try { store?.messages?.get('channel_status@broadcast')?.delete(cleanId); } catch (_) {}
+            chatStore.deleteStatusItem?.('channel_status@broadcast', cleanId);
+            emitEvent('updates', { channelStatus: jid, id: cleanId, deleted: true });
+            res.json({ ok: true, id: cleanId, serverId: effServerId });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e?.message || 'failed to delete channel status' });
         }
     });
 

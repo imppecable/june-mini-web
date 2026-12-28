@@ -9,6 +9,7 @@ import { state } from './state.js';
 let callbacks = {
   onOpenChat: () => {},
   onOpenStatus: () => {},
+  onAddStatus: () => {},
   onChatsUpdated: () => {},
 };
 
@@ -838,7 +839,9 @@ export function renderUpdates(force = false) {
 
   const sig = JSON.stringify([
     state.currentJid || '',
-    (data.statuses || []).map((s) => [s.sender, s.name, s.unread, s.lastTs, s.count]),
+    data.me?.jid || '',
+    data.myStatus ? [data.myStatus.sender, data.myStatus.count, data.myStatus.lastTs] : null,
+    (data.statuses || []).map((s) => [s.sender, s.name, s.unread, s.lastTs, s.count, s.fromMe]),
     (data.hiddenStatuses || []).map((s) => [s.sender, s.name, s.unread, s.lastTs, s.count]),
     (data.channels || []).map((c) => [c.jid, c.name, c.lastTs, c.preview, c.unread, c.canPost, c.statusCount || 0, c.statusUnread || 0]),
   ]);
@@ -850,6 +853,8 @@ export function renderUpdates(force = false) {
   box.textContent = '';
 
   box.appendChild(el('div', 'list-section-head', 'Status'));
+  const channels = data.channels || [];
+  const ownedChannels = channels.filter((c) => c.canPost);
   const statuses = [...(data.statuses || [])].sort((a, b) => {
     if (Boolean(a.fromMe) !== Boolean(b.fromMe)) return a.fromMe ? -1 : 1;
     const aUnread = (a.unread || 0) > 0 ? 1 : 0;
@@ -857,38 +862,94 @@ export function renderUpdates(force = false) {
     if (aUnread !== bUnread) return bUnread - aUnread;
     return (b.lastTs || 0) - (a.lastTs || 0);
   });
+  const myStatus = data.myStatus || statuses.find((s) => s.fromMe) || null;
+  const otherStatuses = statuses.filter((s) => !s.fromMe);
   const hiddenStatuses = [...(data.hiddenStatuses || [])];
-  if (!statuses.length && !hiddenStatuses.length) {
-    box.appendChild(el('div', 'list-empty', 'No recent status updates in the last 24 hours.'));
-  } else {
-    const strip = el('div', 'status-strip');
-    for (const s of statuses) {
-      const btn = el('button', 'status-item' + (s.unread > 0 ? ' unread' : ''));
-      btn.type = 'button';
-      const ring = el('span', 'status-ring');
-      ring.appendChild(createAvatar(s.sender, s.name || s.sender.split('@')[0]));
-      btn.append(ring, el('span', 'status-name', s.name || s.sender.split('@')[0]));
-      btn.addEventListener('click', () => callbacks.onOpenStatus(s));
-      strip.appendChild(btn);
-    }
-    if (hiddenStatuses.length > 0) {
-      const hidBtn = el('button', 'status-item status-item-hidden');
-      hidBtn.type = 'button';
-      hidBtn.title = `Hidden updates (${hiddenStatuses.length})`;
-      const ring = el('span', 'status-ring');
-      const disc = el('span', 'status-hidden-disc');
-      disc.innerHTML = iconHtml('eyeOff');
-      ring.appendChild(disc);
-      ring.appendChild(el('span', 'status-hidden-count', hiddenStatuses.length > 99 ? '99+' : String(hiddenStatuses.length)));
-      hidBtn.append(ring, el('span', 'status-name', 'Hidden'));
-      hidBtn.addEventListener('click', () => openHiddenUpdatesModal());
-      strip.appendChild(hidBtn);
-    }
-    box.appendChild(strip);
+
+  const strip = el('div', 'status-strip');
+
+  // 1. Personal "My status" / "Add status" tile (always shown, matching WhatsApp Web & Android)
+  {
+    const meJid = data.me?.jid || myStatus?.sender || 'me';
+    const meName = data.me?.name || 'My status';
+    const myTile = el('div', 'status-item status-item-add' + (myStatus ? ' has-own' : ''));
+    myTile.setAttribute('role', 'button');
+    myTile.tabIndex = 0;
+    myTile.title = myStatus ? 'View my status (tap + to add another)' : 'Add status update';
+
+    const ring = el('span', 'status-ring' + (myStatus ? ' own-active' : ' own-empty'));
+    ring.appendChild(createAvatar(meJid, meName));
+    const plusBadge = el('button', 'status-add-badge');
+    plusBadge.type = 'button';
+    plusBadge.title = 'Add status update';
+    plusBadge.setAttribute('aria-label', 'Add status update');
+    plusBadge.innerHTML = iconHtml('plus');
+    plusBadge.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      callbacks.onAddStatus('personal');
+    });
+    ring.appendChild(plusBadge);
+
+    myTile.append(ring, el('span', 'status-name', myStatus ? 'My status' : 'Add status'));
+    const openMy = () => {
+      if (myStatus) callbacks.onOpenStatus(myStatus);
+      else callbacks.onAddStatus('personal');
+    };
+    myTile.addEventListener('click', openMy);
+    myTile.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); openMy(); }
+    });
+    strip.appendChild(myTile);
   }
 
+  // 2. "Add channel status" tile (shown whenever user owns/admins at least one channel)
+  if (ownedChannels.length > 0) {
+    const primaryCh = ownedChannels[0];
+    const chTile = el('button', 'status-item status-item-add status-item-ch-add');
+    chTile.type = 'button';
+    chTile.title = ownedChannels.length === 1
+      ? `Add channel status to ${primaryCh.name}`
+      : `Add channel status (${ownedChannels.length} channels)`;
+
+    const ring = el('span', 'status-ring own-empty ch-add-ring');
+    ring.appendChild(createAvatar(primaryCh.jid, primaryCh.name || 'Channel'));
+    const plusBadge = el('span', 'status-add-badge');
+    plusBadge.innerHTML = iconHtml('plus');
+    ring.appendChild(plusBadge);
+
+    chTile.append(ring, el('span', 'status-name', 'Add channel'));
+    chTile.addEventListener('click', () => callbacks.onAddStatus('channel', primaryCh.jid));
+    strip.appendChild(chTile);
+  }
+
+  // 3. Contact statuses & active 24h channel statuses
+  for (const s of otherStatuses) {
+    const btn = el('button', 'status-item' + (s.unread > 0 ? ' unread' : ''));
+    btn.type = 'button';
+    const ring = el('span', 'status-ring');
+    ring.appendChild(createAvatar(s.sender, s.name || s.sender.split('@')[0]));
+    btn.append(ring, el('span', 'status-name', s.name || s.sender.split('@')[0]));
+    btn.addEventListener('click', () => callbacks.onOpenStatus(s));
+    strip.appendChild(btn);
+  }
+
+  // 4. Hidden / muted statuses tile
+  if (hiddenStatuses.length > 0) {
+    const hidBtn = el('button', 'status-item status-item-hidden');
+    hidBtn.type = 'button';
+    hidBtn.title = `Hidden updates (${hiddenStatuses.length})`;
+    const ring = el('span', 'status-ring');
+    const disc = el('span', 'status-hidden-disc');
+    disc.innerHTML = iconHtml('eyeOff');
+    ring.appendChild(disc);
+    ring.appendChild(el('span', 'status-hidden-count', hiddenStatuses.length > 99 ? '99+' : String(hiddenStatuses.length)));
+    hidBtn.append(ring, el('span', 'status-name', 'Hidden'));
+    hidBtn.addEventListener('click', () => openHiddenUpdatesModal());
+    strip.appendChild(hidBtn);
+  }
+  box.appendChild(strip);
+
   box.appendChild(el('div', 'list-section-head', 'Channels'));
-  const channels = data.channels || [];
   if (!channels.length) {
     box.appendChild(el('div', 'list-empty', 'No WhatsApp channels seen yet.'));
   } else {
@@ -930,9 +991,23 @@ export function renderUpdates(force = false) {
       setFormattedSingleLine(chPrevTxt, pv.text || '');
       prevEl.appendChild(chPrevTxt);
       r2.appendChild(prevEl);
-      if (unread > 0) {
+      if (unread > 0 || ch.canPost) {
         const badges = el('span', 'chat-badges');
-        badges.appendChild(el('span', 'unread-pill', unread > 99 ? '99+' : String(unread)));
+        if (ch.canPost) {
+          const addChBtn = el('button', 'ch-add-status-btn');
+          addChBtn.type = 'button';
+          addChBtn.title = `Add channel status to ${ch.name || 'channel'}`;
+          addChBtn.setAttribute('aria-label', `Add channel status to ${ch.name || 'channel'}`);
+          addChBtn.innerHTML = iconHtml('plus');
+          addChBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            callbacks.onAddStatus('channel', ch.jid);
+          });
+          badges.appendChild(addChBtn);
+        }
+        if (unread > 0) {
+          badges.appendChild(el('span', 'unread-pill', unread > 99 ? '99+' : String(unread)));
+        }
         r2.appendChild(badges);
       }
       col.append(r1, r2);

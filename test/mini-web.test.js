@@ -5948,6 +5948,195 @@ test('28. Mobile Chat Parity (#2/#3/#4): View-Once send, Disappearing timer API,
     }
 });
 
+test('29. Personal Status Add/Delete & Add Channel Status (Text/Photo/Voice/Question + Revoke + Updates UI)', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-status-add-test-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        socketFactory: mock.factory,
+        bootSaved: false,
+        silent: true,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+    const phone = '2348077766655';
+    const OWN_CHAN = '120363999111222333@newsletter';
+    const SUB_CHAN = '120363888111222333@newsletter';
+
+    try {
+        const pair = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'status-add-pass' },
+        });
+        assert.equal(pair.status, 200);
+        const cookie = pair.cookie;
+        const sock = mock.sockets.get(phone);
+        assert.ok(sock, 'Tenant socket online');
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Impeccable' };
+        sock.authState.creds.registered = true;
+
+        const sentMsgs = [];
+        const sentChStatuses = [];
+        const revokedChStatuses = [];
+
+        sock.sendMessage = async (jid, content, opts) => {
+            sentMsgs.push({ jid, content, opts });
+            return {
+                key: { id: `MY_ST_${sentMsgs.length}`, remoteJid: jid, fromMe: true },
+                messageTimestamp: Math.floor(Date.now() / 1000),
+            };
+        };
+        sock.newsletterMetadata = async (_type, jid) => {
+            if (jid === OWN_CHAN) {
+                return { id: OWN_CHAN, name: 'J.X.O', viewer_metadata: { role: 'OWNER' }, subscribers: 500 };
+            }
+            return { id: SUB_CHAN, name: 'ReadOnlyNews', viewer_metadata: { role: 'SUBSCRIBER' }, subscribers: 1200 };
+        };
+        sock.newsletterSendStatus = async (jid, content, opts) => {
+            sentChStatuses.push({ jid, content, opts });
+            const n = sentChStatuses.length;
+            return {
+                id: `CH_ST_${n}`,
+                channelJid: jid,
+                newsletterStatusServerId: String(400 + n),
+            };
+        };
+        sock.newsletterRevokeStatus = async (jid, serverId) => {
+            revokedChStatuses.push({ jid, serverId });
+        };
+
+        sock.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 80));
+
+        // 1. Post Personal Text Status (with custom color & font)
+        const txtRes = await reqJson(base, '/api/status', {
+            method: 'POST',
+            cookie,
+            body: { text: 'Merry Christmas from JuneX!', backgroundColor: '#C92A4A', font: 2 },
+        });
+        assert.equal(txtRes.status, 200);
+        assert.equal(txtRes.json.id, 'MY_ST_1');
+        assert.equal(sentMsgs[0].jid, 'status@broadcast');
+        assert.equal(sentMsgs[0].content.text, 'Merry Christmas from JuneX!');
+        assert.equal(sentMsgs[0].opts.backgroundColor, '#C92A4A');
+        assert.equal(sentMsgs[0].opts.font, 2);
+        assert.ok(sentMsgs[0].opts.statusJidList.includes(`${phone}@s.whatsapp.net`), 'Audience includes own JID');
+
+        // 2. Post Personal Photo Status & verify instant 0ms media playback from cache
+        const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+        const imgRes = await reqJson(base, '/api/status', {
+            method: 'POST',
+            cookie,
+            body: { text: 'Holiday vibe', media: { mime: 'image/png', data: tinyPng.toString('base64') } },
+        });
+        assert.equal(imgRes.status, 200);
+        assert.equal(imgRes.json.id, 'MY_ST_2');
+        assert.ok(Buffer.isBuffer(sentMsgs[1].content.image));
+
+        const mediaRes = await fetch(`${base}/api/media?jid=${encodeURIComponent('status@broadcast')}&id=MY_ST_2`, {
+            headers: { cookie },
+        });
+        assert.equal(mediaRes.status, 200, 'Own newly posted status photo streams immediately from cache');
+
+        // Verify /api/updates exposes `me` and `myStatus` + /api/updates/status hydrates bgColor/font/canDelete
+        const upd1 = await reqJson(base, '/api/updates', { cookie });
+        assert.equal(upd1.status, 200);
+        assert.equal(upd1.json.me?.jid, `${phone}@s.whatsapp.net`);
+        const ownRow = upd1.json.myStatus;
+        assert.ok(ownRow && ownRow.fromMe && ownRow.count === 2, 'Own statuses appear in /api/updates.myStatus');
+
+        const ownSlides = await reqJson(base, `/api/updates/status?sender=${encodeURIComponent(ownRow.sender)}`, { cookie });
+        assert.equal(ownSlides.status, 200);
+        const s1 = (ownSlides.json.items || []).find((i) => i.id === 'MY_ST_1');
+        assert.equal(s1?.bgColor, '#c92a4a');
+        assert.equal(s1?.font, 2);
+        assert.equal(s1?.canDelete, true);
+
+        // 3. Delete Personal Status
+        const delOwn = await reqJson(base, '/api/status/delete', {
+            method: 'POST',
+            cookie,
+            body: { id: 'MY_ST_1' },
+        });
+        assert.equal(delOwn.status, 200);
+        assert.equal(sentMsgs[2].jid, 'status@broadcast');
+        assert.equal(sentMsgs[2].content.delete?.id, 'MY_ST_1');
+        const ownAfterDel = await reqJson(base, '/api/status/mine', { cookie });
+        assert.equal((ownAfterDel.json.items || []).length, 1);
+
+        // 4. Add Channel Status (Text + Question on owned channel -> 200; subscriber-only channel -> 403)
+        const chDeny = await reqJson(base, '/api/channel/status', {
+            method: 'POST',
+            cookie,
+            body: { jid: SUB_CHAN, text: 'Not allowed' },
+        });
+        assert.equal(chDeny.status, 403, 'Non-admin channel status posting rejected with 403');
+
+        const chTxt = await reqJson(base, '/api/channel/status', {
+            method: 'POST',
+            cookie,
+            body: { jid: OWN_CHAN, text: 'What feature next?', backgroundColor: '#3B5BDB', font: 1, question: true },
+        });
+        assert.equal(chTxt.status, 200);
+        assert.equal(chTxt.json.id, 'CH_ST_1');
+        assert.equal(chTxt.json.serverId, '401');
+        assert.equal(sentChStatuses[0].jid, OWN_CHAN);
+        assert.equal(sentChStatuses[0].content.text, 'What feature next?');
+        assert.equal(sentChStatuses[0].content.question, true);
+        assert.equal(sentChStatuses[0].opts.backgroundColor, '#3B5BDB');
+        assert.equal(sentChStatuses[0].opts.font, 1);
+
+        // Add Channel Status (Photo)
+        const chImg = await reqJson(base, '/api/channel/status', {
+            method: 'POST',
+            cookie,
+            body: { jid: OWN_CHAN, text: 'Banner', media: { mime: 'image/png', data: tinyPng.toString('base64') } },
+        });
+        assert.equal(chImg.status, 200);
+        assert.equal(chImg.json.id, 'CH_ST_2');
+        assert.ok(Buffer.isBuffer(sentChStatuses[1].content.image));
+
+        // Verify /api/updates + /api/updates/status reflect new Channel Statuses immediately
+        const upd2 = await reqJson(base, '/api/updates', { cookie });
+        const chEntry = (upd2.json.channels || []).find((c) => c.jid === OWN_CHAN);
+        assert.ok(chEntry && chEntry.statusCount === 2, 'Owned channel reflects 2 active channel statuses');
+
+        const chSlides = await reqJson(base, `/api/updates/status?sender=${encodeURIComponent(OWN_CHAN)}`, { cookie });
+        assert.equal(chSlides.status, 200);
+        const cs1 = (chSlides.json.items || []).find((i) => i.id === 'CH_ST_1');
+        assert.equal(cs1?.bgColor, '#3b5bdb');
+        assert.equal(cs1?.font, 1);
+        assert.equal(cs1?.isQuestion, true);
+        assert.equal(cs1?.canDelete, true);
+        assert.equal(cs1?.serverId, '401');
+
+        // 5. Revoke / Delete Channel Status
+        const delCh = await reqJson(base, '/api/channel/status/delete', {
+            method: 'POST',
+            cookie,
+            body: { jid: OWN_CHAN, id: 'CH_ST_1', serverId: '401' },
+        });
+        assert.equal(delCh.status, 200);
+        assert.deepEqual(revokedChStatuses, [{ jid: OWN_CHAN, serverId: '401' }]);
+
+        // 6. Verify frontend assets carry Status Add + Add Channel Status hooks
+        const pubDir = path.join(__dirname, '..', 'src', 'webchat', 'public');
+        const html = fs.readFileSync(path.join(pubDir, 'index.html'), 'utf8');
+        const chatListJs = fs.readFileSync(path.join(pubDir, 'js', 'chatList.js'), 'utf8');
+        const modalsJs = fs.readFileSync(path.join(pubDir, 'js', 'modals.js'), 'utf8');
+        assert.match(html, /id="status-compose-modal"/);
+        assert.match(html, /id="sc-channel-bar"/);
+        assert.match(html, /id="sv-delete-btn"/);
+        assert.match(chatListJs, /Add channel/);
+        assert.match(chatListJs, /status-add-badge/);
+        assert.match(modalsJs, /\/api\/channel\/status/);
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

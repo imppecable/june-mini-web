@@ -7,7 +7,7 @@ import { state, getTheme, setTheme, isTouchDevice, getNotifPrefs, getFestiveMode
 import { initChatList, loadChats, renderChats, highlightActiveChat, loadUpdates, renderUpdates, markUpdatesTabSeen, loadCalls, renderCalls, applyLiveChatStatus } from './chatList.js';
 import { initMessages, loadMessages, renderMessages, renderPresence, renderHeaderAbout, applyLivePresence, triggerBusinessIntro, resetBusinessIntro, resetThreadDom, hydrateCachedThread, renderThreadSkeleton, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup, applyLiveStatusUpdate } from './messages.js';
 import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
-import { initModals, openForwardModal, openInfoModal, openStatusViewer, closeNewChat, closeStatusViewer } from './modals.js';
+import { initModals, openForwardModal, openInfoModal, openStatusViewer, openStatusComposer, closeNewChat, closeStatusViewer } from './modals.js';
 import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
 import { initSettings, openSettings, handleSettingsBack, isSettingsOpen } from './settings.js';
 import { initMetaAi, closeMetaAi, isMetaAiOpen, handleMetaAiProgress, handleMetaAiDone, handleMetaAiError, handleMetaAiSync } from './metaAi.js';
@@ -473,6 +473,7 @@ $('lo-reload')?.addEventListener('click', () => window.location.reload());
 initChatList({
   onOpenChat: openChat,
   onOpenStatus: openStatusViewer,
+  onAddStatus: openStatusComposer,
   onChatsUpdated: syncHeadStatusRing,
   onPlaceCall: (jid, opts) => placeCall(jid, opts),
 });

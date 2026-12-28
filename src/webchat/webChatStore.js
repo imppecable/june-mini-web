@@ -482,12 +482,12 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         }));
     }
 
-    // Statuses (status@broadcast), grouped by poster, newest first.
+    // Statuses (status@broadcast), grouped by poster (other contacts), newest first.
     function statusPosters(sinceTs) {
         return db.prepare(
             `SELECT sender, MAX(push_name) AS push_name, COUNT(*) AS n, MAX(ts) AS last_ts
                FROM webchat_messages
-              WHERE chat_jid = 'status@broadcast' AND from_me = 0 AND deleted = 0 AND ts > ?
+              WHERE chat_jid = 'status@broadcast' AND from_me = 0 AND sender != '' AND sender != 'status@broadcast' AND deleted = 0 AND ts > ?
               GROUP BY sender ORDER BY last_ts DESC LIMIT 200`
         ).all(Number(sinceTs) || 0).map((r) => ({
             sender: r.sender, pushName: r.push_name || '', count: r.n, lastTs: r.last_ts,
@@ -546,14 +546,25 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         } catch (_) { return []; }
     }
 
-    // Statuses I posted, kept so the Status viewer can show them.
-    function recordOwnStatus(msgId, text, ts, pushName) {
+    // Statuses I posted, kept so the Status viewer & Updates strip can show them immediately.
+    function recordOwnStatus(msgId, text, ts, pushName, senderJid) {
         try {
             db.prepare(
-                `INSERT OR IGNORE INTO webchat_messages (chat_jid, msg_id, from_me, sender, push_name, text, ts)
-                 VALUES ('status@broadcast', ?, 1, 'me', ?, ?, ?)`
-            ).run(String(msgId), pushName || '', text || '', Number(ts) || Date.now());
+                `INSERT OR REPLACE INTO webchat_messages (chat_jid, msg_id, from_me, sender, push_name, text, ts, deleted)
+                 VALUES ('status@broadcast', ?, 1, ?, ?, ?, ?, 0)`
+            ).run(String(msgId), String(senderJid || 'me'), pushName || '', text || '', Number(ts) || Date.now());
         } catch (_) {}
+    }
+    function deleteStatusItem(chatJid, msgId) {
+        if (!chatJid || !msgId) return false;
+        try {
+            const info = db.prepare(
+                `UPDATE webchat_messages SET deleted = 1 WHERE chat_jid = ? AND msg_id = ?`
+            ).run(String(chatJid), String(msgId));
+            return Number(info?.changes || 0) > 0;
+        } catch (_) {
+            return false;
+        }
     }
     function ownStatuses(sinceTs) {
         return db.prepare(
@@ -2261,6 +2272,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         savedContacts,
         chatJidsWithMessages,
         recordOwnStatus,
+        deleteStatusItem,
         ownStatuses,
         listCalls,
         prune,

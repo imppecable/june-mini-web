@@ -18,6 +18,7 @@ export function initModals(cbs) {
   bindInfoModal();
   bindStatusViewer();
   bindStatusCamera();
+  bindStatusComposer();
 }
 
 /* ── New Chat Sheet (with A-Z jump bar & direct number) ─────────────────── */
@@ -772,6 +773,51 @@ function bindStatusViewer() {
     ev.stopPropagation();
     svToggleLike();
   });
+
+  $('sv-add-btn')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const item = svItems[svIdx];
+    const isCh = Boolean(item?.isChannelStatus || String(svSender || '').endsWith('@newsletter'));
+    const chJid = isCh ? (item?.sender || svSender || '') : '';
+    closeStatusViewer();
+    openStatusComposer(isCh ? 'channel' : 'personal', chJid);
+  });
+
+  $('sv-delete-btn')?.addEventListener('click', async (ev) => {
+    ev.stopPropagation();
+    const item = svItems[svIdx];
+    if (!item || !item.canDelete) return;
+    svAddPause('delete');
+    const isCh = Boolean(item.isChannelStatus || String(svSender || '').endsWith('@newsletter'));
+    const label = isCh ? 'Delete this channel status update?' : 'Delete this status update?';
+    if (!window.confirm(label)) {
+      svRemovePause('delete');
+      return;
+    }
+    try {
+      if (isCh) {
+        await postJson('/api/channel/status/delete', {
+          jid: item.sender || svSender,
+          id: item.id,
+          serverId: item.serverId || '',
+        });
+      } else {
+        await postJson('/api/status/delete', { id: item.id });
+      }
+      toast('Status deleted');
+      svItems.splice(svIdx, 1);
+      callbacks.onStatusPosted?.();
+      if (!svItems.length) {
+        closeStatusViewer();
+      } else {
+        if (svIdx >= svItems.length) svIdx = svItems.length - 1;
+        showStatusSlide();
+      }
+    } catch (err) {
+      toast(err?.message || 'Could not delete status');
+      svRemovePause('delete');
+    }
+  });
   const reshareBtn = $('sv-reshare-btn');
   reshareBtn?.addEventListener('pointerdown', (ev) => ev.preventDefault());
   reshareBtn?.addEventListener('click', (ev) => {
@@ -936,11 +982,20 @@ function showStatusSlide() {
     }
     cap.textContent = item.text || '';
   } else {
-    const box = el('div', 'sv-text', item.text || '');
+    const box = el('div', 'sv-text' + (Number.isInteger(item.font) ? ` sv-font-${item.font}` : ''), item.text || '');
     if (item.bgColor) box.style.background = item.bgColor;
     if (item.textColor) box.style.color = item.textColor;
+    if (item.isQuestion) {
+      const qBadge = el('span', 'sv-q-badge', 'Question');
+      box.prepend(qBadge);
+    }
     stage.appendChild(box);
   }
+
+  const addBtn = $('sv-add-btn');
+  const delBtn = $('sv-delete-btn');
+  if (addBtn) addBtn.hidden = !Boolean(item.canDelete || item.fromMe);
+  if (delBtn) delBtn.hidden = !Boolean(item.canDelete);
 
   svRenderFooter(item);
 
@@ -995,13 +1050,29 @@ let capKind = 'image';
 let capFileName = '';
 let capDirectChatJid = null;
 let capDirectOnSent = null;
+let capStatusTarget = null; // null | { mode: 'personal' } | { mode: 'channel', jid, name }
 let capViewOnce = false;
 let shareTargets = new Set();
+
+function syncCapTargetPill() {
+  const pill = $('cap-target-pill');
+  if (!pill) return;
+  if (capStatusTarget?.mode === 'channel') {
+    pill.textContent = `Channel status · ${capStatusTarget.name || 'Channel'}`;
+    pill.hidden = false;
+  } else if (capStatusTarget?.mode === 'personal') {
+    pill.textContent = 'My status';
+    pill.hidden = false;
+  } else {
+    pill.textContent = '';
+    pill.hidden = true;
+  }
+}
 
 function syncCapViewOnceBtn() {
   const btn = $('cap-view-once');
   if (!btn) return;
-  const allow = Boolean(capDirectChatJid) && !String(capDirectChatJid).endsWith('@newsletter') && (capKind === 'image' || capKind === 'video');
+  const allow = Boolean(capDirectChatJid) && !capStatusTarget && !String(capDirectChatJid).endsWith('@newsletter') && (capKind === 'image' || capKind === 'video');
   btn.hidden = !allow;
   if (!allow) capViewOnce = false;
   btn.classList.toggle('active', capViewOnce);
@@ -1012,6 +1083,7 @@ function syncCapViewOnceBtn() {
 export function openChatCamera(jid, { onSent } = {}) {
   capDirectChatJid = jid || null;
   capDirectOnSent = typeof onSent === 'function' ? onSent : null;
+  capStatusTarget = null;
   capFileName = '';
   openCapture();
 }
@@ -1020,6 +1092,7 @@ export function openChatMediaPreview(file, jid, { onSent } = {}) {
   if (!file) return;
   capDirectChatJid = jid || null;
   capDirectOnSent = typeof onSent === 'function' ? onSent : null;
+  capStatusTarget = null;
   capFileName = file.name || '';
   showPreview(file, file.type?.startsWith('video/') ? 'video' : 'image');
 }
@@ -1028,6 +1101,7 @@ function bindStatusCamera() {
   $('status-camera')?.addEventListener('click', () => {
     capDirectChatJid = null;
     capDirectOnSent = null;
+    capStatusTarget = null;
     capFileName = '';
     openCamDialog();
   });
@@ -1040,6 +1114,7 @@ function bindStatusCamera() {
     closeCapture();
     capDirectChatJid = null;
     capDirectOnSent = null;
+    capStatusTarget = null;
   });
   $('cap-gallery')?.addEventListener('click', () => $('cap-file-gallery').click());
   $('cap-flip')?.addEventListener('click', () => { capFacing = capFacing === 'environment' ? 'user' : 'environment'; startCapStream(); });
@@ -1053,8 +1128,10 @@ function bindStatusCamera() {
     capFileName = '';
     capDirectChatJid = null;
     capDirectOnSent = null;
+    capStatusTarget = null;
     capViewOnce = false;
     syncCapViewOnceBtn();
+    syncCapTargetPill();
     $('cap-caption').value = '';
   });
   $('cap-view-once')?.addEventListener('click', () => {
@@ -1063,6 +1140,10 @@ function bindStatusCamera() {
     toast(capViewOnce ? 'View once enabled (photo/video disappears after opening)' : 'View once turned off');
   });
   $('cap-send')?.addEventListener('click', async () => {
+    if (capStatusTarget && capBlob) {
+      await sendDirectStatusMedia();
+      return;
+    }
     if (capDirectChatJid && capBlob) {
       await sendDirectChatMedia();
       return;
@@ -1107,13 +1188,19 @@ function closeCamDialog() {
   $('cam-dialog').hidden = true;
 }
 
+function getOwnedChannels() {
+  return (state.updates?.channels || []).filter((c) => c.canPost);
+}
+
 function renderCamList() {
   const body = $('cam-body');
   if (!body) return;
   body.textContent = '';
 
+  const ownedChans = getOwnedChannels();
+
   if (!capBlob) {
-    body.appendChild(el('div', 'nc-label', 'Capture or pick media'));
+    body.appendChild(el('div', 'nc-label', 'Create status'));
     const addAction = (title, sub, fn) => {
       const row = el('div', 'nc-row');
       const col = el('div', 'nc-text');
@@ -1122,6 +1209,16 @@ function renderCamList() {
       row.addEventListener('click', fn);
       body.appendChild(row);
     };
+    addAction('✏️ Add text / voice status', 'Post a colored text, photo, video or voice update to My status', () => {
+      closeCamDialog();
+      openStatusComposer('personal');
+    });
+    if (ownedChans.length > 0) {
+      addAction('📢 Add channel status', `Post a 24h status update to ${ownedChans.length === 1 ? ownedChans[0].name : `${ownedChans.length} owned channels`}`, () => {
+        closeCamDialog();
+        openStatusComposer('channel', ownedChans[0].jid);
+      });
+    }
     addAction('📷 Open camera', 'Take a photo or record video', () => { closeCamDialog(); openCapture(); });
     addAction('🖼️ Choose from gallery', 'Pick a photo or video from device', () => { closeCamDialog(); $('cap-file-gallery').click(); });
     addAction('👁️ View my posted statuses', 'See statuses you posted in the last 24h', openOwnStatuses);
@@ -1146,8 +1243,20 @@ function renderCamList() {
     body.appendChild(row);
   };
 
-  body.appendChild(el('div', 'nc-label', 'Share to'));
-  if (!q || 'my status'.includes(q)) toggleRow('status', 'My status', 'Visible to your WhatsApp contacts', null);
+  body.appendChild(el('div', 'nc-label', 'Status'));
+  if (!q || 'my status'.includes(q)) toggleRow('status', 'My status', 'Visible to your WhatsApp contacts (24h)', null);
+
+  const matchingOwned = ownedChans.filter((c) => !q || (c.name || '').toLowerCase().includes(q));
+  if (matchingOwned.length) {
+    body.appendChild(el('div', 'nc-label', 'Channel status (24h)'));
+    for (const ch of matchingOwned) {
+      toggleRow(`chstatus:${ch.jid}`, `${ch.name || ch.jid.split('@')[0]}`, '24h Channel status update', ch.jid);
+    }
+    body.appendChild(el('div', 'nc-label', 'Post to channel feed'));
+    for (const ch of matchingOwned) {
+      toggleRow(ch.jid, ch.name || ch.jid.split('@')[0], 'Channel post', ch.jid);
+    }
+  }
 
   const chats = state.chats.filter((c) => !c.jid.endsWith('@newsletter') && (!q || (c.name || '').toLowerCase().includes(q)));
   if (chats.length) {
@@ -1203,6 +1312,9 @@ async function sendSharedMedia() {
     for (const t of targets) {
       if (t === 'status') {
         await postJson('/api/status', { media: { mime, data }, text: caption });
+      } else if (String(t).startsWith('chstatus:')) {
+        const chJid = String(t).slice('chstatus:'.length);
+        await postJson('/api/channel/status', { jid: chJid, media: { mime, data }, text: caption });
       } else {
         await postJson('/api/send', { jid: t, text: caption, media: { mime, data, fileName: capKind === 'video' ? 'video.mp4' : 'photo.jpg' } });
       }
@@ -1217,6 +1329,41 @@ async function sendSharedMedia() {
     toast(err.message || 'Failed to send');
   } finally {
     $('share-send').disabled = false;
+  }
+}
+
+async function sendDirectStatusMedia() {
+  if (!capBlob || !capStatusTarget) return;
+  if (capBlob.size > 15 * 1024 * 1024) {
+    toast('File is too large (max 15 MB)');
+    return;
+  }
+  const target = capStatusTarget;
+  const caption = ($('cap-caption').value || '').trim();
+  const mime = capBlob.type || (capKind === 'video' ? 'video/mp4' : 'image/jpeg');
+  const sendBtn = $('cap-send');
+  if (sendBtn) sendBtn.disabled = true;
+  toast(target.mode === 'channel' ? 'Posting channel status…' : 'Posting status…');
+  try {
+    const data = await readAsBase64(capBlob);
+    if (target.mode === 'channel') {
+      await postJson('/api/channel/status', { jid: target.jid, media: { mime, data }, text: caption });
+      toast(`Channel status posted to ${target.name || 'channel'}`);
+    } else {
+      await postJson('/api/status', { media: { mime, data }, text: caption });
+      toast('Status posted');
+    }
+    capBlob = null;
+    capFileName = '';
+    capStatusTarget = null;
+    syncCapTargetPill();
+    $('cap-caption').value = '';
+    $('cap-preview').hidden = true;
+    callbacks.onStatusPosted?.();
+  } catch (err) {
+    toast(err?.message || 'Failed to post status');
+  } finally {
+    if (sendBtn) sendBtn.disabled = false;
   }
 }
 
@@ -1356,6 +1503,7 @@ function showPreview(blob, kind) {
   document.querySelectorAll('[data-edit-tool]').forEach((b) => { b.hidden = kind !== 'image'; });
   capViewOnce = false;
   syncCapViewOnceBtn();
+  syncCapTargetPill();
   $('cap-preview').hidden = false;
 }
 
@@ -1481,3 +1629,336 @@ function commitPhotoEdit() {
     if (blob) showPreview(blob, 'image');
   }, 'image/jpeg', 0.92);
 }
+
+/* ── Status Composer Modal (Personal Status & Add Channel Status) ───────── */
+const SC_COLORS = [
+  '#128C7E', '#075E54', '#C92A4A', '#3B5BDB',
+  '#7048E8', '#D97706', '#26353D', '#E64980',
+];
+const SC_FONTS = ['Sans', 'Serif', 'Bold', 'Mono', 'Script'];
+
+let scMode = 'personal'; // 'personal' | 'channel'
+let scTab = 'text'; // 'text' | 'media' | 'voice'
+let scChannelJid = '';
+let scBgColor = SC_COLORS[0];
+let scFontIdx = 0;
+let scQuestion = false;
+let scVoiceStream = null;
+let scVoiceRec = null;
+let scVoiceChunks = [];
+let scVoiceBlob = null;
+let scVoiceUrl = '';
+let scVoiceTimer = null;
+let scVoiceSec = 0;
+
+function scStopVoiceRecording(discard = false) {
+  if (scVoiceTimer) { clearInterval(scVoiceTimer); scVoiceTimer = null; }
+  if (scVoiceRec && scVoiceRec.state === 'recording') {
+    try { scVoiceRec.stop(); } catch (_) {}
+  }
+  scVoiceRec = null;
+  if (scVoiceStream) {
+    scVoiceStream.getTracks().forEach((t) => t.stop());
+    scVoiceStream = null;
+  }
+  $('sc-voice-rec-btn')?.classList.remove('recording');
+  if (discard) {
+    scVoiceBlob = null;
+    if (scVoiceUrl) { URL.revokeObjectURL(scVoiceUrl); scVoiceUrl = ''; }
+    const pv = $('sc-voice-preview');
+    if (pv) { pv.src = ''; pv.hidden = true; }
+    const rt = $('sc-voice-retake');
+    if (rt) rt.hidden = true;
+    scVoiceSec = 0;
+    const tm = $('sc-voice-timer');
+    if (tm) tm.textContent = '0:00';
+    const hn = $('sc-voice-hint');
+    if (hn) hn.textContent = 'Tap mic to record a voice status (up to 60s)';
+  }
+}
+
+function scFmtSec(s) {
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, '0')}`;
+}
+
+function scRenderSwatches() {
+  for (const id of ['sc-swatches', 'sc-voice-swatches']) {
+    const box = $(id);
+    if (!box) continue;
+    box.textContent = '';
+    for (const hex of SC_COLORS) {
+      const btn = el('button', 'sc-swatch' + (hex === scBgColor ? ' on' : ''));
+      btn.type = 'button';
+      btn.style.background = hex;
+      btn.title = hex;
+      btn.setAttribute('aria-label', `Background color ${hex}`);
+      btn.setAttribute('aria-checked', hex === scBgColor ? 'true' : 'false');
+      btn.addEventListener('click', () => {
+        scBgColor = hex;
+        scSyncVisuals();
+      });
+      box.appendChild(btn);
+    }
+  }
+}
+
+function scSyncVisuals() {
+  const textCanvas = $('sc-text-canvas');
+  if (textCanvas) {
+    textCanvas.style.background = scBgColor;
+    textCanvas.className = `sc-text-canvas sc-font-${scFontIdx}`;
+  }
+  const voiceCanvas = $('sc-voice-canvas');
+  if (voiceCanvas) voiceCanvas.style.background = scBgColor;
+  const fontBtn = $('sc-font-btn');
+  if (fontBtn) fontBtn.textContent = `Aa · ${SC_FONTS[scFontIdx] || 'Sans'}`;
+  const qBtn = $('sc-question-btn');
+  if (qBtn) {
+    qBtn.hidden = scMode !== 'channel';
+    qBtn.classList.toggle('active', scQuestion);
+    qBtn.setAttribute('aria-pressed', scQuestion ? 'true' : 'false');
+  }
+  scRenderSwatches();
+  scSyncFooter();
+}
+
+function scSelectedChannel() {
+  const owned = getOwnedChannels();
+  return owned.find((c) => c.jid === scChannelJid) || owned[0] || null;
+}
+
+function scRenderChannelPills() {
+  const bar = $('sc-channel-bar');
+  const box = $('sc-channel-pills');
+  if (!bar || !box) return;
+  const owned = getOwnedChannels();
+  if (scMode !== 'channel' || !owned.length) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  if (!owned.some((c) => c.jid === scChannelJid)) scChannelJid = owned[0].jid;
+  box.textContent = '';
+  for (const ch of owned) {
+    const pill = el('button', 'sc-ch-pill' + (ch.jid === scChannelJid ? ' on' : ''));
+    pill.type = 'button';
+    pill.append(
+      createAvatar(ch.jid, ch.name || ch.jid.split('@')[0], 'xs'),
+      el('span', 'sc-ch-pill-name', ch.name || ch.jid.split('@')[0])
+    );
+    pill.addEventListener('click', () => {
+      scChannelJid = ch.jid;
+      scRenderChannelPills();
+      scSyncFooter();
+    });
+    box.appendChild(pill);
+  }
+}
+
+function scSyncFooter() {
+  const hint = $('sc-foot-hint');
+  const send = $('sc-send');
+  const ch = scSelectedChannel();
+  if (hint) {
+    if (scMode === 'channel') {
+      hint.textContent = ch ? `Channel status · ${ch.name} (24h)` : 'No owned channels found';
+    } else {
+      hint.textContent = 'Visible to your WhatsApp contacts · 24h';
+    }
+  }
+  if (send) {
+    const hideSend = scTab === 'media';
+    send.hidden = hideSend;
+    const textVal = ($('sc-text-input')?.value || '').trim();
+    const canSend = scMode === 'channel' ? Boolean(ch) : true;
+    const hasContent = scTab === 'text' ? Boolean(textVal) : (scTab === 'voice' ? Boolean(scVoiceBlob) : false);
+    send.disabled = !canSend || !hasContent;
+  }
+}
+
+function scSetTab(tab) {
+  scTab = tab;
+  if (tab !== 'voice') scStopVoiceRecording(false);
+  for (const t of ['text', 'media', 'voice']) {
+    const b = $(`sc-tab-${t}`);
+    const p = $(`sc-pane-${t}`);
+    const on = t === tab;
+    if (b) { b.classList.toggle('on', on); b.setAttribute('aria-selected', on ? 'true' : 'false'); }
+    if (p) p.hidden = !on;
+  }
+  scSyncFooter();
+  if (tab === 'text') setTimeout(() => $('sc-text-input')?.focus(), 40);
+}
+
+export function closeStatusComposer() {
+  scStopVoiceRecording(true);
+  const modal = $('status-compose-modal');
+  if (modal) modal.hidden = true;
+}
+
+export function openStatusComposer(mode = 'personal', channelJid = '') {
+  const owned = getOwnedChannels();
+  if (mode === 'channel' && !owned.length) {
+    toast('You need to own or admin a WhatsApp Channel to post a channel status');
+    return;
+  }
+  scMode = mode === 'channel' ? 'channel' : 'personal';
+  scChannelJid = scMode === 'channel'
+    ? (channelJid && owned.some((c) => c.jid === channelJid) ? channelJid : owned[0]?.jid || '')
+    : '';
+  scQuestion = false;
+  scFontIdx = 0;
+  scBgColor = SC_COLORS[0];
+  scStopVoiceRecording(true);
+
+  const inp = $('sc-text-input');
+  if (inp) inp.value = '';
+  const title = $('sc-title');
+  if (title) title.textContent = scMode === 'channel' ? 'Add channel status' : 'Add status';
+  const sub = $('sc-sub');
+  if (sub) sub.textContent = scMode === 'channel' ? '24h update shown in followers’ Status tray' : 'Disappears after 24 hours';
+
+  scRenderChannelPills();
+  scSyncVisuals();
+  scSetTab('text');
+
+  const modal = $('status-compose-modal');
+  if (modal) modal.hidden = false;
+}
+
+async function scToggleVoiceRecord() {
+  const recBtn = $('sc-voice-rec-btn');
+  if (scVoiceRec && scVoiceRec.state === 'recording') {
+    scStopVoiceRecording(false);
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+    toast('Voice recording is not supported in this browser');
+    return;
+  }
+  scStopVoiceRecording(true);
+  try {
+    scVoiceStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const mime = MediaRecorder.isTypeSupported('audio/ogg; codecs=opus')
+      ? 'audio/ogg; codecs=opus'
+      : (MediaRecorder.isTypeSupported('audio/webm; codecs=opus') ? 'audio/webm; codecs=opus' : '');
+    scVoiceChunks = [];
+    scVoiceRec = mime ? new MediaRecorder(scVoiceStream, { mimeType: mime }) : new MediaRecorder(scVoiceStream);
+    scVoiceRec.ondataavailable = (ev) => { if (ev.data?.size) scVoiceChunks.push(ev.data); };
+    scVoiceRec.onstop = () => {
+      if (scVoiceChunks.length) {
+        scVoiceBlob = new Blob(scVoiceChunks, { type: scVoiceRec?.mimeType || mime || 'audio/webm' });
+        if (scVoiceUrl) URL.revokeObjectURL(scVoiceUrl);
+        scVoiceUrl = URL.createObjectURL(scVoiceBlob);
+        const pv = $('sc-voice-preview');
+        if (pv) { pv.src = scVoiceUrl; pv.hidden = false; }
+        const rt = $('sc-voice-retake');
+        if (rt) rt.hidden = false;
+        const hn = $('sc-voice-hint');
+        if (hn) hn.textContent = 'Voice status ready — preview or tap Send';
+      }
+      scSyncFooter();
+    };
+    scVoiceRec.start();
+    scVoiceSec = 0;
+    const tm = $('sc-voice-timer');
+    if (tm) tm.textContent = '0:00';
+    const hn = $('sc-voice-hint');
+    if (hn) hn.textContent = 'Recording… tap mic again to stop';
+    recBtn?.classList.add('recording');
+    scVoiceTimer = setInterval(() => {
+      scVoiceSec += 1;
+      if (tm) tm.textContent = scFmtSec(scVoiceSec);
+      if (scVoiceSec >= 60) scStopVoiceRecording(false);
+    }, 1000);
+  } catch (err) {
+    scStopVoiceRecording(true);
+    toast(err?.message || 'Could not access microphone');
+  }
+}
+
+async function scSubmitStatus() {
+  const sendBtn = $('sc-send');
+  const ch = scSelectedChannel();
+  if (scMode === 'channel' && !ch) {
+    toast('Select a channel first');
+    return;
+  }
+  const body = scMode === 'channel' ? { jid: ch.jid } : {};
+  if (scTab === 'text') {
+    const text = ($('sc-text-input')?.value || '').trim();
+    if (!text) return;
+    body.text = text;
+    body.backgroundColor = scBgColor;
+    body.font = scFontIdx;
+    if (scMode === 'channel' && scQuestion) body.question = true;
+  } else if (scTab === 'voice') {
+    if (!scVoiceBlob) return;
+    const data = await readAsBase64(scVoiceBlob);
+    body.media = { mime: scVoiceBlob.type || 'audio/ogg; codecs=opus', data };
+    body.backgroundColor = scBgColor;
+  } else {
+    return;
+  }
+
+  if (sendBtn) sendBtn.disabled = true;
+  toast(scMode === 'channel' ? 'Posting channel status…' : 'Posting status…');
+  try {
+    const endpoint = scMode === 'channel' ? '/api/channel/status' : '/api/status';
+    await postJson(endpoint, body);
+    closeStatusComposer();
+    toast(scMode === 'channel' ? `Channel status posted to ${ch.name}` : 'Status posted');
+    callbacks.onStatusPosted?.();
+  } catch (err) {
+    toast(err?.message || 'Could not post status');
+    scSyncFooter();
+  }
+}
+
+function bindStatusComposer() {
+  $('sc-close')?.addEventListener('click', closeStatusComposer);
+  $('status-compose-modal')?.addEventListener('click', (ev) => {
+    if (ev.target === $('status-compose-modal')) closeStatusComposer();
+  });
+  $('sc-tab-text')?.addEventListener('click', () => scSetTab('text'));
+  $('sc-tab-media')?.addEventListener('click', () => scSetTab('media'));
+  $('sc-tab-voice')?.addEventListener('click', () => scSetTab('voice'));
+  $('sc-text-input')?.addEventListener('input', scSyncFooter);
+  $('sc-font-btn')?.addEventListener('click', () => {
+    scFontIdx = (scFontIdx + 1) % SC_FONTS.length;
+    scSyncVisuals();
+  });
+  $('sc-question-btn')?.addEventListener('click', () => {
+    scQuestion = !scQuestion;
+    scSyncVisuals();
+  });
+  $('sc-pick-camera')?.addEventListener('click', () => {
+    const ch = scSelectedChannel();
+    capDirectChatJid = null;
+    capDirectOnSent = null;
+    capStatusTarget = scMode === 'channel' && ch
+      ? { mode: 'channel', jid: ch.jid, name: ch.name }
+      : { mode: 'personal' };
+    closeStatusComposer();
+    openCapture();
+  });
+  $('sc-pick-gallery')?.addEventListener('click', () => {
+    const ch = scSelectedChannel();
+    capDirectChatJid = null;
+    capDirectOnSent = null;
+    capStatusTarget = scMode === 'channel' && ch
+      ? { mode: 'channel', jid: ch.jid, name: ch.name }
+      : { mode: 'personal' };
+    closeStatusComposer();
+    $('cap-file-gallery')?.click();
+  });
+  $('sc-voice-rec-btn')?.addEventListener('click', scToggleVoiceRecord);
+  $('sc-voice-retake')?.addEventListener('click', () => {
+    scStopVoiceRecording(true);
+    scSyncFooter();
+  });
+  $('sc-send')?.addEventListener('click', scSubmitStatus);
+}
+

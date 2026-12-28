@@ -634,6 +634,8 @@
       <div id="sv-name"></div>
       <div id="sv-time"></div>
     </div>
+    <button id="sv-add-btn" class="icon-btn lb-btn" type="button" hidden title="Add another status" aria-label="Add another status" data-icon="plus"></button>
+    <button id="sv-delete-btn" class="icon-btn lb-btn sv-del-btn" type="button" hidden title="Delete status" aria-label="Delete status" data-icon="trash"></button>
     <button id="sv-hide-btn" class="icon-btn lb-btn sv-hide-btn" type="button" hidden title="Hide status updates" aria-label="Hide status updates" data-icon="eyeOff"></button>
   </div>
   <div id="sv-stage">
@@ -686,6 +688,75 @@
   </div>
 </div>
 
+<!-- Status Composer Modal (Personal Status & Add Channel Status) -->
+<div id="status-compose-modal" class="sc-overlay" hidden>
+  <div class="sc-card" role="dialog" aria-modal="true" aria-label="Add status">
+    <header class="sc-head">
+      <button id="sc-close" class="icon-btn sm" type="button" aria-label="Close" data-icon="close"></button>
+      <div class="sc-head-info">
+        <h2 id="sc-title">Add status</h2>
+        <span id="sc-sub" class="sc-sub">Disappears after 24 hours</span>
+      </div>
+      <div class="sc-tabs" role="tablist" aria-label="Status type">
+        <button id="sc-tab-text" class="sc-tab on" type="button" role="tab" aria-selected="true">Text</button>
+        <button id="sc-tab-media" class="sc-tab" type="button" role="tab" aria-selected="false">Photo/Video</button>
+        <button id="sc-tab-voice" class="sc-tab" type="button" role="tab" aria-selected="false">Voice</button>
+      </div>
+    </header>
+
+    <div id="sc-channel-bar" class="sc-channel-bar" hidden>
+      <span class="sc-channel-label">Channel</span>
+      <div id="sc-channel-pills" class="sc-channel-pills"></div>
+    </div>
+
+    <div id="sc-pane-text" class="sc-pane">
+      <div id="sc-text-canvas" class="sc-text-canvas sc-font-0">
+        <textarea id="sc-text-input" class="sc-text-input" placeholder="Type a status…" maxlength="700" rows="4" aria-label="Status text"></textarea>
+      </div>
+      <div class="sc-style-bar">
+        <button id="sc-font-btn" class="sc-pill-btn" type="button" title="Switch font">Aa · Sans</button>
+        <button id="sc-question-btn" class="sc-pill-btn" type="button" hidden aria-pressed="false" title="Post as a channel question status">❓ Question</button>
+        <div id="sc-swatches" class="sc-swatches" role="radiogroup" aria-label="Background color"></div>
+      </div>
+    </div>
+
+    <div id="sc-pane-media" class="sc-pane" hidden>
+      <div class="sc-media-picker">
+        <button id="sc-pick-camera" class="sc-media-card" type="button">
+          <span class="sc-media-ico" data-icon="camera"></span>
+          <span class="sc-media-title">Open Camera</span>
+          <span class="sc-media-sub">Take a photo or record video with editor</span>
+        </button>
+        <button id="sc-pick-gallery" class="sc-media-card" type="button">
+          <span class="sc-media-ico" data-icon="attGallery"></span>
+          <span class="sc-media-title">Photo or Video</span>
+          <span class="sc-media-sub">Pick from device gallery &amp; add caption</span>
+        </button>
+      </div>
+    </div>
+
+    <div id="sc-pane-voice" class="sc-pane" hidden>
+      <div id="sc-voice-canvas" class="sc-voice-canvas">
+        <div id="sc-voice-timer" class="sc-voice-timer">0:00</div>
+        <button id="sc-voice-rec-btn" class="sc-voice-rec-btn" type="button" aria-label="Record voice status">
+          <span data-icon="mic"></span>
+        </button>
+        <div id="sc-voice-hint" class="sc-voice-hint">Tap mic to record a voice status (up to 60s)</div>
+        <audio id="sc-voice-preview" class="sc-voice-preview" controls hidden></audio>
+        <button id="sc-voice-retake" class="sc-pill-btn" type="button" hidden>Record again</button>
+      </div>
+      <div class="sc-style-bar">
+        <div id="sc-voice-swatches" class="sc-swatches" role="radiogroup" aria-label="Voice background color"></div>
+      </div>
+    </div>
+
+    <footer class="sc-foot">
+      <span id="sc-foot-hint" class="sc-foot-hint">Visible to your WhatsApp contacts</span>
+      <button id="sc-send" class="send-circle" type="button" aria-label="Post status" data-icon="send"></button>
+    </footer>
+  </div>
+</div>
+
 <!-- Status Share / Camera Picker Sheet -->
 <div id="cam-dialog" class="sheet-overlay" hidden>
   <div class="sheet-card" role="dialog" aria-modal="true" aria-label="Status">
@@ -734,6 +805,7 @@
 <div id="cap-preview" class="cap-overlay" hidden>
   <div class="cap-top">
     <button id="cap-retake" class="cap-btn" type="button" aria-label="Retake" data-icon="close"></button>
+    <span id="cap-target-pill" class="cap-target-pill" hidden></span>
     <div class="cap-tools">
       <button type="button" data-edit-tool="crop">Crop</button>
       <button type="button" data-edit-tool="draw">Draw</button>
