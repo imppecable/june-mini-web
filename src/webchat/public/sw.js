@@ -1,19 +1,146 @@
 // June Chat Service Worker — True Background Web Push (works even when browser is closed),
 // native Android & Desktop notifications with sound, vibration, monochrome /badge-96.png,
-// and click-to-open-chat navigation without caching stale assets.
+// click-to-open-chat navigation, and 0 ms Stale-While-Revalidate avatar CacheStorage.
+
+const AVATAR_CACHE = 'june-avatars-v1';
+const AVATAR_CACHE_MAX = 450;
+const AVATAR_REVALIDATE_MIN_MS = 30 * 60 * 1000;
+const lastAvatarRevalidated = new Map();
+
+function canonicalAvatarKey(url) {
+  const jid = url.searchParams.get('jid') || '';
+  if (!jid) return null;
+  const size = url.searchParams.get('size');
+  const qs = size ? `?jid=${encodeURIComponent(jid)}&size=${encodeURIComponent(size)}` : `?jid=${encodeURIComponent(jid)}`;
+  return new Request(`${url.origin}/api/avatar${qs}`, { method: 'GET' });
+}
+
+async function trimAvatarCache(cache) {
+  try {
+    const keys = await cache.keys();
+    if (keys.length <= AVATAR_CACHE_MAX) return;
+    const drop = keys.length - AVATAR_CACHE_MAX;
+    for (let i = 0; i < drop; i++) {
+      await cache.delete(keys[i]);
+    }
+  } catch (_) {}
+}
+
+async function revalidateAvatar(cache, cacheKey, cachedResp) {
+  const urlKey = cacheKey.url;
+  const now = Date.now();
+  const prev = lastAvatarRevalidated.get(urlKey) || 0;
+  if (now - prev < AVATAR_REVALIDATE_MIN_MS) return;
+  lastAvatarRevalidated.set(urlKey, now);
+  try {
+    const headers = new Headers();
+    const etag = cachedResp?.headers?.get('etag');
+    if (etag) headers.set('If-None-Match', etag);
+    const net = await fetch(new Request(urlKey, {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-cache',
+      headers,
+    }));
+    if (net.status === 200) {
+      await cache.put(cacheKey, net.clone());
+      await trimAvatarCache(cache);
+    } else if (net.status === 404) {
+      await cache.delete(cacheKey);
+    }
+  } catch (_) {}
+}
 
 self.addEventListener('install', () => {
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil((async () => {
+    try {
+      const names = await caches.keys();
+      await Promise.all(
+        names
+          .filter((n) => n.startsWith('june-avatars-') && n !== AVATAR_CACHE)
+          .map((n) => caches.delete(n))
+      );
+    } catch (_) {}
+    await self.clients.claim();
+  })());
 });
 
 self.addEventListener('message', (event) => {
-  if (event.data?.type === 'SKIP_WAITING') {
+  const data = event.data || {};
+  if (data.type === 'SKIP_WAITING') {
     self.skipWaiting();
+  } else if (data.type === 'CLEAR_AVATAR_CACHE') {
+    lastAvatarRevalidated.clear();
+    event.waitUntil(caches.delete(AVATAR_CACHE).catch(() => {}));
+  } else if (data.type === 'INVALIDATE_AVATAR' && data.jid) {
+    event.waitUntil((async () => {
+      try {
+        const cache = await caches.open(AVATAR_CACHE);
+        const keyUrl = `${self.location.origin}/api/avatar?jid=${encodeURIComponent(data.jid)}`;
+        lastAvatarRevalidated.delete(keyUrl);
+        await cache.delete(new Request(keyUrl, { method: 'GET' }));
+      } catch (_) {}
+    })());
   }
+});
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  let url;
+  try { url = new URL(req.url); } catch (_) { return; }
+  if (url.origin !== self.location.origin || url.pathname !== '/api/avatar') return;
+
+  const cacheKey = canonicalAvatarKey(url);
+  if (!cacheKey) return;
+  const forceFresh = url.searchParams.has('v') || url.searchParams.has('refresh');
+
+  event.respondWith((async () => {
+    let cache;
+    try {
+      cache = await caches.open(AVATAR_CACHE);
+    } catch (_) {
+      return fetch(req);
+    }
+
+    if (forceFresh) {
+      try {
+        const net = await fetch(req);
+        if (net.status === 200) {
+          lastAvatarRevalidated.set(cacheKey.url, Date.now());
+          event.waitUntil(cache.put(cacheKey, net.clone()).then(() => trimAvatarCache(cache)).catch(() => {}));
+        } else if (net.status === 404) {
+          event.waitUntil(cache.delete(cacheKey).catch(() => {}));
+        }
+        return net;
+      } catch (_) {
+        const fallback = await cache.match(cacheKey);
+        if (fallback) return fallback;
+        return new Response('no avatar', { status: 404 });
+      }
+    }
+
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      event.waitUntil(revalidateAvatar(cache, cacheKey, cached));
+      return cached;
+    }
+
+    try {
+      const net = await fetch(req);
+      if (net.status === 200) {
+        lastAvatarRevalidated.set(cacheKey.url, Date.now());
+        event.waitUntil(cache.put(cacheKey, net.clone()).then(() => trimAvatarCache(cache)).catch(() => {}));
+      }
+      return net;
+    } catch (_) {
+      return new Response('no avatar', { status: 404 });
+    }
+  })());
 });
 
 self.addEventListener('push', (event) => {

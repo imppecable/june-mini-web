@@ -1,7 +1,7 @@
 // Main App Bootstrap: Navigation, Mobile Back Button, VisualViewport, Theme & Real-Time SSE
 
 import { api, postJson, createEventStream } from './api.js';
-import { $, createAvatar, toast } from './dom.js';
+import { $, createAvatar, invalidateAvatar, toast } from './dom.js';
 import { hydrateIcons, iconHtml } from './icons.js';
 import { state, getTheme, setTheme, isTouchDevice, getNotifPrefs, getFestiveMode, setFestiveMode } from './state.js';
 import { initChatList, loadChats, renderChats, highlightActiveChat, loadUpdates, renderUpdates, markUpdatesTabSeen, loadCalls, renderCalls, applyLiveChatStatus } from './chatList.js';
@@ -409,6 +409,10 @@ $('mobile-theme-btn')?.addEventListener('click', toggleTheme);
 
 /* ── Settings & Logout ──────────────────────────────────────────────────── */
 async function doLogout() {
+  try {
+    navigator.serviceWorker?.controller?.postMessage({ type: 'CLEAR_AVATAR_CACHE' });
+    if (typeof caches !== 'undefined') await caches.delete('june-avatars-v1').catch(() => {});
+  } catch (_) {}
   try { await postJson('/api/logout', {}); } catch (_) {}
   window.location.replace('/login');
 }
@@ -624,6 +628,11 @@ const sse = createEventStream({
     scheduleUpdatesRefresh();
   },
   status: () => loadStatus(),
+  avatar: (payload) => {
+    if (payload?.jid) {
+      invalidateAvatar(payload.jid, { version: payload.v || Date.now(), removed: !!payload.removed });
+    }
+  },
   meta_ai_progress: (payload) => handleMetaAiProgress(payload),
   meta_ai_done: (payload) => handleMetaAiDone(payload),
   meta_ai_error: (payload) => handleMetaAiError(payload),

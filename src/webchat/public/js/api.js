@@ -73,7 +73,7 @@ export function createEventStream(handlers = {}) {
       lastEventAt = Date.now();
     });
 
-    for (const type of ['message', 'chats', 'presence', 'calls', 'voip', 'updates', 'status', 'meta_ai_progress', 'meta_ai_done', 'meta_ai_error', 'meta_ai_sync']) {
+    for (const type of ['message', 'chats', 'avatar', 'presence', 'calls', 'voip', 'updates', 'status', 'meta_ai_progress', 'meta_ai_done', 'meta_ai_error', 'meta_ai_sync']) {
       es.addEventListener(type, (ev) => {
         lastEventAt = Date.now();
         let payload = {};

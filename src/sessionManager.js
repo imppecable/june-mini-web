@@ -717,6 +717,11 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             if (!isCurrent()) return;
             try { Promise.resolve(sess.webChatHandle?.refreshBlocklist?.(sock, { force: true })).catch(() => {}); } catch (_) {}
         });
+
+        sock.ws?.on?.('CB:notification,type:picture', (node) => {
+            if (!isCurrent()) return;
+            try { sess.webChatHandle?.handleRawPictureNotification?.(node); } catch (_) {}
+        });
     }
 
     function scheduleReconnect(sess, delayMs, opts = {}) {

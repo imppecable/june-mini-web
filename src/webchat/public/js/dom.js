@@ -121,30 +121,129 @@ export function avatarInitial(name) {
 const failedAvatars = new Set();
 const loadedAvatars = new Set();
 const preloadingAvatars = new Set();
+const avatarVersions = new Map(); // jid -> cache-buster timestamp when changed live
 
-// Quietly pre-warm avatar images in browser cache before the user opens Updates/Calls tabs.
+export function avatarUrl(jid) {
+  const key = String(jid || '');
+  if (!key) return '';
+  const v = avatarVersions.get(key);
+  return `/api/avatar?jid=${encodeURIComponent(key)}${v ? `&v=${encodeURIComponent(v)}` : ''}`;
+}
+
+// Quietly pre-warm avatar images in browser + Service Worker cache (returns Promise).
 export function preloadAvatar(jid) {
   const key = String(jid || '');
-  if (!key || loadedAvatars.has(key) || failedAvatars.has(key) || preloadingAvatars.has(key)) return;
+  if (!key || loadedAvatars.has(key) || failedAvatars.has(key) || preloadingAvatars.has(key)) {
+    return Promise.resolve();
+  }
   preloadingAvatars.add(key);
-  const img = new Image();
-  img.decoding = 'async';
-  img.onload = () => {
-    preloadingAvatars.delete(key);
-    loadedAvatars.add(key);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.decoding = 'async';
+    img.onload = () => {
+      preloadingAvatars.delete(key);
+      loadedAvatars.add(key);
+      resolve();
+    };
+    img.onerror = () => {
+      preloadingAvatars.delete(key);
+      failedAvatars.add(key);
+      resolve();
+    };
+    img.src = avatarUrl(key);
+  });
+}
+
+// Batched background pre-warmer for active chats, archived chats, and channels so
+// switching to Archived or scrolling displays profile pictures in 0 ms.
+let batchQueue = [];
+let batchSeen = new Set();
+let batchActive = false;
+
+export function preloadAvatarsBatch(jids, { concurrency = 6 } = {}) {
+  const list = Array.isArray(jids) ? jids : [];
+  for (const raw of list) {
+    const key = String(raw || '');
+    if (!key || loadedAvatars.has(key) || failedAvatars.has(key) || preloadingAvatars.has(key) || batchSeen.has(key)) {
+      continue;
+    }
+    batchSeen.add(key);
+    batchQueue.push(key);
+  }
+  if (batchActive || !batchQueue.length) return;
+  batchActive = true;
+  const run = () => {
+    const workers = Array.from({ length: Math.min(concurrency, batchQueue.length) }, async () => {
+      while (batchQueue.length) {
+        const next = batchQueue.shift();
+        if (!next) continue;
+        await preloadAvatar(next);
+        batchSeen.delete(next);
+      }
+    });
+    Promise.all(workers).finally(() => {
+      batchActive = false;
+      if (batchQueue.length) preloadAvatarsBatch([], { concurrency });
+    });
   };
-  img.onerror = () => {
-    preloadingAvatars.delete(key);
+  if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback(run, { timeout: 600 });
+  } else {
+    setTimeout(run, 80);
+  }
+}
+
+// Live profile picture change handler (driven by SSE `avatar` event).
+// Refreshes every mounted `.avatar[data-jid="..."]` in-place without reloading the page.
+export function invalidateAvatar(jid, { version = Date.now(), removed = false } = {}) {
+  const key = String(jid || '');
+  if (!key) return;
+  loadedAvatars.delete(key);
+  failedAvatars.delete(key);
+  preloadingAvatars.delete(key);
+  batchSeen.delete(key);
+
+  if (removed) {
     failedAvatars.add(key);
-  };
-  img.src = `/api/avatar?jid=${encodeURIComponent(key)}`;
+    avatarVersions.delete(key);
+    try {
+      navigator.serviceWorker?.controller?.postMessage({ type: 'INVALIDATE_AVATAR', jid: key });
+    } catch (_) {}
+  } else {
+    avatarVersions.set(key, String(version));
+  }
+
+  const boxes = document.querySelectorAll('.avatar[data-jid]');
+  for (const box of boxes) {
+    if (box.dataset.jid !== key) continue;
+    const oldImg = box.querySelector('img');
+    if (removed) {
+      if (oldImg) oldImg.remove();
+      continue;
+    }
+    const img = document.createElement('img');
+    img.alt = '';
+    img.decoding = 'async';
+    img.onload = () => {
+      loadedAvatars.add(key);
+      img.classList.add('loaded');
+      if (oldImg && oldImg.parentNode === box) oldImg.remove();
+    };
+    img.onerror = () => {
+      failedAvatars.add(key);
+      img.remove();
+      if (oldImg && oldImg.parentNode === box) oldImg.remove();
+    };
+    img.src = avatarUrl(key);
+    box.appendChild(img);
+  }
 }
 
 // Return an avatar URL for OS notifications only when known valid, else fallback to app icon (avoids 404 delays).
 export function getNotifIconUrl(jid) {
   const key = String(jid || '');
   if (key && loadedAvatars.has(key) && !failedAvatars.has(key)) {
-    return `/api/avatar?jid=${encodeURIComponent(key)}`;
+    return avatarUrl(key);
   }
   return '/icon-192.png';
 }
@@ -183,7 +282,6 @@ export function updateAvatar(box, jid, name) {
   const img = document.createElement('img');
   img.alt = '';
   img.decoding = 'async';
-  img.loading = 'lazy';
   if (loadedAvatars.has(key)) img.classList.add('loaded');
   img.onload = () => {
     loadedAvatars.add(key);
@@ -193,7 +291,11 @@ export function updateAvatar(box, jid, name) {
     failedAvatars.add(key);
     img.remove();
   };
-  img.src = `/api/avatar?jid=${encodeURIComponent(key)}`;
+  img.src = avatarUrl(key);
+  if (img.complete && img.naturalWidth > 0) {
+    loadedAvatars.add(key);
+    img.classList.add('loaded');
+  }
   box.appendChild(img);
 }
 

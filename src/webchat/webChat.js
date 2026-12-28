@@ -88,7 +88,8 @@ const MAX_GROUP_NAME_FETCHES = 25;
 const MEDIA_CACHE_TTL_MS = 30 * 60 * 1000;
 const MEDIA_CACHE_MAX_ENTRIES = 100;
 const MEDIA_CACHE_MAX_BYTES = 200 * 1024 * 1024;
-const AVATAR_CACHE_TTL_MS = 60 * 60 * 1000;
+const AVATAR_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const AVATAR_MISSING_TTL_MS = 6 * 60 * 60 * 1000;
 const AVATAR_CACHE_MAX = 200;
 const PRESENCE_TTL_MS = 20 * 1000;
 const JID_RE = /^[0-9]{5,20}@(s\.whatsapp\.net|g\.us|lid|newsletter|bot)$/;
@@ -684,10 +685,14 @@ function attachChatUI(app, deps) {
     let presenceExplicitlyHidden = false;
     const maxMediaEntries = Number(deps?.mediaCacheMaxEntries) || (trustTenantAuth ? 24 : MEDIA_CACHE_MAX_ENTRIES);
     const maxMediaBytes = Number(deps?.mediaCacheMaxBytes) || (trustTenantAuth ? 6 * 1024 * 1024 : MEDIA_CACHE_MAX_BYTES);
-    const maxAvatarEntries = Number(deps?.avatarCacheMax) || (trustTenantAuth ? 40 : AVATAR_CACHE_MAX);
+    const maxAvatarEntries = Number(deps?.avatarCacheMax) || (trustTenantAuth ? 120 : AVATAR_CACHE_MAX);
     const mediaCache = new Map();  // `${jid}|${msgId}` -> { buf, mime, fileName, kind, size, ts }
     let mediaCacheBytes = 0;
-    const avatarCache = new Map(); // jid -> { buf, mime, ts }
+    const avatarCache = new Map(); // cacheKey -> { buf, mime, etag, missing, ts }
+    const avatarInFlight = new Map(); // cacheKey -> Promise<entry|null>
+    const avatarPrewarmQueue = new Set();
+    let avatarPrewarmTimer = null;
+    let avatarPrewarmRunning = false;
     const jsonParser = express.json({ limit: '64kb' });
     const sendParser = express.json({ limit: '25mb' }); // room for base64 media
     const readMarked = new Set(); // `${jid}|${msgId}` already sent read receipts this session
@@ -3524,6 +3529,7 @@ function attachChatUI(app, deps) {
                 log(`[ WEB ] Chat bootstrap complete: ${groupsSynced} groups, ${chatsCount} chats, ${contactsCount} contacts`, 'green');
                 emitEvent('chats', { synced: true, groupsSynced });
                 emitEvent('status', { botState: getBotState() });
+                prewarmAvatars().catch(() => {});
                 return {
                     ok: true,
                     groupsSynced,
@@ -3550,6 +3556,11 @@ function attachChatUI(app, deps) {
             if (activeVisibleTabs > 0) syncWebOnlinePresence(true);
             notifyStatus('connected');
             prewarmChannelMetas();
+            const avatarWarmTimer = setTimeout(() => {
+                if (getSock() !== sock) return;
+                prewarmAvatars().catch(() => {});
+            }, 5000);
+            avatarWarmTimer.unref?.();
             Promise.resolve(voipBridge.attachSocket(sock)).catch(() => {});
             if (!sock || sock.__webChatBootstrapped) return;
             sock.__webChatBootstrapped = true;
@@ -3709,24 +3720,421 @@ function attachChatUI(app, deps) {
         return { buf: entry.buf, mime: entry.mime, fileName: entry.fileName, kind: entry.kind };
     }
 
-    /* ── avatars ────────────────────────────────────────────────────────── */
+    /* ── avatars (RAM + SQLite persistent SWR + background pre-warmer) ─── */
 
-    async function resolveAvatar(jid) {
-        const cached = avatarCache.get(jid);
-        if (cached && Date.now() - cached.ts < AVATAR_CACHE_TTL_MS) return cached;
-        const sock = getSock();
-        if (!sock || typeof sock.profilePictureUrl !== 'function') return null;
-        const chanMeta = jid.endsWith('@newsletter') ? await loadChannelMeta(jid) : null;
-        const url = chanMeta?.pictureUrl || await sock.profilePictureUrl(jid, 'image');
-        if (!url) return null;
-        const resp = await withTimeout(fetch(url), 8000);
-        if (!resp.ok) return null;
-        const buf = Buffer.from(await resp.arrayBuffer());
-        if (!buf.length) return null;
-        const entry = { buf, mime: resp.headers.get('content-type') || 'image/jpeg', ts: Date.now() };
-        if (avatarCache.size >= maxAvatarEntries) avatarCache.delete(avatarCache.keys().next().value);
-        avatarCache.set(jid, entry);
-        return entry;
+    function avatarEtag(buf) {
+        return `W/"${crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16)}"`;
+    }
+
+    function putAvatarMem(key, entry) {
+        if (avatarCache.has(key)) avatarCache.delete(key);
+        else if (avatarCache.size >= maxAvatarEntries) {
+            avatarCache.delete(avatarCache.keys().next().value);
+        }
+        avatarCache.set(key, entry);
+    }
+
+    function isDefinitiveMissingAvatarErr(err) {
+        if (!err) return false;
+        const code = Number(err?.output?.statusCode || err?.data || err?.statusCode || 0);
+        if (code === 401 || code === 404) return true;
+        const msg = String(err?.message || err || '').toLowerCase();
+        return msg.includes('item-not-found') || msg.includes('not-authorized') || msg.includes('404') || msg.includes('401');
+    }
+
+    function avatarCandidates(rawJid, canon) {
+        const list = [];
+        const add = (j) => {
+            const s = String(j || '').trim();
+            if (s && JID_RE.test(s) && !list.includes(s)) list.push(s);
+        };
+        add(canon);
+        add(rawJid);
+        try {
+            for (const r of getJidMap().related(canon)) add(r);
+            if (rawJid && rawJid !== canon) {
+                for (const r of getJidMap().related(rawJid)) add(r);
+            }
+        } catch (_) {}
+        // Prefer phone/group/newsletter JIDs over @lid because WhatsApp profilePictureUrl
+        // resolves standard JIDs most reliably.
+        list.sort((a, b) => (a.endsWith('@lid') ? 1 : 0) - (b.endsWith('@lid') ? 1 : 0));
+        return list;
+    }
+
+    function invalidateAvatar(rawJid, { markMissing = false, emit = false } = {}) {
+        const canon = canonicalChat(rawJid) || String(rawJid || '').trim();
+        if (!canon) return;
+        const keys = new Set([canon, String(rawJid || '').trim()]);
+        try {
+            for (const r of getJidMap().related(canon)) keys.add(r);
+            if (rawJid && rawJid !== canon) {
+                for (const r of getJidMap().related(rawJid)) keys.add(r);
+            }
+        } catch (_) {}
+        const now = Date.now();
+        for (const k of keys) {
+            if (!k) continue;
+            avatarCache.delete(k);
+            avatarCache.delete(`full:${k}`);
+            if (markMissing) {
+                chatStore.setAvatar?.(k, { missing: true, ts: now });
+            } else {
+                chatStore.deleteAvatar?.(k);
+            }
+        }
+        if (markMissing) {
+            putAvatarMem(canon, { buf: null, mime: '', etag: '', missing: true, ts: now });
+        }
+        if (emit) {
+            emitEvent('avatar', { jid: canon, removed: !!markMissing, v: now });
+        }
+    }
+
+    async function fetchAndStoreAvatar(rawJid, { size = 'preview', emitOnChange = false, prevEtag = '', hadBuf = false } = {}) {
+        const canon = canonicalChat(rawJid) || String(rawJid || '').trim();
+        if (!canon || !JID_RE.test(canon)) return null;
+        const isFull = size === 'full';
+        const memKey = isFull ? `full:${canon}` : canon;
+        const existing = avatarInFlight.get(memKey);
+        if (existing) return existing;
+
+        const task = (async () => {
+            const sock = getSock();
+            if (!sock || typeof sock.profilePictureUrl !== 'function') return null;
+
+            let url = null;
+            let definitiveMissing = false;
+            let sawTransientError = false;
+
+            if (canon.endsWith('@newsletter')) {
+                try {
+                    const chanMeta = await loadChannelMeta(canon);
+                    if (chanMeta?.pictureUrl) url = chanMeta.pictureUrl;
+                } catch (_) {}
+            }
+
+            if (!url) {
+                const candidates = avatarCandidates(rawJid, canon);
+                const types = isFull ? ['image', 'preview'] : ['preview', 'image'];
+                for (const cand of candidates) {
+                    if (url) break;
+                    for (const t of types) {
+                        try {
+                            const got = await withTimeout(sock.profilePictureUrl(cand, t), 8000);
+                            if (got && typeof got === 'string') {
+                                url = got;
+                                break;
+                            }
+                            definitiveMissing = true;
+                        } catch (err) {
+                            if (isDefinitiveMissingAvatarErr(err)) {
+                                definitiveMissing = true;
+                                break; // 401/404 for preview means image is also unavailable for this candidate
+                            }
+                            sawTransientError = true;
+                        }
+                    }
+                }
+            }
+
+            const now = Date.now();
+            if (!url) {
+                if (definitiveMissing && !sawTransientError && !isFull) {
+                    const miss = { buf: null, mime: '', etag: '', missing: true, ts: now };
+                    putAvatarMem(memKey, miss);
+                    chatStore.setAvatar?.(canon, { missing: true, ts: now });
+                    if (emitOnChange && hadBuf) {
+                        emitEvent('avatar', { jid: canon, removed: true, v: now });
+                    }
+                }
+                return null;
+            }
+
+            let resp;
+            try {
+                resp = await withTimeout(fetch(url), 8000);
+            } catch (_) {
+                return null;
+            }
+            if (!resp || !resp.ok) return null;
+            const buf = Buffer.from(await resp.arrayBuffer());
+            if (!buf.length) return null;
+
+            const mime = resp.headers.get('content-type') || 'image/jpeg';
+            const etag = avatarEtag(buf);
+            const entry = { buf, mime, etag, missing: false, ts: now };
+            putAvatarMem(memKey, entry);
+            if (!isFull) {
+                chatStore.setAvatar?.(canon, { buf, mime, etag, missing: false, ts: now });
+            }
+            if (emitOnChange && prevEtag !== etag) {
+                emitEvent('avatar', { jid: canon, removed: false, v: now });
+            }
+            return entry;
+        })().finally(() => {
+            avatarInFlight.delete(memKey);
+        });
+
+        avatarInFlight.set(memKey, task);
+        return task;
+    }
+
+    async function resolveAvatar(rawJid, { size = 'preview', force = false } = {}) {
+        const canon = canonicalChat(rawJid) || String(rawJid || '').trim();
+        if (!canon || !JID_RE.test(canon)) return null;
+        const isFull = size === 'full';
+        const memKey = isFull ? `full:${canon}` : canon;
+        const now = Date.now();
+
+        if (!force) {
+            // 1. Hot RAM cache (sub-millisecond)
+            const mem = avatarCache.get(memKey);
+            if (mem) {
+                if (mem.missing) {
+                    if (now - mem.ts < AVATAR_MISSING_TTL_MS) return null;
+                } else if (mem.buf && mem.buf.length) {
+                    if (now - mem.ts >= AVATAR_CACHE_TTL_MS) {
+                        // Stale-while-revalidate: serve immediately, refresh quietly in background.
+                        fetchAndStoreAvatar(rawJid, {
+                            size,
+                            emitOnChange: !isFull,
+                            prevEtag: mem.etag || '',
+                            hadBuf: true,
+                        }).catch(() => {});
+                    }
+                    return mem;
+                }
+            }
+
+            // 2. Persistent SQLite cache (survives restarts; makes active & archived chats instant)
+            if (!isFull) {
+                let stored = chatStore.getAvatar?.(canon) || null;
+                if (!stored && rawJid && rawJid !== canon) {
+                    stored = chatStore.getAvatar?.(rawJid) || null;
+                }
+                if (stored) {
+                    if (stored.missing) {
+                        if (now - stored.ts < AVATAR_MISSING_TTL_MS) {
+                            putAvatarMem(memKey, stored);
+                            return null;
+                        }
+                    } else if (stored.buf && stored.buf.length) {
+                        const entry = {
+                            buf: stored.buf,
+                            mime: stored.mime || 'image/jpeg',
+                            etag: stored.etag || avatarEtag(stored.buf),
+                            missing: false,
+                            ts: stored.ts,
+                        };
+                        putAvatarMem(memKey, entry);
+                        if (now - entry.ts >= AVATAR_CACHE_TTL_MS) {
+                            fetchAndStoreAvatar(rawJid, {
+                                size: 'preview',
+                                emitOnChange: true,
+                                prevEtag: entry.etag,
+                                hadBuf: true,
+                            }).catch(() => {});
+                        }
+                        return entry;
+                    }
+                }
+            }
+        }
+
+        // 3. Cold miss (or forced refresh) — fetch live from WhatsApp & persist
+        return fetchAndStoreAvatar(rawJid, { size });
+    }
+
+    function collectPrewarmAvatarJids() {
+        const seen = new Set();
+        const ordered = [];
+        const push = (j) => {
+            const canon = canonicalChat(j) || String(j || '').trim();
+            if (!canon || !JID_RE.test(canon) || canon === 'status@broadcast' || isMetaAiJid(canon)) return;
+            if (seen.has(canon)) return;
+            seen.add(canon);
+            ordered.push(canon);
+        };
+
+        // Own avatar first
+        try {
+            const me = getSock()?.authState?.creds?.me || getSock()?.user || lastKnownMe;
+            if (me?.id) push(me.id);
+        } catch (_) {}
+
+        // Pinned + active chats first, then archived chats, then any remaining chats with messages
+        const archivedSet = new Set();
+        try {
+            for (const j of chatStore.listFlagged?.('archived') || []) archivedSet.add(canonicalChat(j));
+        } catch (_) {}
+        const pinnedSet = new Set();
+        try {
+            for (const j of chatStore.listFlagged?.('pinned') || []) pinnedSet.add(canonicalChat(j));
+        } catch (_) {}
+
+        const allChats = chatStore.listChats?.(500) || [];
+        const pinnedChats = [];
+        const activeChats = [];
+        const archivedChats = [];
+        for (const c of allChats) {
+            const canon = canonicalChat(c.chatJid);
+            if (!canon) continue;
+            if (archivedSet.has(canon)) archivedChats.push(canon);
+            else if (pinnedSet.has(canon)) pinnedChats.push(canon);
+            else activeChats.push(canon);
+        }
+        for (const j of pinnedChats) push(j);
+        for (const j of activeChats) push(j);
+        for (const j of archivedChats) push(j);
+        for (const j of archivedSet) push(j);
+
+        try {
+            for (const ch of chatStore.channelList?.(100) || []) push(ch.jid);
+        } catch (_) {}
+        try {
+            for (const j of chatStore.chatJidsWithMessages?.() || []) push(j);
+        } catch (_) {}
+        try {
+            for (const p of chatStore.statusPosters?.() || []) push(p.sender || p.jid);
+        } catch (_) {}
+
+        return ordered;
+    }
+
+    async function runAvatarPrewarmBatch(jids, { concurrency = 4, delayMs = 80 } = {}) {
+        const startSock = getSock();
+        if (!startSock || typeof startSock.profilePictureUrl !== 'function') return { warmed: 0, skipped: 0 };
+        const freshness = chatStore.listAvatarFreshness?.() || new Map();
+        const now = Date.now();
+        const todo = [];
+        let skipped = 0;
+
+        for (const raw of jids) {
+            const canon = canonicalChat(raw) || String(raw || '').trim();
+            if (!canon || !JID_RE.test(canon) || canon === 'status@broadcast' || isMetaAiJid(canon)) continue;
+            const f = freshness.get(canon);
+            const ttl = f?.missing ? AVATAR_MISSING_TTL_MS : AVATAR_CACHE_TTL_MS;
+            if (f && now - f.ts < ttl) {
+                skipped++;
+                continue;
+            }
+            todo.push(canon);
+        }
+        if (!todo.length) return { warmed: 0, skipped };
+
+        let cursor = 0;
+        let warmed = 0;
+        const workers = Array.from({ length: Math.min(concurrency, todo.length) }, async () => {
+            while (cursor < todo.length) {
+                if (getSock() !== startSock) return;
+                const jid = todo[cursor++];
+                try {
+                    const existing = chatStore.getAvatar?.(jid);
+                    const res = await fetchAndStoreAvatar(jid, {
+                        size: 'preview',
+                        emitOnChange: !!existing?.buf,
+                        prevEtag: existing?.etag || '',
+                        hadBuf: !!existing?.buf,
+                    });
+                    if (res) warmed++;
+                } catch (_) {}
+                if (delayMs > 0 && cursor < todo.length) {
+                    await new Promise((r) => {
+                        const t = setTimeout(r, delayMs);
+                        t.unref?.();
+                    });
+                }
+            }
+        });
+        await Promise.all(workers);
+        try { chatStore.flush?.(); } catch (_) {}
+        return { warmed, skipped };
+    }
+
+    async function prewarmAvatars(opts = {}) {
+        if (avatarPrewarmRunning) return { warmed: 0, skipped: 0, coalesced: true };
+        avatarPrewarmRunning = true;
+        try {
+            const jids = collectPrewarmAvatarJids();
+            return await runAvatarPrewarmBatch(jids, opts);
+        } catch (_) {
+            return { warmed: 0, skipped: 0 };
+        } finally {
+            avatarPrewarmRunning = false;
+        }
+    }
+
+    function queueAvatarPrewarm(jids) {
+        try {
+            const list = Array.isArray(jids) ? jids : [jids];
+            for (const raw of list) {
+                const canon = canonicalChat(raw) || String(raw || '').trim();
+                if (!canon || !JID_RE.test(canon) || canon === 'status@broadcast' || isMetaAiJid(canon)) continue;
+                const mem = avatarCache.get(canon);
+                if (mem && Date.now() - mem.ts < (mem.missing ? AVATAR_MISSING_TTL_MS : AVATAR_CACHE_TTL_MS)) continue;
+                avatarPrewarmQueue.add(canon);
+            }
+            if (!avatarPrewarmQueue.size || avatarPrewarmTimer) return;
+            avatarPrewarmTimer = setTimeout(() => {
+                avatarPrewarmTimer = null;
+                if (!avatarPrewarmQueue.size) return;
+                const batch = Array.from(avatarPrewarmQueue);
+                avatarPrewarmQueue.clear();
+                runAvatarPrewarmBatch(batch, { concurrency: 3, delayMs: 60 }).catch(() => {});
+            }, 900);
+            avatarPrewarmTimer.unref?.();
+        } catch (_) {}
+    }
+
+    // Real-time WhatsApp profile picture update push (`<notification type="picture">`).
+    // Immediately invalidates SQLite + RAM and silently fetches the new thumbnail so open
+    // June Web tabs stay 100% up-to-date live whenever any contact or group changes their photo.
+    function handleRawPictureNotification(node) {
+        try {
+            if (!node || typeof node !== 'object') return;
+            const attrs = node.attrs || {};
+            const children = Array.isArray(node.content) ? node.content : [];
+            const affected = new Map(); // canon -> { raw, deleted }
+
+            const register = (raw, deleted) => {
+                const s = String(raw || '').trim();
+                if (!s || !JID_RE.test(s)) return;
+                const canon = canonicalChat(s) || s;
+                const prev = affected.get(canon);
+                affected.set(canon, { raw: s, deleted: prev ? (prev.deleted && deleted) : deleted });
+            };
+
+            let sawChild = false;
+            for (const ch of children) {
+                if (!ch || typeof ch !== 'object') continue;
+                const tag = String(ch.tag || '').toLowerCase();
+                if (tag === 'delete' || tag === 'remove') {
+                    sawChild = true;
+                    register(ch.attrs?.jid || attrs.from || attrs.participant, true);
+                } else if (tag === 'set' || tag === 'add') {
+                    sawChild = true;
+                    register(ch.attrs?.jid || attrs.from || attrs.participant, false);
+                }
+            }
+            if (!sawChild && attrs.from) {
+                register(attrs.from, false);
+            }
+
+            for (const [canon, info] of affected) {
+                if (info.deleted) {
+                    invalidateAvatar(info.raw, { markMissing: true, emit: true });
+                } else {
+                    invalidateAvatar(info.raw, { markMissing: false, emit: false });
+                    fetchAndStoreAvatar(info.raw, {
+                        size: 'preview',
+                        emitOnChange: true,
+                        prevEtag: '',
+                        hadBuf: true,
+                    }).catch(() => {});
+                }
+            }
+        } catch (_) {}
     }
 
     /* ── shared name resolution ─────────────────────────────────────────── */
@@ -4259,8 +4667,10 @@ function attachChatUI(app, deps) {
                 }
                 await sock.updateProfilePicture(meJid, buf);
             }
-            avatarCache.delete(meJid);
-            for (const rj of getJidMap().related(meJid)) avatarCache.delete(rj);
+            invalidateAvatar(meJid, { markMissing: remove === true, emit: true });
+            if (remove !== true) {
+                fetchAndStoreAvatar(meJid, { size: 'preview', emitOnChange: false }).catch(() => {});
+            }
             emitEvent('status', { botState: getBotState(), avatarUpdatedAt: Date.now() });
             res.json({ ok: true });
         } catch (e) {
@@ -8764,13 +9174,26 @@ function attachChatUI(app, deps) {
     app.get('/api/avatar', requireAuth, async (req, res) => {
         const jid = String(req.query.jid || '');
         if (!JID_RE.test(jid)) return res.status(400).json({ ok: false, error: 'invalid jid' });
+        const size = req.query.size === 'full' ? 'full' : 'preview';
+        const force = req.query.refresh === '1' || req.query.refresh === 'true';
         try {
-            const avatar = await resolveAvatar(jid);
-            if (!avatar) return res.status(404).send('no avatar');
+            const avatar = await resolveAvatar(jid, { size, force });
+            if (!avatar || !avatar.buf) {
+                res.setHeader('Cache-Control', 'private, max-age=3600');
+                return res.status(404).send('no avatar');
+            }
+            const etag = avatar.etag || avatarEtag(avatar.buf);
+            res.setHeader('ETag', etag);
+            res.setHeader('Cache-Control', 'private, max-age=86400, stale-while-revalidate=604800');
+            res.setHeader('Vary', 'Cookie');
+            const inm = String(req.headers['if-none-match'] || '').trim();
+            if (inm && inm.split(',').some((t) => t.trim() === etag || t.trim() === '*')) {
+                return res.status(304).end();
+            }
             res.setHeader('Content-Type', avatar.mime);
-            res.setHeader('Cache-Control', 'private, max-age=3600');
             res.send(avatar.buf);
         } catch (e) {
+            res.setHeader('Cache-Control', 'private, max-age=300');
             res.status(404).send('no avatar');
         }
     });
@@ -11592,7 +12015,10 @@ function attachChatUI(app, deps) {
             }
             // Counts only (no chat IDs) routed through injectable logger (silent in multi-tenant worker).
             log(`[webchat] ${source || 'chats'} event: ${items.length} chats, ${persisted} synced, ${flagged} with archive flag, ${archived} archived`);
-            if (items.length) emitEvent('chats', { count: items.length });
+            if (items.length) {
+                emitEvent('chats', { count: items.length });
+                queueAvatarPrewarm(items.map((c) => c?.id).filter(Boolean));
+            }
         } catch (_) {}
     }
 
@@ -12318,6 +12744,7 @@ function attachChatUI(app, deps) {
                         }
                     }
                     emitEvent('message', notify ? { jid: canon, notify } : { jid: canon });
+                    if (canon) queueAvatarPrewarm(canon);
                 }
             }
         } catch (_) {}
@@ -12681,11 +13108,14 @@ function attachChatUI(app, deps) {
             try { res.end(); } catch (_) {}
         }
         if (webOfflineTimer) { clearTimeout(webOfflineTimer); webOfflineTimer = null; }
+        if (avatarPrewarmTimer) { clearTimeout(avatarPrewarmTimer); avatarPrewarmTimer = null; }
         webPresenceOnline = false;
         try { voipBridge.destroy?.(); } catch (_) {}
         sseClients.clear();
         mediaCache.clear();
         avatarCache.clear();
+        avatarInFlight.clear();
+        avatarPrewarmQueue.clear();
         sessions.clear();
         try { chatStore.flush?.(); } catch (_) {}
         try { chatStore.close?.(); } catch (_) {}
@@ -12719,6 +13149,8 @@ function attachChatUI(app, deps) {
         handleNewsletterStatus,
         handleRawNewsletterNotification,
         handleRawServerSyncNotification,
+        handleRawPictureNotification,
+        prewarmAvatars,
         handleUserStatusMute,
         syncStatusMutesFromWhatsApp,
         syncCallLogsFromWhatsApp,

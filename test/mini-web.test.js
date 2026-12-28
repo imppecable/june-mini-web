@@ -6751,6 +6751,221 @@ test('32. June Web live edited messages (messages.update editedMessage & protoco
     }
 });
 
+test('33. June Web instant persistent avatars (SQLite persistence across restart, archived pre-warming, preview size, ETag/304, inFlight dedup, negative cache, live CB:notification type:picture)', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-avatars-'));
+    const origFetch = global.fetch;
+
+    const activeJid = '2348011113333@s.whatsapp.net';
+    const archivedJid = '2348022224444@s.whatsapp.net';
+    const dedupJid = '2348033335555@s.whatsapp.net';
+    const missingJid = '2348044446666@s.whatsapp.net';
+
+    let activeVersion = 1;
+    const ppCalls = []; // { jid, type }
+    const avatarBytes = {
+        activeV1: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0x03, 0x11]),
+        activeV2: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x09, 0x08, 0x07, 0x22]),
+        archived: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x04, 0x05, 0x06, 0x33]),
+        dedup: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x0a, 0x0b, 0x0c, 0x44]),
+    };
+
+    global.fetch = async (url, opts) => {
+        const u = String(url);
+        if (u.startsWith('https://pps.whatsapp.test/')) {
+            await new Promise((r) => setTimeout(r, 25));
+            let buf = null;
+            if (u.includes('active-v1')) buf = avatarBytes.activeV1;
+            else if (u.includes('active-v2')) buf = avatarBytes.activeV2;
+            else if (u.includes('archived')) buf = avatarBytes.archived;
+            else if (u.includes('dedup')) buf = avatarBytes.dedup;
+            if (!buf) return new Response('not found', { status: 404 });
+            return new Response(buf, { status: 200, headers: { 'content-type': 'image/jpeg' } });
+        }
+        return origFetch(url, opts);
+    };
+
+    let srv1 = null;
+    let srv2 = null;
+    try {
+        const mockFactory1 = createMockSocketFactory();
+        srv1 = await startServer({
+            port: 0,
+            dataDir,
+            nodeId: 'Node-AV1',
+            socketFactory: mockFactory1.factory,
+        });
+        const base1 = `http://127.0.0.1:${srv1.port}`;
+        const phone = '2348099990033';
+        const pairRes = await reqJson(base1, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'avatar-test-password' },
+        });
+        assert.equal(pairRes.status, 200);
+        const cookie1 = pairRes.cookie;
+        const sock1 = mockFactory1.sockets.get(phone);
+        sock1.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
+        sock1.profilePictureUrl = async (jid, type) => {
+            ppCalls.push({ jid, type });
+            await new Promise((r) => setTimeout(r, 20));
+            if (jid === activeJid) return `https://pps.whatsapp.test/active-v${activeVersion}.jpg`;
+            if (jid === archivedJid) return 'https://pps.whatsapp.test/archived.jpg';
+            if (jid === dedupJid) return 'https://pps.whatsapp.test/dedup.jpg';
+            if (jid === missingJid) {
+                const err = new Error('item-not-found');
+                err.output = { statusCode: 404 };
+                throw err;
+            }
+            const err = new Error('item-not-found');
+            err.output = { statusCode: 404 };
+            throw err;
+        };
+        sock1.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 60));
+
+        // Seed an active chat + an ARCHIVED chat via chats.upsert
+        const nowSec = Math.floor(Date.now() / 1000);
+        sock1.ev.emit('chats.upsert', [
+            { id: activeJid, name: 'Active Friend', conversationTimestamp: nowSec, archived: false },
+            { id: archivedJid, name: 'Archived Friend', conversationTimestamp: nowSec - 300, archived: true },
+        ]);
+        await new Promise((r) => setTimeout(r, 60));
+
+        // 1. Background pre-warmer warms BOTH active AND archived chats into SQLite using fast 'preview'
+        const sess1 = srv1.sessionManager.getSession(phone);
+        const warmRes = await sess1.webChatHandle.prewarmAvatars({ concurrency: 2, delayMs: 0 });
+        assert.ok(warmRes.warmed >= 2, 'prewarmAvatars warmed active + archived chats');
+        assert.ok(
+            ppCalls.some((c) => c.jid === activeJid && c.type === 'preview'),
+            'active chat fetched with fast preview size'
+        );
+        assert.ok(
+            ppCalls.some((c) => c.jid === archivedJid && c.type === 'preview'),
+            'archived chat fetched with fast preview size'
+        );
+
+        const callsAfterPrewarm = ppCalls.length;
+
+        // 2. GET /api/avatar for archived chat hits cache immediately (0 new WA IQs), returns ETag + SWR Cache-Control
+        const archResp = await origFetch(`${base1}/api/avatar?jid=${encodeURIComponent(archivedJid)}`, {
+            headers: { Cookie: cookie1 },
+        });
+        assert.equal(archResp.status, 200);
+        assert.equal(ppCalls.length, callsAfterPrewarm, 'archived avatar served with ZERO WhatsApp IQs after prewarm');
+        const archEtag = archResp.headers.get('etag');
+        assert.ok(archEtag && archEtag.startsWith('W/"'), 'ETag header returned');
+        assert.match(archResp.headers.get('cache-control') || '', /stale-while-revalidate=604800/);
+        const archBody = Buffer.from(await archResp.arrayBuffer());
+        assert.deepEqual(archBody, avatarBytes.archived);
+
+        // 3. Conditional If-None-Match returns 304 Not Modified (0 bytes)
+        const notMod = await origFetch(`${base1}/api/avatar?jid=${encodeURIComponent(archivedJid)}`, {
+            headers: { Cookie: cookie1, 'If-None-Match': archEtag },
+        });
+        assert.equal(notMod.status, 304, 'If-None-Match returns 304 Not Modified');
+
+        // 4. inFlight deduplication: 5 concurrent cold requests for dedupJid -> ONLY ONE WA IQ!
+        const beforeDedup = ppCalls.filter((c) => c.jid === dedupJid).length;
+        const concurrent = await Promise.all(
+            Array.from({ length: 5 }, () =>
+                origFetch(`${base1}/api/avatar?jid=${encodeURIComponent(dedupJid)}`, {
+                    headers: { Cookie: cookie1 },
+                })
+            )
+        );
+        for (const r of concurrent) assert.equal(r.status, 200);
+        const afterDedup = ppCalls.filter((c) => c.jid === dedupJid).length;
+        assert.equal(afterDedup - beforeDedup, 1, '5 concurrent avatar requests deduplicated into 1 WA IQ');
+
+        // 5. Negative caching: 404 item-not-found cached so repeat calls trigger 0 additional WA IQs
+        const miss1 = await origFetch(`${base1}/api/avatar?jid=${encodeURIComponent(missingJid)}`, {
+            headers: { Cookie: cookie1 },
+        });
+        assert.equal(miss1.status, 404);
+        const missCallsAfter1 = ppCalls.filter((c) => c.jid === missingJid).length;
+        assert.equal(missCallsAfter1, 1);
+        const miss2 = await origFetch(`${base1}/api/avatar?jid=${encodeURIComponent(missingJid)}`, {
+            headers: { Cookie: cookie1 },
+        });
+        assert.equal(miss2.status, 404);
+        assert.equal(
+            ppCalls.filter((c) => c.jid === missingJid).length,
+            1,
+            'negative-cached missing avatar triggers 0 repeat WA IQs'
+        );
+
+        // 6. Real-time WhatsApp CB:notification type:picture <set> updates SQLite & ETag immediately!
+        activeVersion = 2;
+        sock1.ws.emit('CB:notification,type:picture', {
+            tag: 'notification',
+            attrs: { type: 'picture', from: activeJid },
+            content: [{ tag: 'set', attrs: { jid: activeJid, id: '999' } }],
+        });
+        await new Promise((r) => setTimeout(r, 120));
+        const activeUpdated = await origFetch(`${base1}/api/avatar?jid=${encodeURIComponent(activeJid)}`, {
+            headers: { Cookie: cookie1 },
+        });
+        assert.equal(activeUpdated.status, 200);
+        assert.deepEqual(Buffer.from(await activeUpdated.arrayBuffer()), avatarBytes.activeV2, 'CB:notification type:picture <set> refreshed avatar live');
+
+        // 7. Real-time CB:notification type:picture <delete> marks avatar removed immediately!
+        sock1.ws.emit('CB:notification,type:picture', {
+            tag: 'notification',
+            attrs: { type: 'picture', from: dedupJid },
+            content: [{ tag: 'delete', attrs: { jid: dedupJid } }],
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        const deletedRes = await origFetch(`${base1}/api/avatar?jid=${encodeURIComponent(dedupJid)}`, {
+            headers: { Cookie: cookie1 },
+        });
+        assert.equal(deletedRes.status, 404, 'CB:notification type:picture <delete> immediately removed avatar');
+
+        // 8. RESTART SERVER on same dataDir (empty RAM, socket NOT connected):
+        //    archived + active avatars MUST still load instantaneously from SQLite!
+        await srv1.stop();
+        srv1 = null;
+
+        const mockFactory2 = createMockSocketFactory();
+        srv2 = await startServer({
+            port: 0,
+            dataDir,
+            nodeId: 'Node-AV2',
+            socketFactory: mockFactory2.factory,
+        });
+        const base2 = `http://127.0.0.1:${srv2.port}`;
+        // Login to existing persisted session (socket remains disconnected / no profilePictureUrl!)
+        const loginRes = await reqJson(base2, '/api/hub/login', {
+            method: 'POST',
+            body: { phone, password: 'avatar-test-password' },
+        });
+        assert.equal(loginRes.status, 200);
+        const cookie2 = loginRes.cookie;
+        const sock2 = mockFactory2.sockets.get(phone);
+        if (sock2) {
+            sock2.profilePictureUrl = async () => {
+                throw new Error('must not call WhatsApp when cached in SQLite');
+            };
+        }
+
+        const persistedArch = await origFetch(`${base2}/api/avatar?jid=${encodeURIComponent(archivedJid)}`, {
+            headers: { Cookie: cookie2 },
+        });
+        assert.equal(persistedArch.status, 200, 'archived avatar survives restart via SQLite');
+        assert.deepEqual(Buffer.from(await persistedArch.arrayBuffer()), avatarBytes.archived);
+        assert.equal(persistedArch.headers.get('etag'), archEtag, 'ETag persists across restart');
+
+        const persistedActive = await origFetch(`${base2}/api/avatar?jid=${encodeURIComponent(activeJid)}`, {
+            headers: { Cookie: cookie2 },
+        });
+        assert.equal(persistedActive.status, 200, 'updated active avatar survives restart via SQLite');
+        assert.deepEqual(Buffer.from(await persistedActive.arrayBuffer()), avatarBytes.activeV2);
+    } finally {
+        global.fetch = origFetch;
+        if (srv1) await srv1.stop().catch(() => {});
+        if (srv2) await srv2.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

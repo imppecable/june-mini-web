@@ -1,7 +1,7 @@
 // Keyed Chat List, Search, Filter Pills, Swipe Actions, Calls & Updates Tabs
 
 import { api, postJson } from './api.js';
-import { $, el, fmtChatTime, fmtTime, createAvatar, updateAvatar, preloadAvatar, toast } from './dom.js';
+import { $, el, fmtChatTime, fmtTime, createAvatar, updateAvatar, preloadAvatar, preloadAvatarsBatch, toast } from './dom.js';
 import { iconHtml } from './icons.js';
 import { setFormattedSingleLine } from './format.js';
 import { state } from './state.js';
@@ -421,6 +421,13 @@ export async function loadChats(force = false) {
       const changed = sig !== lastChatsSig;
       state.chats = next;
       updateTotalUnreadBadge(typeof r.unreadChats === 'number' ? r.unreadChats : null);
+      // Warm active chat avatars first, then ALL archived chat avatars into browser + SW cache
+      // so scrolling or opening Archived chats renders every profile picture instantaneously.
+      const warmOrder = [
+        ...next.filter((c) => !c.archived && c.jid).map((c) => c.jid),
+        ...next.filter((c) => c.archived && c.jid).map((c) => c.jid),
+      ];
+      if (warmOrder.length) preloadAvatarsBatch(warmOrder, { concurrency: 6 });
       if (!changed && !force) return;
       lastChatsSig = sig;
       state.chatsDirty = true;
@@ -657,16 +664,13 @@ let lastUpdatesSig = '';
 function prewarmUpdatesAvatars(data) {
   if (!data) return;
   const targets = [];
-  for (const s of (data.statuses || []).slice(0, 16)) {
+  for (const s of (data.statuses || []).slice(0, 30)) {
     if (s?.sender) targets.push(s.sender);
   }
-  for (const ch of (data.channels || []).slice(0, 20)) {
+  for (const ch of (data.channels || []).slice(0, 40)) {
     if (ch?.jid) targets.push(ch.jid);
   }
-  // Stagger gently (2 at a time every 180ms) so initial chat loading stays fast.
-  targets.forEach((jid, idx) => {
-    setTimeout(() => preloadAvatar(jid), Math.floor(idx / 2) * 180);
-  });
+  if (targets.length) preloadAvatarsBatch(targets, { concurrency: 6 });
 }
 
 const UPDATES_NL_SEEN_KEY = 'june_updates_seen_nl_v1';

@@ -164,6 +164,15 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             muted      INTEGER NOT NULL DEFAULT 1,
             updated_ts INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS webchat_avatars (
+            jid        TEXT PRIMARY KEY,
+            mime       TEXT NOT NULL DEFAULT 'image/jpeg',
+            data_b64   TEXT NOT NULL DEFAULT '',
+            etag       TEXT NOT NULL DEFAULT '',
+            missing    INTEGER NOT NULL DEFAULT 0,
+            updated_ts INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_webchat_avatars_ts ON webchat_avatars(updated_ts);
     `);
     // Reaction rows and silent-control "· Unsupported message ·" rows written by earlier builds
     // show up as ghost bubbles that do not exist on WhatsApp. Remove them.
@@ -2182,6 +2191,84 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         } catch (_) { return null; }
     }
 
+    // ── Persistent avatar cache (survives restarts; keeps active + archived chats instant) ──
+    const MAX_AVATAR_ROWS = 500;
+    const getAvatarStmt = db.prepare(
+        'SELECT jid, mime, data_b64, etag, missing, updated_ts FROM webchat_avatars WHERE jid = ?'
+    );
+    const setAvatarStmt = db.prepare(`
+        INSERT INTO webchat_avatars (jid, mime, data_b64, etag, missing, updated_ts)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(jid) DO UPDATE SET
+            mime = excluded.mime,
+            data_b64 = excluded.data_b64,
+            etag = excluded.etag,
+            missing = excluded.missing,
+            updated_ts = excluded.updated_ts
+    `);
+    const deleteAvatarStmt = db.prepare('DELETE FROM webchat_avatars WHERE jid = ?');
+    const countAvatarsStmt = db.prepare('SELECT COUNT(*) AS n FROM webchat_avatars');
+    const pruneAvatarsStmt = db.prepare(`
+        DELETE FROM webchat_avatars
+         WHERE jid IN (
+             SELECT jid FROM webchat_avatars ORDER BY updated_ts ASC LIMIT ?
+         )
+    `);
+    const listAvatarFreshnessStmt = db.prepare(
+        'SELECT jid, missing, updated_ts FROM webchat_avatars'
+    );
+
+    function getAvatar(jid) {
+        try {
+            const key = String(jid || '').trim();
+            if (!key) return null;
+            const row = getAvatarStmt.get(key);
+            if (!row) return null;
+            const buf = row.data_b64 ? Buffer.from(row.data_b64, 'base64') : null;
+            return {
+                jid: row.jid,
+                mime: row.mime || 'image/jpeg',
+                buf: buf && buf.length ? buf : null,
+                etag: row.etag || '',
+                missing: row.missing === 1,
+                ts: Number(row.updated_ts) || 0,
+            };
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function setAvatar(jid, { buf = null, mime = 'image/jpeg', etag = '', missing = false, ts = Date.now() } = {}) {
+        try {
+            const key = String(jid || '').trim();
+            if (!key) return;
+            const b64 = !missing && Buffer.isBuffer(buf) && buf.length ? buf.toString('base64') : '';
+            setAvatarStmt.run(key, String(mime || 'image/jpeg'), b64, String(etag || ''), missing ? 1 : 0, Number(ts) || Date.now());
+            const total = Number(countAvatarsStmt.get()?.n || 0);
+            if (total > MAX_AVATAR_ROWS) {
+                pruneAvatarsStmt.run(total - MAX_AVATAR_ROWS);
+            }
+        } catch (_) {}
+    }
+
+    function deleteAvatar(jid) {
+        try {
+            const key = String(jid || '').trim();
+            if (!key) return;
+            deleteAvatarStmt.run(key);
+        } catch (_) {}
+    }
+
+    function listAvatarFreshness() {
+        const out = new Map();
+        try {
+            for (const row of listAvatarFreshnessStmt.all()) {
+                out.set(row.jid, { missing: row.missing === 1, ts: Number(row.updated_ts) || 0 });
+            }
+        } catch (_) {}
+        return out;
+    }
+
     function close() {
         flush();
         try { db.close(); } catch (_) {}
@@ -2285,6 +2372,10 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         deleteStatusItem,
         ownStatuses,
         listCalls,
+        getAvatar,
+        setAvatar,
+        deleteAvatar,
+        listAvatarFreshness,
         prune,
         flush,
         close,

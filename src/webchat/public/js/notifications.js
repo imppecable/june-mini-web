@@ -356,6 +356,8 @@ async function ensureServiceWorker() {
     let reg = await navigator.serviceWorker.getRegistration('/');
     if (!reg || (!reg.active && !reg.installing && !reg.waiting)) {
       reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    } else {
+      reg.update().catch(() => {});
     }
     if (!reg.active) {
       const activeReg = await waitForActiveWorker(reg, 8000);
