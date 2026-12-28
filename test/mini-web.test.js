@@ -381,19 +381,27 @@ test('3. QR pairing promotion, Mini-Bot commands (.ping, .menu, .mode, .autostat
         await new Promise((r) => setTimeout(r, 40));
         assert.equal(sock.sent.length, beforeNonOwner, 'private mode ignores non-owner commands');
 
-        // Owner .ping, .mode public, .autostatus on, .antidelete on all work!
+        // Owner .ping, .menu, .help, .antidelete panel, .mode public, .autostatus on, .antidelete on all work!
+        const { fromSerifBoldItalic } = require('../src/miniBot');
         sock.ev.emit('messages.upsert', {
             messages: [
                 { key: { id: 'CMD_1', remoteJid: friendJid, fromMe: true }, message: { conversation: '.ping' }, messageTimestamp: nowSec },
+                { key: { id: 'CMD_MENU', remoteJid: friendJid, fromMe: true }, message: { conversation: '.menu' }, messageTimestamp: nowSec },
+                { key: { id: 'CMD_HELP', remoteJid: friendJid, fromMe: true }, message: { conversation: '.help' }, messageTimestamp: nowSec },
+                { key: { id: 'CMD_PANEL', remoteJid: friendJid, fromMe: true }, message: { conversation: '.antidelete' }, messageTimestamp: nowSec },
                 { key: { id: 'CMD_2', remoteJid: friendJid, fromMe: true }, message: { conversation: '.autostatus on' }, messageTimestamp: nowSec + 1 },
                 { key: { id: 'CMD_3', remoteJid: friendJid, fromMe: true }, message: { conversation: '.antidelete on' }, messageTimestamp: nowSec + 2 },
                 { key: { id: 'CMD_4', remoteJid: friendJid, fromMe: true }, message: { conversation: '.mode public' }, messageTimestamp: nowSec + 3 },
             ],
         });
         await new Promise((r) => setTimeout(r, 80));
-        assert.ok(sock.sent.some((s) => /Pong/i.test(s.content.text)));
-        assert.ok(sock.sent.some((s) => /Auto status viewer is now \*ON\*/i.test(s.content.text)));
-        assert.ok(sock.sent.some((s) => /Anti-delete saver is now \*ON\*/i.test(s.content.text)));
+        const sentTexts = sock.sent.map((s) => String(s.content.text || ''));
+        assert.ok(sentTexts.some((t) => /𝑷𝒐𝒏𝒈/.test(t) && !t.includes('━━━━━━━━━━━━━━━')), '.ping uses Bold Italic Serif with no divider');
+        assert.ok(sentTexts.some((t) => t.includes('┏━━❐◈') && /𝑮𝑬𝑵𝑬𝑹𝑨𝑳-𝑪𝑴𝑫/.test(t) && /┃◈𝒎𝒆𝒏𝒖/.test(t)), '.menu uses June-X Ultra header + styled category boxes');
+        assert.ok(sentTexts.some((t) => /𝑯𝒆𝒍𝒑/.test(t) && t.includes('━━━━━━━━━━━━━━━') && /Check response speed/i.test(fromSerifBoldItalic(t))), '.help shows detailed guide with divider');
+        assert.ok(sentTexts.some((t) => /𝑨𝒏𝒕𝒊-𝑫𝒆𝒍𝒆𝒕𝒆/.test(t) && t.includes('━━━━━━━━━━━━━━━') && /❌ 𝑶𝑭𝑭/.test(t)), '.antidelete without args shows status panel');
+        assert.ok(sentTexts.some((t) => /Auto Status\* is now \*ON\*/i.test(fromSerifBoldItalic(t))));
+        assert.ok(sentTexts.some((t) => /Anti-Delete\* is now \*ON\*/i.test(fromSerifBoldItalic(t))));
 
         // Auto-status marks incoming status@broadcast read
         sock.ev.emit('messages.upsert', {
