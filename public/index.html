@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#071815">
 <title>June Mini Web — Instant WhatsApp Pairing</title>
 <link rel="icon" type="image/svg+xml" href="/webchat-assets/favicon.svg">
 <link rel="icon" type="image/png" sizes="32x32" href="/webchat-assets/favicon-32x32.png">
@@ -13,43 +14,125 @@
 <style>
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 :root {
-  --bg: #07111c;
-  --bg2: #0c1b2c;
-  --card: rgba(14, 29, 48, 0.92);
-  --border: rgba(56, 189, 248, 0.18);
-  --text: #eef6ff;
-  --sub: #9cb5ce;
+  --bg: #061412;
+  --bg-2: #0a1f1c;
+  --card: rgba(11, 29, 25, 0.84);
+  --card-solid: #0c1f1b;
+  --border: rgba(245, 200, 105, 0.2);
+  --border-soft: rgba(148, 210, 194, 0.16);
+  --text: #f3faf7;
+  --sub: #9cbcb3;
   --accent: #00a884;
-  --accent2: #38bdf8;
+  --accent-bright: #19d3a2;
+  --gold: #f5c563;
+  --gold-soft: rgba(245, 197, 99, 0.14);
+  --berry: #e63956;
+  --berry-soft: rgba(230, 57, 86, 0.16);
   --danger: #f87171;
-  --warn: #fbbf24;
-  --input: rgba(6, 16, 28, 0.72);
-  --radius: 22px;
+  --input: rgba(5, 16, 14, 0.72);
+  --radius: 26px;
+  --shadow-card: 0 28px 70px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(245, 197, 99, 0.08) inset;
 }
 body.light {
-  --bg: #eef5fb;
-  --bg2: #e2edf8;
-  --card: rgba(255, 255, 255, 0.95);
-  --border: rgba(2, 132, 199, 0.2);
-  --text: #0f2238;
-  --sub: #4b6580;
-  --input: #f7fbff;
+  --bg: #eef6f3;
+  --bg-2: #f8fbfa;
+  --card: rgba(255, 255, 255, 0.9);
+  --card-solid: #ffffff;
+  --border: rgba(196, 143, 42, 0.24);
+  --border-soft: rgba(15, 76, 62, 0.14);
+  --text: #0d2620;
+  --sub: #4a6b62;
+  --accent: #009473;
+  --accent-bright: #00a884;
+  --gold: #c48412;
+  --gold-soft: rgba(217, 155, 38, 0.13);
+  --berry: #c92442;
+  --berry-soft: rgba(201, 36, 66, 0.1);
+  --input: #f4faf7;
+  --shadow-card: 0 24px 60px rgba(10, 44, 36, 0.12), 0 1px 0 rgba(255, 255, 255, 0.8) inset;
 }
+
+html { scroll-behavior: smooth; }
 body {
   min-height: 100vh;
+  min-height: 100dvh;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
   background:
-    radial-gradient(760px 440px at 50% -10%, rgba(0, 168, 132, 0.22), transparent 62%),
-    radial-gradient(560px 380px at 100% 100%, rgba(56, 189, 248, 0.16), transparent 60%),
-    var(--bg);
+    radial-gradient(880px 480px at 50% -8%, rgba(0, 168, 132, 0.24), transparent 60%),
+    radial-gradient(560px 400px at 8% 18%, rgba(230, 57, 86, 0.14), transparent 62%),
+    radial-gradient(600px 420px at 94% 88%, rgba(245, 197, 99, 0.14), transparent 60%),
+    linear-gradient(180deg, var(--bg) 0%, var(--bg-2) 100%);
   color: var(--text);
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 20px 14px 48px;
-  transition: background .25s, color .25s;
+  padding: 46px 14px 52px;
+  position: relative;
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+  transition: background .3s ease, color .25s ease;
 }
+body.light {
+  background:
+    radial-gradient(860px 460px at 50% -10%, rgba(0, 168, 132, 0.16), transparent 60%),
+    radial-gradient(540px 380px at 10% 16%, rgba(201, 36, 66, 0.08), transparent 60%),
+    radial-gradient(600px 420px at 92% 88%, rgba(217, 155, 38, 0.12), transparent 60%),
+    linear-gradient(180deg, var(--bg) 0%, var(--bg-2) 100%);
+}
+
+/* ── Ambient Snowfall Canvas ─────────────────────────────────────────────── */
+#snowCanvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.9;
+  transition: opacity .35s ease;
+}
+body.no-snow #snowCanvas { opacity: 0; }
+
+/* ── Top Twinkling Fairy-Lights Garland ─────────────────────────────────── */
+.garland {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 44px;
+  pointer-events: none;
+  z-index: 5;
+  overflow: hidden;
+}
+.garland svg {
+  width: 100%;
+  min-width: 720px;
+  height: 44px;
+  display: block;
+}
+.wire {
+  fill: none;
+  stroke: rgba(156, 188, 179, 0.28);
+  stroke-width: 1.5;
+}
+body.light .wire { stroke: rgba(13, 38, 32, 0.2); }
+.bulb {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: twinkle 3.2s ease-in-out infinite;
+}
+.bulb.b2 { animation-delay: 0.6s; animation-duration: 2.9s; }
+.bulb.b3 { animation-delay: 1.3s; animation-duration: 3.5s; }
+.bulb.b4 { animation-delay: 2.0s; animation-duration: 3.1s; }
+@keyframes twinkle {
+  0%, 100% { opacity: 0.55; filter: drop-shadow(0 0 3px currentColor); }
+  50% { opacity: 1; filter: drop-shadow(0 0 9px currentColor); }
+}
+
+/* ── Top Bar ────────────────────────────────────────────────────────────── */
 .topbar {
+  position: relative;
+  z-index: 2;
   width: 100%;
   max-width: 560px;
   display: flex;
@@ -62,62 +145,195 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  font-weight: 700;
+  font-weight: 800;
   font-size: 0.95rem;
   letter-spacing: -0.01em;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .dot-live {
   width: 9px;
   height: 9px;
   border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 10px var(--accent);
+  background: var(--accent-bright);
+  box-shadow: 0 0 12px var(--accent-bright);
+  animation: pulseLive 2.2s ease-in-out infinite;
 }
-.top-actions { display: flex; align-items: center; gap: 8px; }
+@keyframes pulseLive {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.22); opacity: 0.72; }
+}
+.top-actions { display: flex; align-items: center; gap: 7px; }
 .pill-link, .icon-btn {
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-soft);
   background: var(--card);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   color: var(--text);
   border-radius: 999px;
   padding: 8px 14px;
   font-size: 0.82rem;
-  font-weight: 600;
+  font-weight: 700;
   text-decoration: none;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
-  transition: border-color .2s, transform .15s;
+  transition: transform .15s ease, border-color .2s ease, background .2s ease, box-shadow .2s ease;
 }
-.pill-link:hover, .icon-btn:hover { border-color: var(--accent2); transform: translateY(-1px); }
-.pill-link.primary { background: var(--accent); border-color: transparent; color: #fff; }
-.icon-btn { padding: 8px 10px; }
+.pill-link:hover, .icon-btn:hover {
+  transform: translateY(-1px);
+  border-color: var(--border);
+}
+.pill-link.primary {
+  background: linear-gradient(135deg, var(--accent), #028a6c);
+  border-color: rgba(245, 197, 99, 0.35);
+  color: #fff;
+  box-shadow: 0 8px 20px rgba(0, 168, 132, 0.28);
+}
+.pill-link.primary:hover {
+  box-shadow: 0 10px 24px rgba(0, 168, 132, 0.4);
+}
+.icon-btn {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  font-size: 0.96rem;
+}
+.icon-btn.active-snow {
+  color: var(--gold);
+  border-color: var(--border);
+}
 
+/* ── Main Frosted Card ──────────────────────────────────────────────────── */
 .card {
+  position: relative;
+  z-index: 2;
   width: 100%;
   max-width: 560px;
   background: var(--card);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 26px 22px;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.28);
+  padding: 28px 24px 26px;
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
 }
+/* Soft festive gold + pine top hairline glow */
+.card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 16px;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--berry), var(--gold), var(--accent-bright), transparent);
+  opacity: 0.85;
+}
+
+/* ── Hero ────────────────────────────────────────────────────────────────── */
 .hero { text-align: center; margin-bottom: 20px; }
-.logo-ring {
-  width: 68px;
-  height: 68px;
-  border-radius: 20px;
+
+.season-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 13px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, var(--berry-soft), var(--gold-soft));
+  border: 1px solid var(--border);
+  color: var(--gold);
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  margin-bottom: 16px;
+}
+.season-badge svg { width: 13px; height: 13px; flex: none; }
+
+.logo-wrap {
+  position: relative;
+  width: 78px;
+  height: 78px;
   margin: 0 auto 14px;
-  background: linear-gradient(135deg, var(--accent), var(--accent2));
+}
+.logo-ring {
+  width: 74px;
+  height: 74px;
+  border-radius: 22px;
+  margin: 4px auto 0;
+  background: linear-gradient(145deg, #00c49a 0%, #008f70 58%, #046854 100%);
   display: flex;
   align-items: center;
   justify-content: center;
   color: #fff;
-  box-shadow: 0 12px 28px rgba(0, 168, 132, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow: 0 14px 32px rgba(0, 168, 132, 0.34), 0 0 24px rgba(245, 197, 99, 0.14);
 }
-.hero h1 { font-size: 1.6rem; font-weight: 800; letter-spacing: -0.02em; margin-bottom: 6px; }
-.hero p { color: var(--sub); font-size: 0.9rem; line-height: 1.45; }
+/* Crisp custom vector Santa hat perched cleanly on the June logo */
+.santa-hat {
+  position: absolute;
+  top: -15px;
+  left: -10px;
+  width: 46px;
+  height: 46px;
+  transform: rotate(-16deg);
+  filter: drop-shadow(0 4px 8px rgba(0, 0, 0, 0.32));
+  pointer-events: none;
+}
 
+.hero h1 {
+  font-size: 1.72rem;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  margin-bottom: 7px;
+  background: linear-gradient(135deg, var(--text) 35%, var(--gold) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.hero p {
+  color: var(--sub);
+  font-size: 0.91rem;
+  line-height: 1.5;
+  max-width: 440px;
+  margin: 0 auto;
+}
+.hero p strong { color: var(--text); font-weight: 700; }
+
+.feature-pills {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 7px;
+  margin-top: 14px;
+}
+.fpill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--sub);
+  background: var(--input);
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  padding: 5px 10px;
+}
+.fpill .fdot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent-bright);
+}
+.fpill.gold .fdot { background: var(--gold); }
+.fpill.berry .fdot { background: var(--berry); }
+
+/* ── Live Stats Grid ────────────────────────────────────────────────────── */
 .stats {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -126,20 +342,39 @@ body {
 }
 .stat {
   background: var(--input);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  padding: 12px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 16px;
+  padding: 13px 10px;
   text-align: center;
+  transition: transform .18s ease, border-color .2s ease;
 }
-.stat-val { font-size: 1.05rem; font-weight: 800; color: var(--text); }
-.stat-lbl { font-size: 0.7rem; color: var(--sub); text-transform: uppercase; letter-spacing: 0.05em; margin-top: 3px; }
+.stat:hover {
+  transform: translateY(-2px);
+  border-color: var(--border);
+}
+.stat-val {
+  font-size: 1.12rem;
+  font-weight: 800;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.stat.highlight .stat-val { color: var(--gold); }
+.stat-lbl {
+  font-size: 0.69rem;
+  color: var(--sub);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin-top: 4px;
+  font-weight: 600;
+}
 
+/* ── Segmented Mode Tabs ────────────────────────────────────────────────── */
 .tabs {
   display: flex;
   gap: 6px;
   background: var(--input);
-  border: 1px solid var(--border);
-  border-radius: 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: 15px;
   padding: 5px;
   margin-bottom: 18px;
 }
@@ -149,130 +384,244 @@ body {
   background: transparent;
   color: var(--sub);
   font-weight: 700;
-  font-size: 0.86rem;
-  padding: 10px;
-  border-radius: 10px;
+  font-size: 0.87rem;
+  padding: 11px 10px;
+  border-radius: 11px;
   cursor: pointer;
-  transition: background .2s, color .2s;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  transition: background .2s ease, color .2s ease, box-shadow .2s ease;
 }
-.tab-btn.active { background: linear-gradient(135deg, var(--accent), #0284c7); color: #fff; }
+.tab-btn:hover:not(.active) { color: var(--text); }
+.tab-btn.active {
+  background: linear-gradient(135deg, var(--accent), #027f64);
+  color: #fff;
+  box-shadow: 0 6px 18px rgba(0, 168, 132, 0.3);
+}
 
-.field { margin-bottom: 14px; }
-.field label { display: block; font-size: 0.8rem; font-weight: 600; color: var(--sub); margin-bottom: 6px; }
+/* ── Inputs & Password Visibility Toggle ────────────────────────────────── */
+.field { margin-bottom: 15px; }
+.field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.field label {
+  display: block;
+  font-size: 0.81rem;
+  font-weight: 600;
+  color: var(--sub);
+}
+.phone-preview {
+  font-size: 0.73rem;
+  font-weight: 700;
+  color: var(--accent-bright);
+  font-variant-numeric: tabular-nums;
+  opacity: 0;
+  transition: opacity .2s ease;
+}
+.phone-preview.show { opacity: 1; }
+
+.input-wrap { position: relative; }
 .field input {
   width: 100%;
   background: var(--input);
-  border: 1px solid var(--border);
-  border-radius: 13px;
+  border: 1px solid var(--border-soft);
+  border-radius: 14px;
   padding: 13px 14px;
   color: var(--text);
   font-size: 0.96rem;
   outline: none;
-  transition: border-color .2s;
+  transition: border-color .2s ease, box-shadow .2s ease;
 }
-.field input:focus { border-color: var(--accent2); }
-.hint { font-size: 0.76rem; color: var(--sub); margin-top: 5px; line-height: 1.4; }
+.field input.has-eye { padding-right: 46px; }
+.field input:focus {
+  border-color: var(--gold);
+  box-shadow: 0 0 0 3px var(--gold-soft);
+}
+.eye-btn {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 34px;
+  height: 34px;
+  border: 0;
+  background: transparent;
+  color: var(--sub);
+  border-radius: 10px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: color .15s ease, background .15s ease;
+}
+.eye-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+body.light .eye-btn:hover { background: rgba(0, 0, 0, 0.05); }
+.hint { font-size: 0.76rem; color: var(--sub); margin-top: 6px; line-height: 1.42; }
 
+/* ── Primary & Secondary Buttons ────────────────────────────────────────── */
 .btn {
   width: 100%;
   border: 0;
-  border-radius: 14px;
+  border-radius: 15px;
   padding: 14px 18px;
-  font-size: 0.95rem;
+  font-size: 0.96rem;
   font-weight: 700;
   cursor: pointer;
   color: #fff;
-  background: linear-gradient(135deg, var(--accent), #0284c7);
-  transition: opacity .2s, transform .15s;
+  background: linear-gradient(135deg, var(--accent) 0%, #038569 55%, #0c6e58 100%);
+  box-shadow: 0 10px 26px rgba(0, 168, 132, 0.3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  position: relative;
+  overflow: hidden;
+  transition: transform .15s ease, box-shadow .2s ease, filter .2s ease;
 }
-.btn:hover:not(:disabled) { opacity: 0.94; transform: translateY(-1px); }
-.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.btn::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(110deg, transparent 25%, rgba(255, 255, 255, 0.16) 50%, transparent 75%);
+  transform: translateX(-100%);
+  transition: transform .65s ease;
+}
+.btn:hover:not(:disabled)::after { transform: translateX(100%); }
+.btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 14px 32px rgba(0, 168, 132, 0.4);
+  filter: brightness(1.04);
+}
+.btn:active:not(:disabled) { transform: translateY(0); }
+.btn:disabled { opacity: 0.6; cursor: not-allowed; }
 .btn.secondary {
-  background: transparent;
+  background: var(--input);
   border: 1px solid var(--border);
   color: var(--text);
+  box-shadow: none;
   margin-top: 10px;
+}
+.btn.secondary:hover:not(:disabled) {
+  border-color: var(--gold);
+  box-shadow: 0 6px 18px var(--gold-soft);
+}
+.btn.festive-go {
+  background: linear-gradient(135deg, var(--berry) 0%, #c81e42 45%, var(--gold) 130%);
+  box-shadow: 0 12px 28px rgba(230, 57, 86, 0.34);
+  text-decoration: none;
 }
 
 .alert {
   margin-top: 14px;
-  border-radius: 12px;
+  border-radius: 13px;
   padding: 12px 14px;
   font-size: 0.85rem;
   line-height: 1.45;
   display: none;
 }
 .alert.show { display: block; }
-.alert.error { background: rgba(248, 113, 113, 0.14); border: 1px solid rgba(248, 113, 113, 0.4); color: #fecaca; }
+.alert.error {
+  background: rgba(248, 113, 113, 0.13);
+  border: 1px solid rgba(248, 113, 113, 0.42);
+  color: #fecaca;
+}
 body.light .alert.error { color: #b91c1c; }
-.alert.ok { background: rgba(0, 168, 132, 0.15); border: 1px solid rgba(0, 168, 132, 0.45); color: #a7f3d0; }
-body.light .alert.ok { color: #065f46; }
 
+/* ── Pairing Result Box ─────────────────────────────────────────────────── */
 .result-box {
   margin-top: 18px;
   background: var(--input);
   border: 1px solid var(--border);
-  border-radius: 16px;
-  padding: 18px;
+  border-radius: 18px;
+  padding: 20px 18px;
   text-align: center;
   display: none;
+  animation: fadeUp .25s ease;
 }
 .result-box.show { display: block; }
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
 .code-pill {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 1.9rem;
+  font-size: 2rem;
   font-weight: 800;
-  letter-spacing: 0.16em;
-  color: var(--accent2);
-  padding: 14px 10px;
-  border-radius: 12px;
-  border: 1px dashed rgba(56, 189, 248, 0.45);
-  margin: 8px 0 12px;
+  letter-spacing: 0.18em;
+  color: var(--gold);
+  background: linear-gradient(135deg, var(--gold-soft), rgba(0, 168, 132, 0.1));
+  padding: 15px 12px;
+  border-radius: 14px;
+  border: 1.5px dashed var(--border);
+  margin: 10px 0 12px;
   user-select: all;
 }
 .qr-wrap {
   display: inline-block;
   background: #fff;
-  padding: 12px;
-  border-radius: 16px;
+  padding: 14px;
+  border-radius: 18px;
   margin: 10px 0 12px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.25);
 }
-.qr-wrap img { display: block; width: 220px; height: 220px; }
+.qr-wrap img { display: block; width: 220px; height: 220px; border-radius: 6px; }
 .poll-status {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  font-size: 0.84rem;
+  font-size: 0.85rem;
   color: var(--sub);
-  margin: 8px 0 12px;
+  margin: 10px 0 12px;
 }
-.poll-status.connected { color: var(--accent); font-weight: 700; }
+.poll-status.connected {
+  color: var(--accent-bright);
+  font-weight: 700;
+}
 .pwd-note {
-  background: rgba(251, 191, 36, 0.12);
-  border: 1px solid rgba(251, 191, 36, 0.35);
-  border-radius: 10px;
-  padding: 10px 12px;
+  background: var(--gold-soft);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 11px 13px;
   font-size: 0.82rem;
   margin: 10px 0;
   text-align: left;
-  line-height: 1.45;
+  line-height: 1.5;
 }
+.pwd-note code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: rgba(0, 0, 0, 0.2);
+  padding: 2px 6px;
+  border-radius: 6px;
+  color: var(--gold);
+  font-weight: 700;
+}
+body.light .pwd-note code { background: rgba(13, 38, 32, 0.08); }
+
+/* ── Steps Guide ────────────────────────────────────────────────────────── */
 .steps {
   margin-top: 22px;
   padding-top: 18px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--border-soft);
   font-size: 0.83rem;
   color: var(--sub);
   display: grid;
-  gap: 8px;
+  gap: 10px;
 }
-.step { display: flex; gap: 10px; align-items: flex-start; }
+.step { display: flex; gap: 11px; align-items: flex-start; line-height: 1.45; }
+.step strong { color: var(--text); }
 .step-num {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
-  background: rgba(56, 189, 248, 0.15);
-  color: var(--accent2);
+  background: var(--gold-soft);
+  border: 1px solid var(--border);
+  color: var(--gold);
   font-weight: 800;
   font-size: 0.74rem;
   display: flex;
@@ -281,10 +630,12 @@ body.light .alert.ok { color: #065f46; }
   flex: none;
 }
 
+/* ── Maintenance Overlay & Footer ───────────────────────────────────────── */
 .maint-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(5, 11, 20, 0.94);
+  background: rgba(4, 12, 10, 0.94);
+  backdrop-filter: blur(10px);
   z-index: 99;
   display: none;
   align-items: center;
@@ -295,7 +646,7 @@ body.light .alert.ok { color: #065f46; }
 .maint-card {
   max-width: 420px;
   width: 100%;
-  background: var(--card);
+  background: var(--card-solid);
   border: 1px solid rgba(248, 113, 113, 0.45);
   border-radius: 24px;
   padding: 32px 24px;
@@ -303,15 +654,66 @@ body.light .alert.ok { color: #065f46; }
 }
 .maint-card h2 { margin-bottom: 10px; font-size: 1.4rem; }
 .maint-card p { color: var(--sub); font-size: 0.9rem; line-height: 1.5; }
-.footer { margin-top: 20px; font-size: 0.78rem; color: var(--sub); text-align: center; }
-.footer a { color: var(--accent2); text-decoration: none; }
+
+.footer {
+  position: relative;
+  z-index: 2;
+  margin-top: 22px;
+  font-size: 0.8rem;
+  color: var(--sub);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.footer a { color: var(--gold); text-decoration: none; font-weight: 600; }
+.footer a:hover { text-decoration: underline; }
+.footer-wish { font-size: 0.75rem; opacity: 0.82; }
+
+@media (max-width: 460px) {
+  body { padding: 40px 12px 44px; }
+  .card { padding: 24px 18px 22px; border-radius: 22px; }
+  .hero h1 { font-size: 1.52rem; }
+  .code-pill { font-size: 1.65rem; letter-spacing: 0.14em; }
+  .pill-link { padding: 7px 11px; font-size: 0.77rem; white-space: nowrap; }
+  .icon-btn { width: 32px; height: 32px; font-size: 0.88rem; }
+  .brand-pill { font-size: 0.88rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bulb, .dot-live { animation: none; }
+  #snowCanvas { display: none; }
+}
 </style>
 </head>
 <body>
+<canvas id="snowCanvas" aria-hidden="true"></canvas>
+
+<!-- Subtle Twinkling Christmas Fairy-Lights Garland -->
+<div class="garland" aria-hidden="true">
+  <svg viewBox="0 0 1200 44" preserveAspectRatio="xMidYMin slice">
+    <path class="wire" d="M0,6 Q150,28 300,8 T600,8 T900,8 T1200,8"/>
+    <g class="bulb" style="color:#f5c563"><circle cx="75" cy="17" r="4" fill="#f5c563"/></g>
+    <g class="bulb b2" style="color:#e63956"><circle cx="150" cy="22" r="4.2" fill="#e63956"/></g>
+    <g class="bulb b3" style="color:#19d3a2"><circle cx="225" cy="16" r="4" fill="#19d3a2"/></g>
+    <g class="bulb b4" style="color:#fff4d6"><circle cx="300" cy="11" r="3.6" fill="#fff4d6"/></g>
+    <g class="bulb" style="color:#e63956"><circle cx="375" cy="17" r="4.2" fill="#e63956"/></g>
+    <g class="bulb b2" style="color:#f5c563"><circle cx="450" cy="22" r="4" fill="#f5c563"/></g>
+    <g class="bulb b3" style="color:#fff4d6"><circle cx="525" cy="16" r="3.8" fill="#fff4d6"/></g>
+    <g class="bulb b4" style="color:#19d3a2"><circle cx="600" cy="11" r="4" fill="#19d3a2"/></g>
+    <g class="bulb" style="color:#f5c563"><circle cx="675" cy="17" r="4.2" fill="#f5c563"/></g>
+    <g class="bulb b2" style="color:#19d3a2"><circle cx="750" cy="22" r="4" fill="#19d3a2"/></g>
+    <g class="bulb b3" style="color:#e63956"><circle cx="825" cy="16" r="4.2" fill="#e63956"/></g>
+    <g class="bulb b4" style="color:#fff4d6"><circle cx="900" cy="11" r="3.6" fill="#fff4d6"/></g>
+    <g class="bulb" style="color:#19d3a2"><circle cx="975" cy="17" r="4" fill="#19d3a2"/></g>
+    <g class="bulb b2" style="color:#f5c563"><circle cx="1050" cy="22" r="4.2" fill="#f5c563"/></g>
+    <g class="bulb b3" style="color:#e63956"><circle cx="1125" cy="16" r="4" fill="#e63956"/></g>
+  </svg>
+</div>
+
 <div class="maint-overlay" id="maintOverlay">
   <div class="maint-card">
     <h2>Server in Maintenance</h2>
-    <p>We are updating June Mini Web right now. Existing chats are safe — please check back in a moment.</p>
+    <p>We are updating June Mini Web right now. Existing WhatsApp bots stay online — please check back in a moment.</p>
   </div>
 </div>
 
@@ -319,19 +721,41 @@ body.light .alert.ok { color: #065f46; }
   <div class="brand-pill"><span class="dot-live"></span><span id="brandTitle">June Mini Web</span></div>
   <div class="top-actions">
     <a class="pill-link primary" id="openWebBtn" href="/login">June Web Login</a>
-    <button class="icon-btn" id="themeBtn" type="button" title="Toggle light/dark theme">◐</button>
+    <button class="icon-btn active-snow" id="snowBtn" type="button" title="Toggle snowfall" aria-label="Toggle snowfall">❄</button>
+    <button class="icon-btn" id="themeBtn" type="button" title="Toggle light/dark theme" aria-label="Toggle theme">◐</button>
   </div>
 </div>
 
 <main class="card">
   <div class="hero">
-    <div class="logo-ring">
-      <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>
-      </svg>
+    <div class="season-badge">
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l2.3 6.2L20.5 9l-5 4.1 1.6 6.4L12 16.2 6.9 19.5l1.6-6.4-5-4.1 6.2-.8L12 2z"/></svg>
+      <span>Season's Greetings · Holiday Edition</span>
     </div>
+
+    <div class="logo-wrap">
+      <!-- Crisp custom Santa Hat vector perched on the June logo -->
+      <svg class="santa-hat" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <path d="M12 42 C14 22, 30 10, 48 16 C40 24, 42 33, 46 39 Z" fill="#e63956"/>
+        <path d="M22 24 C29 16, 39 14, 48 16 C43 20, 41 25, 42 30 C35 23, 27 23, 22 24 Z" fill="#ff5a76" opacity="0.55"/>
+        <circle cx="51" cy="18" r="6.5" fill="#fff9f0"/>
+        <rect x="8" y="38" width="42" height="11" rx="5.5" fill="#fff9f0"/>
+      </svg>
+      <div class="logo-ring">
+        <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>
+        </svg>
+      </div>
+    </div>
+
     <h1 id="heroTitle">June Mini Web</h1>
-    <p>Link your WhatsApp in seconds to get your own private <strong>June Web</strong> dashboard + lightweight Mini-Bot.</p>
+    <p>Link your WhatsApp in seconds to unwrap your own private <strong>June Web</strong> inbox, live calls &amp; lightweight Mini-Bot.</p>
+
+    <div class="feature-pills">
+      <span class="fpill"><span class="fdot"></span>Private Web Inbox</span>
+      <span class="fpill gold"><span class="fdot"></span>Voice &amp; Video Calls</span>
+      <span class="fpill berry"><span class="fdot"></span>June Meta AI</span>
+    </div>
   </div>
 
   <div class="stats">
@@ -343,37 +767,58 @@ body.light .alert.ok { color: #065f46; }
       <div class="stat-val" id="statNodes">--</div>
       <div class="stat-lbl">Online Nodes</div>
     </div>
-    <div class="stat">
-      <div class="stat-val" id="statNode">--</div>
-      <div class="stat-lbl">Current Node</div>
+    <div class="stat highlight">
+      <div class="stat-val" id="statFree">--</div>
+      <div class="stat-lbl">Free Slots</div>
     </div>
   </div>
 
-  <div class="tabs">
-    <button class="tab-btn active" id="tabPair" type="button">Pairing Code</button>
-    <button class="tab-btn" id="tabQr" type="button">QR Code</button>
+  <div class="tabs" role="tablist" aria-label="Pairing method">
+    <button class="tab-btn active" id="tabPair" type="button" role="tab" aria-selected="true">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+      Pairing Code
+    </button>
+    <button class="tab-btn" id="tabQr" type="button" role="tab" aria-selected="false">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM20 14v3h-3M14 20h3M20 20h.01"/></svg>
+      QR Code
+    </button>
   </div>
 
-  <!-- Pairing Code Form -->
   <form id="pairForm">
     <div class="field">
-      <label for="phoneInput">WhatsApp Number (with country code)</label>
+      <div class="field-head">
+        <label for="phoneInput">WhatsApp Number (with country code)</label>
+        <span class="phone-preview" id="phonePreview"></span>
+      </div>
       <input id="phoneInput" type="tel" inputmode="numeric" placeholder="e.g. 2348012345678" autocomplete="tel" required>
       <div class="hint">Digits only, no + or spaces. Example: 2348012345678 or 254712345678.</div>
     </div>
     <div class="field">
-      <label for="pwdInput">June Web Password (optional)</label>
-      <input id="pwdInput" type="password" placeholder="Min 4 chars (or leave blank to auto-generate)" autocomplete="new-password">
-      <div class="hint">You will use this password to open your private June Web inbox on any device.</div>
+      <div class="field-head">
+        <label for="pwdInput">June Web Password (optional)</label>
+      </div>
+      <div class="input-wrap">
+        <input id="pwdInput" class="has-eye" type="password" placeholder="Min 4 chars (or leave blank to auto-generate)" autocomplete="new-password">
+        <button class="eye-btn" type="button" data-eye="pwdInput" aria-label="Show password" title="Show/hide password">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
+      </div>
+      <div class="hint">Used whenever you open your private June Web inbox on any browser.</div>
     </div>
     <button class="btn" id="pairBtn" type="submit">Generate Pairing Code</button>
   </form>
 
-  <!-- QR Form -->
   <form id="qrForm" style="display:none">
     <div class="field">
-      <label for="qrPwdInput">June Web Password (optional)</label>
-      <input id="qrPwdInput" type="password" placeholder="Min 4 chars (or leave blank to auto-generate)" autocomplete="new-password">
+      <div class="field-head">
+        <label for="qrPwdInput">June Web Password (optional)</label>
+      </div>
+      <div class="input-wrap">
+        <input id="qrPwdInput" class="has-eye" type="password" placeholder="Min 4 chars (or leave blank to auto-generate)" autocomplete="new-password">
+        <button class="eye-btn" type="button" data-eye="qrPwdInput" aria-label="Show password" title="Show/hide password">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
+      </div>
     </div>
     <button class="btn" id="qrBtn" type="submit">Generate QR Code</button>
   </form>
@@ -382,50 +827,185 @@ body.light .alert.ok { color: #065f46; }
 
   <div class="result-box" id="resultBox">
     <div id="codeArea" style="display:none">
-      <div style="font-size:0.82rem;color:var(--sub)">Enter this code inside WhatsApp</div>
+      <div style="font-size:0.83rem;color:var(--sub)">Enter this code inside WhatsApp</div>
       <div class="code-pill" id="codeDisplay">---- ----</div>
       <button class="btn secondary" id="copyCodeBtn" type="button">Copy Pairing Code</button>
     </div>
     <div id="qrArea" style="display:none">
-      <div style="font-size:0.82rem;color:var(--sub)">Scan with WhatsApp Linked Devices</div>
+      <div style="font-size:0.83rem;color:var(--sub)">Scan with WhatsApp Linked Devices</div>
       <div class="qr-wrap"><img id="qrImg" alt="WhatsApp QR Code"></div>
     </div>
     <div class="pwd-note" id="pwdNote" style="display:none"></div>
     <div class="poll-status" id="pollStatus">Waiting for WhatsApp confirmation...</div>
-    <a class="btn" id="goChatBtn" href="/chat" style="display:none;text-decoration:none">Open My June Web →</a>
+    <a class="btn festive-go" id="goChatBtn" href="/chat" style="display:none">Open My June Web →</a>
   </div>
 
   <div class="steps">
-    <div class="step"><span class="step-num">1</span><span>Open <strong>WhatsApp</strong> on your phone and go to <strong>Settings → Linked Devices</strong>.</span></div>
-    <div class="step"><span class="step-num">2</span><span>Tap <strong>Link a Device</strong> → choose <strong>Link with phone number instead</strong> (or scan QR).</span></div>
-    <div class="step"><span class="step-num">3</span><span>Enter the 8-character code shown above. Once connected, tap <strong>Open My June Web</strong> or send <strong>.menu</strong> in any chat.</span></div>
+    <div class="step"><span class="step-num">1</span><span>Open <strong>WhatsApp</strong> → <strong>Settings → Linked Devices</strong>.</span></div>
+    <div class="step"><span class="step-num">2</span><span>Tap <strong>Link a Device</strong> → <strong>Link with phone number instead</strong> (or scan QR).</span></div>
+    <div class="step"><span class="step-num">3</span><span>Enter the 8-character code above. Once connected, tap <strong>Open My June Web</strong> or send <strong>.menu</strong> in any chat.</span></div>
   </div>
 </main>
 
 <div class="footer">
-  Already paired? <a href="/login">Open June Web Login</a> · <a href="/admin">Admin</a>
+  <div>Already paired? <a href="/login">Open June Web Login</a> · <a href="/admin">Admin</a></div>
+  <div class="footer-wish">Wishing you joyful connections this Christmas season ✦</div>
 </div>
 
 <script>
 const $ = (id) => document.getElementById(id);
 let pollTimer = null;
 
-if (localStorage.getItem('june_mini_theme') === 'light') document.body.classList.add('light');
+/* ── Theme & Snowfall Preferences ──────────────────────────────────────── */
+if (localStorage.getItem('june_hub_theme') === 'light') document.body.classList.add('light');
 $('themeBtn').addEventListener('click', () => {
   document.body.classList.toggle('light');
-  localStorage.setItem('june_mini_theme', document.body.classList.contains('light') ? 'light' : 'dark');
+  localStorage.setItem('june_hub_theme', document.body.classList.contains('light') ? 'light' : 'dark');
 });
 
-function showAlert(msg, kind = 'error') {
-  const el = $('alertBox');
-  if (!msg) { el.className = 'alert'; el.textContent = ''; return; }
-  el.className = `alert show ${kind}`;
-  el.textContent = msg;
+let snowEnabled = localStorage.getItem('june_hub_snow') !== 'off';
+function syncSnowUi() {
+  document.body.classList.toggle('no-snow', !snowEnabled);
+  $('snowBtn').classList.toggle('active-snow', snowEnabled);
+  $('snowBtn').title = snowEnabled ? 'Pause snowfall' : 'Enable snowfall';
+}
+syncSnowUi();
+$('snowBtn').addEventListener('click', () => {
+  snowEnabled = !snowEnabled;
+  localStorage.setItem('june_hub_snow', snowEnabled ? 'on' : 'off');
+  syncSnowUi();
+});
+
+/* ── Lightweight 60fps Depth-of-Field Snowfall + Celebratory Sparkles ──── */
+const burstParticles = [];
+function triggerCelebrationBurst() {
+  const cx = window.innerWidth / 2;
+  const cy = Math.min(window.innerHeight * 0.45, 360);
+  const colors = ['#f5c563', '#00a884', '#e63956', '#ffffff', '#19d3a2'];
+  for (let i = 0; i < 48; i++) {
+    const angle = (Math.PI * 2 * i) / 48 + (Math.random() - 0.5) * 0.25;
+    const speed = 2.2 + Math.random() * 4.5;
+    burstParticles.push({
+      x: cx,
+      y: cy,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 1.8,
+      r: 2.2 + Math.random() * 2.8,
+      color: colors[i % colors.length],
+      life: 1,
+    });
+  }
 }
 
-function stopPolling() {
-  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+(function initSnow() {
+  const canvas = $('snowCanvas');
+  if (!canvas || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  let w = 0, h = 0, flakes = [];
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    w = window.innerWidth;
+    h = window.innerHeight;
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const target = w < 640 ? 44 : 72;
+    if (flakes.length !== target) {
+      flakes = Array.from({ length: target }, () => ({
+        x: Math.random() * w,
+        y: Math.random() * h,
+        r: 1.1 + Math.random() * 2.6,
+        vy: 0.45 + Math.random() * 0.95,
+        drift: (Math.random() - 0.5) * 0.45,
+        phase: Math.random() * Math.PI * 2,
+        alpha: 0.22 + Math.random() * 0.52,
+        gold: Math.random() < 0.14,
+      }));
+    }
+  }
+  resize();
+  window.addEventListener('resize', resize, { passive: true });
+
+  let t = 0;
+  function frame() {
+    requestAnimationFrame(frame);
+    if (document.hidden) return;
+    if (!snowEnabled && !burstParticles.length) return;
+    ctx.clearRect(0, 0, w, h);
+    const isLight = document.body.classList.contains('light');
+    t += 0.012;
+
+    if (snowEnabled) {
+      for (const f of flakes) {
+        f.y += f.vy;
+        f.x += f.drift + Math.sin(t + f.phase) * 0.35;
+        if (f.y > h + 8) { f.y = -8; f.x = Math.random() * w; }
+        if (f.x > w + 8) f.x = -8;
+        else if (f.x < -8) f.x = w + 8;
+
+        ctx.beginPath();
+        ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+        if (f.gold) {
+          ctx.fillStyle = isLight ? `rgba(196, 132, 18, ${f.alpha * 0.65})` : `rgba(245, 197, 99, ${f.alpha * 0.85})`;
+        } else {
+          ctx.fillStyle = isLight ? `rgba(0, 148, 115, ${f.alpha * 0.42})` : `rgba(240, 250, 248, ${f.alpha})`;
+        }
+        ctx.fill();
+      }
+    }
+
+    for (let i = burstParticles.length - 1; i >= 0; i--) {
+      const p = burstParticles[i];
+      p.x += p.vx;
+      p.y += p.vy;
+      p.vy += 0.11;
+      p.life -= 0.018;
+      if (p.life <= 0) { burstParticles.splice(i, 1); continue; }
+      ctx.globalAlpha = Math.max(0, p.life);
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+  requestAnimationFrame(frame);
+})();
+
+/* ── Smart Phone Preview & Password Visibility Toggle ──────────────────── */
+$('phoneInput').addEventListener('input', () => {
+  const digits = $('phoneInput').value.replace(/[^0-9]/g, '');
+  const prev = $('phonePreview');
+  if (digits.length >= 7) {
+    prev.textContent = `✓ +${digits}`;
+    prev.classList.add('show');
+  } else {
+    prev.textContent = '';
+    prev.classList.remove('show');
+  }
+});
+
+document.querySelectorAll('[data-eye]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const inp = $(btn.dataset.eye);
+    if (!inp) return;
+    const next = inp.type === 'password' ? 'text' : 'password';
+    inp.type = next;
+    btn.setAttribute('aria-label', next === 'text' ? 'Hide password' : 'Show password');
+    btn.style.color = next === 'text' ? 'var(--gold)' : '';
+  });
+});
+
+/* ── Alerts, Tabs & Cluster Status ─────────────────────────────────────── */
+function showAlert(msg) {
+  const el = $('alertBox');
+  if (!msg) { el.className = 'alert'; el.textContent = ''; return; }
+  el.className = 'alert show error';
+  el.textContent = msg;
 }
+function stopPolling() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
 
 function switchTab(mode) {
   stopPolling();
@@ -433,6 +1013,8 @@ function switchTab(mode) {
   $('resultBox').classList.remove('show');
   $('tabPair').classList.toggle('active', mode === 'pair');
   $('tabQr').classList.toggle('active', mode === 'qr');
+  $('tabPair').setAttribute('aria-selected', String(mode === 'pair'));
+  $('tabQr').setAttribute('aria-selected', String(mode === 'qr'));
   $('pairForm').style.display = mode === 'pair' ? '' : 'none';
   $('qrForm').style.display = mode === 'qr' ? '' : 'none';
 }
@@ -449,10 +1031,10 @@ async function refreshStatus() {
     document.title = `${d.brandName || 'June Mini Web'} — Instant WhatsApp Pairing`;
     $('statActive').textContent = `${d.activeSessions}/${d.totalCapacity}`;
     $('statNodes').textContent = `${d.onlineNodes}/${d.totalNodes}`;
-    $('statNode').textContent = d.currentNode || 'Node-1';
+    $('statFree').textContent = d.freeSlots != null ? String(d.freeSlots) : (d.currentNode || 'Node-1');
     $('maintOverlay').classList.toggle('show', Boolean(d.maintenance));
     if (d.loggedInPhone) {
-      $('openWebBtn').textContent = 'Open My June Web →';
+      $('openWebBtn').textContent = 'Open June Web →';
       $('openWebBtn').href = '/chat';
     }
   } catch (_) {}
@@ -468,10 +1050,9 @@ function showGeneratedPwd(phone, pwd) {
 }
 
 $('copyCodeBtn').addEventListener('click', async () => {
-  const code = $('codeDisplay').textContent.trim();
   try {
-    await navigator.clipboard.writeText(code);
-    $('copyCodeBtn').textContent = 'Copied!';
+    await navigator.clipboard.writeText($('codeDisplay').textContent.trim());
+    $('copyCodeBtn').textContent = '✓ Copied to Clipboard!';
     setTimeout(() => { $('copyCodeBtn').textContent = 'Copy Pairing Code'; }, 1800);
   } catch (_) {}
 });
@@ -485,7 +1066,7 @@ $('pairForm').addEventListener('submit', async (ev) => {
   if (!phone) return showAlert('Please enter your WhatsApp number with country code.');
 
   $('pairBtn').disabled = true;
-  $('pairBtn').textContent = 'Connecting to WhatsApp...';
+  $('pairBtn').textContent = 'Allocating server node...';
   try {
     const r = await fetch('/api/hub/pair', {
       method: 'POST',
@@ -493,10 +1074,7 @@ $('pairForm').addEventListener('submit', async (ev) => {
       body: JSON.stringify({ phone, password }),
     });
     const d = await r.json();
-    if (!r.ok || !d.ok) {
-      showAlert(d.error || 'Could not generate pairing code.');
-      return;
-    }
+    if (!r.ok || !d.ok) { showAlert(d.error || 'Could not generate pairing code.'); return; }
 
     $('resultBox').classList.add('show');
     $('qrArea').style.display = 'none';
@@ -504,39 +1082,41 @@ $('pairForm').addEventListener('submit', async (ev) => {
 
     if (d.alreadyConnected) {
       $('codeArea').style.display = 'none';
-      $('pollStatus').textContent = 'Already connected!';
+      $('pollStatus').textContent = `✓ Already connected on ${d.nodeId}!`;
       $('pollStatus').className = 'poll-status connected';
       $('goChatBtn').href = d.webUrl || '/chat';
-      $('goChatBtn').style.display = 'block';
+      $('goChatBtn').style.display = 'inline-flex';
+      triggerCelebrationBurst();
       return;
     }
 
     $('codeArea').style.display = 'block';
     $('codeDisplay').textContent = d.code || '----';
-    $('pollStatus').textContent = `Waiting for WhatsApp confirmation on ${d.nodeId || 'node'}...`;
+    $('pollStatus').textContent = `Waiting for WhatsApp confirmation on ${d.nodeId}...`;
     $('pollStatus').className = 'poll-status';
     $('goChatBtn').style.display = 'none';
 
-    const nodeQ = d.nodeUrl ? `?nodeUrl=${encodeURIComponent(d.nodeUrl)}` : '';
     pollTimer = setInterval(async () => {
       try {
+        const nodeQ = d.nodeUrl ? `?nodeUrl=${encodeURIComponent(d.nodeUrl)}` : '';
         const pr = await fetch(`/api/hub/pair/${encodeURIComponent(d.phone)}${nodeQ}`, { cache: 'no-store' });
         const pd = await pr.json();
         if (pd.connected || pd.status === 'connected') {
           stopPolling();
-          $('pollStatus').textContent = '✓ Connected! Your June Web is ready.';
+          $('pollStatus').textContent = `✓ Connected on ${pd.nodeId || d.nodeId}!`;
           $('pollStatus').className = 'poll-status connected';
-          $('goChatBtn').href = pd.webUrl || d.webUrl || '/chat';
-          $('goChatBtn').style.display = 'block';
+          $('goChatBtn').href = pd.webUrl || '/chat';
+          $('goChatBtn').style.display = 'inline-flex';
+          triggerCelebrationBurst();
           refreshStatus();
         } else if (pd.status === 'not_found') {
           stopPolling();
-          $('pollStatus').textContent = 'Pairing code expired. Request a new one above.';
+          $('pollStatus').textContent = 'Pairing code expired. Request a fresh one above.';
         }
       } catch (_) {}
     }, 2500);
-  } catch (e) {
-    showAlert('Network error contacting server.');
+  } catch (_) {
+    showAlert('Network error contacting hub.');
   } finally {
     $('pairBtn').disabled = false;
     $('pairBtn').textContent = 'Generate Pairing Code';
@@ -557,16 +1137,13 @@ $('qrForm').addEventListener('submit', async (ev) => {
       body: JSON.stringify({ password }),
     });
     const d = await r.json();
-    if (!r.ok || !d.ok) {
-      showAlert(d.error || 'Could not generate QR code.');
-      return;
-    }
+    if (!r.ok || !d.ok) { showAlert(d.error || 'Could not generate QR code.'); return; }
     $('resultBox').classList.add('show');
     $('codeArea').style.display = 'none';
     $('qrArea').style.display = 'block';
     $('qrImg').src = d.qrDataUrl || '';
     $('pwdNote').style.display = 'none';
-    $('pollStatus').textContent = 'Scan the QR code in WhatsApp → Linked Devices...';
+    $('pollStatus').textContent = `Scan QR in WhatsApp (${d.nodeId})...`;
     $('pollStatus').className = 'poll-status';
     $('goChatBtn').style.display = 'none';
 
@@ -578,10 +1155,11 @@ $('qrForm').addEventListener('submit', async (ev) => {
         if (pd.status === 'connected') {
           stopPolling();
           showGeneratedPwd(pd.phone, pd.generatedPassword);
-          $('pollStatus').textContent = `✓ Connected (${pd.phone})! Your June Web is ready.`;
+          $('pollStatus').textContent = `✓ Connected (${pd.phone}) on ${pd.nodeId}!`;
           $('pollStatus').className = 'poll-status connected';
           $('goChatBtn').href = pd.webUrl || '/chat';
-          $('goChatBtn').style.display = 'block';
+          $('goChatBtn').style.display = 'inline-flex';
+          triggerCelebrationBurst();
           refreshStatus();
         } else if (!pr.ok || pd.status === 'expired') {
           stopPolling();
