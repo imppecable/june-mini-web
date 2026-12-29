@@ -661,6 +661,8 @@ function createMiniBot({
             antiDelete: antiDeleteMode !== 'off',
             antiDeleteMode,
             antiEditMode,
+            // Owner's own edits/deletes are never reported (default ON).
+            antiIgnoreOwner: s.antiIgnoreOwner !== false,
             antiCall: Boolean(s.antiCall),
             antiCallAction: s.antiCallAction === 'decline' ? 'decline' : 'block',
             antiCallMessage: typeof s.antiCallMessage === 'string' ? s.antiCallMessage : '',
@@ -774,6 +776,20 @@ function createMiniBot({
         return `${getSelfDigits(sock)}@s.whatsapp.net`;
     }
 
+    /**
+     * True when an event (edit / revoke) was caused by the bot's own account.
+     * In this multi-session setup the paired WhatsApp account IS the owner, so
+     * the owner's own edits and deletions must never be reported back to him.
+     */
+    function isSelfActor(sock, key) {
+        if (!key) return false;
+        if (key.fromMe) return true;
+        const selfDigits = getSelfDigits(sock);
+        if (!selfDigits) return false;
+        const actor = key.participant || key.remoteJid || '';
+        return digits(actor) === selfDigits;
+    }
+
     function isKnownContact(senderJid) {
         if (!senderJid) return false;
         const clean = String(senderJid).replace(/:\d+(?=@)/, '');
@@ -866,6 +882,8 @@ function createMiniBot({
 
     async function handleRevoke(sock, settings, jid, deletedId, actorJid, extraKey = null) {
         if (settings.antiDeleteMode === 'off' || !deletedId) return;
+        // Never report the owner's own deletions back to the owner.
+        if (settings.antiIgnoreOwner && isSelfActor(sock, extraKey)) return;
         const revokeKey = `${jid}:${deletedId}`;
         if (revokeDedup.has(revokeKey)) return;
         revokeDedup.add(revokeKey);
@@ -1019,6 +1037,9 @@ function createMiniBot({
         const origId = String(targetKey.id || key?.id || '');
         const chatId = targetKey.remoteJid || key?.remoteJid || '';
         if (!origId || !chatId || chatId === 'status@broadcast') return;
+
+        // Never report the owner's own edits back to the owner.
+        if (settings.antiIgnoreOwner && (isSelfActor(sock, key) || isSelfActor(sock, targetKey))) return;
 
         const newText = extractText(extracted.editedMessage);
         const dedupKey = `${origId}:${newText}`;
