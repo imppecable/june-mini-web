@@ -475,10 +475,14 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         const params = beforeId
             ? [...list, beforeTs, beforeTs, String(beforeId), limit]
             : [...list, beforeTs, limit];
+        // Revoked messages keep their row (deleted = 1) so the client can render the
+        // "This message was deleted" placeholder — exactly like WhatsApp does. Only
+        // channels/status drop them, where a revoke should remove the post entirely.
         return db.prepare(
             `SELECT chat_jid, msg_id, from_me, sender, push_name, text, ts
                FROM webchat_messages
-              WHERE chat_jid IN (${placeholders}) AND ${cond} AND deleted = 0
+              WHERE chat_jid IN (${placeholders}) AND ${cond}
+                AND (deleted = 0 OR (chat_jid NOT LIKE '%@newsletter' AND chat_jid <> 'status@broadcast'))
               ORDER BY ts DESC, msg_id DESC LIMIT ?`
         ).all(...params).reverse().map((r) => ({
             id: r.msg_id,
@@ -720,10 +724,12 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     // Newest indexed message of every chat — chats that exist only in SQLite (after a restart).
     function latestPerChat(limit = 200) {
         // Newest timestamp per chat (index-backed), then the row at that timestamp.
+        // Revoked rows are kept (deleted = 1) so the list can preview
+        // "This message was deleted" instead of silently falling back to an older message.
         return db.prepare(
             `SELECT w.chat_jid, w.msg_id, w.from_me, w.sender, w.push_name, w.text, w.ts
-               FROM (SELECT chat_jid, MAX(ts) AS mts FROM webchat_messages WHERE deleted = 0 AND chat_jid NOT LIKE '%@newsletter' AND chat_jid <> 'status@broadcast' GROUP BY chat_jid) m
-               JOIN webchat_messages w ON w.chat_jid = m.chat_jid AND w.ts = m.mts AND w.deleted = 0
+               FROM (SELECT chat_jid, MAX(ts) AS mts FROM webchat_messages WHERE chat_jid NOT LIKE '%@newsletter' AND chat_jid <> 'status@broadcast' GROUP BY chat_jid) m
+               JOIN webchat_messages w ON w.chat_jid = m.chat_jid AND w.ts = m.mts
               GROUP BY w.chat_jid
               ORDER BY w.ts DESC LIMIT ?`
         ).all(limit).map((r) => ({

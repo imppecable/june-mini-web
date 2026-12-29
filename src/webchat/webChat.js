@@ -544,7 +544,11 @@ function attachChatUI(app, deps) {
         webPush.sendNotification('dismiss', { jid: jid || entry.jid, tag, tab }, { force: true }).catch(() => {});
     }
 
+    // Bumped on every event so derived caches (e.g. /api/chats) can be invalidated.
+    let storeVersion = 0;
+
     function emitEvent(type, payload = {}) {
+        storeVersion++;
         // Dispatch true encrypted RFC 8291/8292 Web Push whenever no foreground browser tab
         // is actively looking at June Web (even when Chrome is completely closed!).
         if (payload && payload.notify && webPush && webPush.count() > 0) {
@@ -7647,7 +7651,27 @@ function attachChatUI(app, deps) {
         return `${who} reacted ${rx.emoji} to ${target}`;
     }
 
+    // Tiny micro-cache: /api/chats walks every in-memory message and runs one COUNT
+    // per chat, and the client re-fetches it on every live event. Bursts of activity
+    // (a group blast, several edits, a sync replay) used to trigger that full scan
+    // dozens of times per second — which is what made the UI feel laggy.
+    const chatsCache = { key: '', version: -1, at: 0, body: null };
+    const CHATS_CACHE_MS = 900;
+
     app.get('/api/chats', requireAuth, (req, res) => {
+        const cacheKey = String(req.query.limit || '');
+        const now = Date.now();
+        const cacheAge = now - chatsCache.at;
+        // Serve instantly when nothing changed, or when the same client retries
+        // within 250ms (bursts) — worst-case staleness stays imperceptible.
+        if (
+            chatsCache.body &&
+            chatsCache.key === cacheKey &&
+            cacheAge < CHATS_CACHE_MS &&
+            (chatsCache.version === storeVersion || cacheAge < 250)
+        ) {
+            return res.json(chatsCache.body);
+        }
         ensureCallsRepaired();
         // Reconcile WhatsApp blocklist in the background when any chat is flagged blocked
         // so unblocks performed on the primary phone never stay stale.
@@ -7698,7 +7722,8 @@ function attachChatUI(app, deps) {
                     : (lastIsStub
                         ? String(messageText(last, { resolveName: resolveStubActorName }) || '')
                         : String(slimMessage(last, null, null, { resolveName: resolveStubActorName }).text || ''));
-                const preview = previewRaw.slice(0, 120);
+                // A revoked message is previewed as deleted — never leak its original text.
+                const preview = (lastMeta?.deleted ? 'This message was deleted' : previewRaw).slice(0, 120);
                 const lastStatus = lastFromMe ? getMsgStatusAny(canon, lastMsgId, last) : null;
                 const lastSender = (isGroup && !lastFromMe && !lastIsStub && !isSystemNoticeText(preview))
                     ? (formatGroupPreviewSender(last.key?.participant || last.key?.participantAlt || last.participant, last.pushName) || null)
@@ -7763,7 +7788,7 @@ function attachChatUI(app, deps) {
                 isGroup,
                 name,
                 number: canon.split('@')[0],
-                preview: rowPreview,
+                preview: rowMeta?.deleted ? 'This message was deleted' : rowPreview,
                 lastTs: row.ts || null,
                 lastMsgId: row.id || '',
                 lastFromMe,
@@ -7951,7 +7976,13 @@ function attachChatUI(app, deps) {
         const unreadChats = chats.filter((c) => !c.archived && c.unread > 0).length;
         const archivedUnreadChats = chats.filter((c) => c.archived && c.unread > 0).length;
         refreshGroupNames(chats.slice(0, MAX_GROUP_NAME_FETCHES));
-        res.json({ ok: true, chats: chats.slice(0, limit), unreadChats, archivedUnreadChats });
+        const body = { ok: true, chats: chats.slice(0, limit), unreadChats, archivedUnreadChats };
+        const cacheVersion = storeVersion;
+        chatsCache.key = cacheKey;
+        chatsCache.version = cacheVersion;
+        chatsCache.at = Date.now();
+        chatsCache.body = body;
+        res.json(body);
     });
 
     // Presence can arrive under either address of a chat — check them all.
@@ -8250,7 +8281,7 @@ function attachChatUI(app, deps) {
             status: meta.status ?? null,
             // Supports both per-sender DM/group reactions and aggregated Channel reactions.
             reactions: formatMetaReactions(meta),
-            quoted: meta.quoted || null, edited: !!meta.edited, deleted: false,
+            quoted: meta.quoted || null, edited: !!meta.edited, deleted: !!(meta && meta.deleted),
             mentions: Array.isArray(meta.mentions) ? meta.mentions : [],
             forwarded: !!(meta.forwarded || channel), channel,
             poll: meta.poll ? pollDto({}, meta, mine, { isChannel: String(r.chatJid || '').endsWith('@newsletter') }) : null,
