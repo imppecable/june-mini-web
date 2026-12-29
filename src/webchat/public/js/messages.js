@@ -1806,7 +1806,7 @@ function renderMeta(m) {
     views.appendChild(el('span', '', formatCompactCount(m.channelViews)));
     meta.appendChild(views);
   }
-  if (m.edited) meta.appendChild(el('span', 'edited-tag', 'Edited'));
+  if (m.edited && !m.deleted) meta.appendChild(el('span', 'edited-tag', 'Edited'));
   meta.appendChild(document.createTextNode(fmtTime(m.ts)));
   if (m.fromMe && !m.deleted && !state.currentIsChannel && !m.callLog) {
     meta.appendChild(renderTicks(m.pending ? 1 : m.status));

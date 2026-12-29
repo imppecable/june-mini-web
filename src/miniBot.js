@@ -630,6 +630,7 @@ function createMiniBot({
     const reactedStatusIds = new Set();
     const autoVvHandledIds = new Set();
     const editDedup = new Set();
+    const revokeDedup = new Set();
 
     function getSettings() {
         const rec = authStore.getUser(phone);
@@ -677,12 +678,66 @@ function createMiniBot({
         return authStore.updateBotSettings(phone, patch);
     }
 
+    function inspectRecoverableMedia(rawMessage) {
+        if (!rawMessage || typeof rawMessage !== 'object') return null;
+        const vo = unwrapViewOnceInner(rawMessage);
+        const inner = vo || unwrapMessage(rawMessage);
+        if (!inner || typeof inner !== 'object') return null;
+        if (inner.imageMessage) {
+            return {
+                kind: 'image',
+                node: inner.imageMessage,
+                caption: String(inner.imageMessage.caption || ''),
+                inner: { imageMessage: inner.imageMessage },
+                isViewOnce: !!vo,
+            };
+        }
+        if (inner.videoMessage) {
+            return {
+                kind: 'video',
+                node: inner.videoMessage,
+                caption: String(inner.videoMessage.caption || ''),
+                inner: { videoMessage: inner.videoMessage },
+                isViewOnce: !!vo,
+            };
+        }
+        if (inner.audioMessage) {
+            return {
+                kind: 'audio',
+                node: inner.audioMessage,
+                caption: '',
+                inner: { audioMessage: inner.audioMessage },
+                isViewOnce: !!vo,
+            };
+        }
+        if (inner.stickerMessage) {
+            return {
+                kind: 'sticker',
+                node: inner.stickerMessage,
+                caption: '',
+                inner: { stickerMessage: inner.stickerMessage },
+                isViewOnce: false,
+            };
+        }
+        if (inner.documentMessage) {
+            return {
+                kind: 'document',
+                node: inner.documentMessage,
+                caption: String(inner.documentMessage.caption || ''),
+                inner: { documentMessage: inner.documentMessage },
+                isViewOnce: false,
+            };
+        }
+        return null;
+    }
+
     function rememberMessage(msg) {
         if (!msg?.key?.id) return;
         const jid = msg.key.remoteJid;
         if (!jid || jid === 'status@broadcast') return;
-        const text = extractText(msg);
-        if (!text) return;
+        const media = inspectRecoverableMedia(msg.message);
+        const text = media ? media.caption : extractText(msg);
+        if (!media && !text) return;
         const id = String(msg.key.id);
         const isGroup = jid.endsWith('@g.us');
         const sender = msg.key.participant || jid;
@@ -701,6 +756,8 @@ function createMiniBot({
             senderPn,
             pushName: msg.pushName || '',
             text,
+            media,
+            rawKey: msg.key,
             ts: Date.now(),
         });
         while (recentMsgs.size > RECENT_CAP) {
@@ -809,19 +866,29 @@ function createMiniBot({
 
     async function handleRevoke(sock, settings, jid, deletedId, actorJid, extraKey = null) {
         if (settings.antiDeleteMode === 'off' || !deletedId) return;
+        const revokeKey = `${jid}:${deletedId}`;
+        if (revokeDedup.has(revokeKey)) return;
+        revokeDedup.add(revokeKey);
+        trimSet(revokeDedup, 300);
+
         const saved = recentMsgs.get(deletedId) || (() => {
-            const m = store?.getMessage?.(jid, deletedId) || store?.getMessageById?.(deletedId);
+            const m = store?.getMessage?.(jid, deletedId)
+                || store?.getMessageById?.(deletedId)
+                || chatStore?.getRaw?.(jid, deletedId);
             if (!m) return null;
+            const media = inspectRecoverableMedia(m.message);
             return {
                 jid: m.key?.remoteJid || jid,
                 remoteJidAlt: m.key?.remoteJidAlt || '',
                 participantAlt: m.key?.participantAlt || '',
                 sender: m.key?.participant || m.key?.remoteJid || jid,
                 senderPn: resolvePhoneJid(m.key?.participantAlt, m.key?.participant, m.key?.remoteJidAlt, m.key?.remoteJid),
-                text: extractText(m),
+                text: media ? media.caption : extractText(m),
+                media,
+                rawKey: m.key || { remoteJid: jid, id: deletedId },
             };
         })();
-        if (!saved || !saved.text) return;
+        if (!saved || (!saved.media && !saved.text)) return;
 
         const originChat = saved.jid || jid;
         const targetJid = settings.antiDeleteMode === 'chat' ? originChat : getSelfJid(sock);
@@ -845,13 +912,100 @@ function createMiniBot({
             ? `${toSerifBoldItalic('• *From:* ')}@${mention.tag}\n`
             : `${toSerifBoldItalic(`• *From:* ${mention.tag}`)}\n`;
         const chatLine = chatLabel.includes(`@${mention.tag}`)
-            ? `${toSerifBoldItalic('• *Chat:* 💬 DM (')}@${mention.tag})\n\n`
-            : `${toSerifBoldItalic(`• *Chat:* ${chatLabel}`)}\n\n`;
-        const header = `${toSerifBoldItalic('🗑️ *Anti-Delete Recovered*\n')}${fromLine}${chatLine}`;
+            ? `${toSerifBoldItalic('• *Chat:* 💬 DM (')}@${mention.tag})`
+            : `${toSerifBoldItalic(`• *Chat:* ${chatLabel}`)}`;
+        const headerBase = `${toSerifBoldItalic('🗑️ *Anti-Delete Recovered*\n')}${fromLine}${chatLine}`;
+
+        if (saved.media) {
+            const { kind, node, caption, inner } = saved.media;
+            const fullCaption = caption ? `${headerBase}\n\n${caption}` : headerBase;
+            let buf = null;
+            try {
+                const msgForDl = { key: saved.rawKey || { remoteJid: originChat, id: deletedId }, message: inner };
+                if (typeof sock?.downloadMediaMessage === 'function') {
+                    buf = await sock.downloadMediaMessage(msgForDl);
+                } else {
+                    const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+                    buf = await downloadMediaMessage(
+                        msgForDl,
+                        'buffer',
+                        {},
+                        { reuploadRequest: sock.updateMediaMessage }
+                    );
+                }
+            } catch (_) {
+                buf = null;
+            }
+
+            if (Buffer.isBuffer(buf) && buf.length) {
+                if (kind === 'image') {
+                    await sock.sendMessage(targetJid, {
+                        image: buf,
+                        caption: fullCaption,
+                        mimetype: node?.mimetype || 'image/jpeg',
+                        mentions,
+                    }).catch(() => {});
+                    return;
+                }
+                if (kind === 'video') {
+                    await sock.sendMessage(targetJid, {
+                        video: buf,
+                        caption: fullCaption,
+                        mimetype: node?.mimetype || 'video/mp4',
+                        ...(node?.gifPlayback ? { gifPlayback: true } : {}),
+                        ...(node?.ptv ? { ptv: true } : {}),
+                        mentions,
+                    }).catch(() => {});
+                    return;
+                }
+                if (kind === 'document') {
+                    await sock.sendMessage(targetJid, {
+                        document: buf,
+                        fileName: node?.fileName || 'file',
+                        mimetype: node?.mimetype || 'application/octet-stream',
+                        caption: fullCaption,
+                        mentions,
+                    }).catch(() => {});
+                    return;
+                }
+                if (kind === 'audio') {
+                    await sock.sendMessage(targetJid, {
+                        text: headerBase,
+                        mentions,
+                    }).catch(() => {});
+                    await sock.sendMessage(targetJid, {
+                        audio: buf,
+                        ptt: node?.ptt === true,
+                        mimetype: node?.mimetype || 'audio/ogg; codecs=opus',
+                    }).catch(() => {});
+                    return;
+                }
+                if (kind === 'sticker') {
+                    await sock.sendMessage(targetJid, {
+                        text: headerBase,
+                        mentions,
+                    }).catch(() => {});
+                    await sock.sendMessage(targetJid, {
+                        sticker: buf,
+                        mimetype: node?.mimetype || 'image/webp',
+                    }).catch(() => {});
+                    return;
+                }
+            }
+
+            // Fallback if WhatsApp CDN media expired / download failed
+            const fallbackNote = toSerifBoldItalic('⚠️ Media could not be downloaded (expired).');
+            const fallbackBody = caption ? `${fallbackNote}\n\n${caption}` : fallbackNote;
+            await sock.sendMessage(targetJid, {
+                text: `${headerBase}\n\n${fallbackBody}`,
+                mentions,
+            }).catch(() => {});
+            return;
+        }
 
         // Keep the recovered original message text completely verbatim.
         await sock.sendMessage(targetJid, {
-            text: `${header}${saved.text}`,
+            text: `${headerBase}\n\n${saved.text}`,
             mentions,
         }).catch(() => {});
     }
@@ -993,6 +1147,8 @@ function createMiniBot({
                 if (settings.antiDeleteMode !== 'off' && proto && (proto.type === 0 || proto.type === 'REVOKE')) {
                     const deletedId = String(proto.key?.id || key.id || '');
                     await handleRevoke(sock, settings, key.remoteJid, deletedId, key.participant || key.remoteJid, key);
+                } else if (settings.antiDeleteMode !== 'off' && update.message === null && update.messageStubType === 1 && key.id) {
+                    await handleRevoke(sock, settings, key.remoteJid, String(key.id), key.participant || key.remoteJid, key);
                 }
             } catch (_) {}
         }

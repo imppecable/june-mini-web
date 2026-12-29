@@ -7209,6 +7209,70 @@ test('34. Security headers, auto-dismiss read notifications, live edited-text no
         assert.ok(!String(adLidOnly.content.text).includes('@lid'), 'LID-only anti-delete NEVER prints raw @lid');
         assert.ok(String(adLidOnly.content.text).includes('@99887766554433'), 'LID-only anti-delete uses @mention token');
         assert.deepEqual(adLidOnly.content.mentions, [lidOnly], 'LID-only anti-delete passes exact @lid in mentions[]');
+
+        // 7. Anti-Delete MEDIA recovery (deleted photo + deleted voice note actually re-sent as real media, NOT "🖼️ Photo"!)
+        const fakePhotoBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xaa, 0xbb, 0xcc, 0xdd]);
+        const fakeVoiceBuf = Buffer.from([0x4f, 0x67, 0x67, 0x53, 0x01, 0x02, 0x03, 0x04]);
+        sock.downloadMediaMessage = async (m) => {
+            if (m?.message?.imageMessage) return fakePhotoBuf;
+            if (m?.message?.audioMessage) return fakeVoiceBuf;
+            return null;
+        };
+        sock.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'CMD_AD_CHAT_2', remoteJid: `${phone}@s.whatsapp.net`, fromMe: true },
+                message: { conversation: '.antidelete chat' },
+                messageTimestamp: nowSec + 36,
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 50));
+
+        // Israel sends a photo (no caption) and deletes it
+        sock.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'IMG_DEL_1', remoteJid: israelLid, remoteJidAlt: israelPn, fromMe: false },
+                message: { imageMessage: { mimetype: 'image/jpeg', url: 'https://mmg.whatsapp.net/test.enc' } },
+                messageTimestamp: nowSec + 38,
+                pushName: 'Israel',
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        sock.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'IMG_REV_1', remoteJid: israelLid, remoteJidAlt: israelPn, fromMe: false },
+                message: { protocolMessage: { type: 0, key: { id: 'IMG_DEL_1', remoteJid: israelLid, fromMe: false } } },
+                messageTimestamp: nowSec + 40,
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 80));
+
+        const adImg = sock.sent.find((s) => Buffer.isBuffer(s.content?.image));
+        assert.ok(adImg, 'anti-delete re-sent actual deleted photo buffer instead of text placeholder');
+        assert.deepEqual(adImg.content.image, fakePhotoBuf);
+        assert.ok(String(adImg.content.caption || '').includes('@2348011119999'), 'recovered photo caption includes clickable @mention');
+        assert.ok(!String(adImg.content.caption || '').includes('🖼️ Photo'), 'recovered photo caption does not include placeholder text');
+        assert.deepEqual(adImg.content.mentions, [israelPn]);
+
+        // Israel sends a voice note (PTT) and deletes it via messages.update stubType=1
+        sock.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'PTT_DEL_1', remoteJid: israelLid, remoteJidAlt: israelPn, fromMe: false },
+                message: { audioMessage: { ptt: true, mimetype: 'audio/ogg; codecs=opus', url: 'https://mmg.whatsapp.net/ptt.enc' } },
+                messageTimestamp: nowSec + 42,
+                pushName: 'Israel',
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        sock.ev.emit('messages.update', [{
+            key: { id: 'PTT_DEL_1', remoteJid: israelLid, remoteJidAlt: israelPn, fromMe: false },
+            update: { message: null, messageStubType: 1 },
+        }]);
+        await new Promise((r) => setTimeout(r, 80));
+
+        const adPtt = sock.sent.find((s) => Buffer.isBuffer(s.content?.audio));
+        assert.ok(adPtt, 'anti-delete re-sent actual deleted voice note buffer');
+        assert.deepEqual(adPtt.content.audio, fakeVoiceBuf);
+        assert.equal(adPtt.content.ptt, true);
     } finally {
         global.fetch = origFetch;
         try { sseReq?.destroy(); } catch (_) {}
