@@ -6966,6 +6966,257 @@ test('33. June Web instant persistent avatars (SQLite persistence across restart
     }
 });
 
+test('34. Security headers, auto-dismiss read notifications, live edited-text notification updates & Anti-Delete @mention (zero @lid)', async () => {
+    const crypto = require('crypto');
+    const http = require('http');
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-notif-ad-'));
+    const mockFactory = createMockSocketFactory();
+    const pushPackets = [];
+
+    // Capture & decrypt RFC 8291 aes128gcm Web Push payloads end-to-end!
+    const clientEcdh = crypto.createECDH('prime256v1');
+    clientEcdh.generateKeys();
+    const clientPub = clientEcdh.getPublicKey();
+    const authSecret = crypto.randomBytes(16);
+
+    function decryptAes128GcmPush(buf) {
+        const salt = buf.subarray(0, 16);
+        const idLen = buf[20];
+        const serverPub = buf.subarray(21, 21 + idLen);
+        const ciphertextAndTag = buf.subarray(21 + idLen);
+        const shared = clientEcdh.computeSecret(serverPub);
+        const prkKey = crypto.hkdfSync('sha256', shared, authSecret, Buffer.concat([Buffer.from('WebPush: info\0'), clientPub, serverPub]), 32);
+        const cek = crypto.hkdfSync('sha256', Buffer.from(prkKey), salt, Buffer.from('Content-Encoding: aes128gcm\0'), 16);
+        const nonce = crypto.hkdfSync('sha256', Buffer.from(prkKey), salt, Buffer.from('Content-Encoding: nonce\0'), 12);
+        const ct = ciphertextAndTag.subarray(0, ciphertextAndTag.length - 16);
+        const tag = ciphertextAndTag.subarray(ciphertextAndTag.length - 16);
+        const dec = crypto.createDecipheriv('aes-128-gcm', Buffer.from(cek), Buffer.from(nonce));
+        dec.setAuthTag(tag);
+        const plain = Buffer.concat([dec.update(ct), dec.final()]);
+        let end = plain.length - 1;
+        while (end >= 0 && plain[end] === 0) end--;
+        assert.equal(plain[end], 0x02, 'RFC 8291 final record delimiter 0x02');
+        return JSON.parse(plain.subarray(0, end).toString('utf8'));
+    }
+
+    const origFetch = global.fetch;
+    global.fetch = async (url, opts) => {
+        const u = String(url);
+        if (u === 'https://fcm.googleapis.com/fcm/send/test-sub-34') {
+            const bodyBuf = Buffer.isBuffer(opts.body) ? opts.body : Buffer.from(opts.body);
+            pushPackets.push({ url: u, headers: opts.headers, payload: decryptAes128GcmPush(bodyBuf) });
+            return { status: 201, ok: true };
+        }
+        return origFetch(url, opts);
+    };
+
+    const srv = await startServer({
+        port: 0,
+        dataDir,
+        nodeId: 'Node-N34',
+        socketFactory: mockFactory.factory,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    let sseReq = null;
+    try {
+        // 1. Verify standard HTTP security headers
+        const loginPage = await fetch(`${base}/login`);
+        assert.equal(loginPage.headers.get('x-content-type-options'), 'nosniff');
+        assert.equal(loginPage.headers.get('x-frame-options'), 'DENY');
+        assert.equal(loginPage.headers.get('referrer-policy'), 'no-referrer');
+
+        const phone = '2348099990034';
+        const pairRes = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'notif-test-password' },
+        });
+        assert.equal(pairRes.status, 200);
+        const cookie = pairRes.cookie;
+        const sock = mockFactory.sockets.get(phone);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
+        sock.ev.emit('connection.update', { connection: 'open' });
+        await new Promise((r) => setTimeout(r, 80));
+
+        // Register a Web Push subscription on this session (simulates closed/backgrounded Android Chrome)
+        const subRes = await reqJson(base, '/api/push/subscribe', {
+            method: 'POST',
+            cookie,
+            body: {
+                subscription: {
+                    endpoint: 'https://fcm.googleapis.com/fcm/send/test-sub-34',
+                    keys: {
+                        p256dh: clientPub.toString('base64url'),
+                        auth: authSecret.toString('base64url'),
+                    },
+                },
+            },
+        });
+        assert.equal(subRes.status, 200);
+
+        // Also open a backgrounded (visible=0) SSE stream so we assert BOTH SSE events AND Web Push!
+        const sseEvents = [];
+        await new Promise((resolve) => {
+            sseReq = http.get(`${base}/api/events?visible=0`, { headers: { Cookie: cookie } }, (res) => {
+                let buf = '';
+                res.on('data', (chunk) => {
+                    buf += chunk.toString('utf8');
+                    let idx;
+                    while ((idx = buf.indexOf('\n\n')) !== -1) {
+                        const frame = buf.slice(0, idx);
+                        buf = buf.slice(idx + 2);
+                        const evM = frame.match(/^event:\s*(.+)$/m);
+                        const dM = frame.match(/^data:\s*(.+)$/m);
+                        if (evM && dM) {
+                            try { sseEvents.push({ event: evM[1].trim(), data: JSON.parse(dM[1]) }); } catch (_) {}
+                        }
+                    }
+                });
+                resolve();
+            });
+        });
+        await new Promise((r) => setTimeout(r, 40));
+
+        const israelPn = '2348011119999@s.whatsapp.net';
+        const israelLid = '60559777079532@lid';
+        const nowSec = Math.floor(Date.now() / 1000);
+
+        // 2. Israel sends "Test oo1" -> initial notification pushed with tag june-msg-<pn>
+        sock.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'ISR_MSG_1', remoteJid: israelPn, fromMe: false },
+                message: { conversation: 'Test oo1' },
+                messageTimestamp: nowSec,
+                pushName: 'Israel',
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(pushPackets.length, 1, 'initial incoming message dispatched Web Push');
+        assert.equal(pushPackets[0].payload.body, 'Test oo1');
+        assert.equal(pushPackets[0].payload.tag, `june-msg-${israelPn}`);
+        assert.equal(pushPackets[0].payload.isEdit, false);
+
+        // 3. Israel edits "Test oo1" -> "Test 1" while still unread -> silent in-place edit push + SSE notify!
+        sock.ev.emit('messages.update', [{
+            key: { id: 'ISR_MSG_1', remoteJid: israelPn, fromMe: false },
+            update: {
+                message: { editedMessage: { message: { conversation: 'Test 1' } } },
+                messageTimestamp: nowSec + 4,
+            },
+        }]);
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(pushPackets.length, 2, 'unread incoming edit dispatched in-place Web Push update');
+        assert.equal(pushPackets[1].payload.body, 'Test 1');
+        assert.equal(pushPackets[1].payload.tag, `june-msg-${israelPn}`);
+        assert.equal(pushPackets[1].payload.isEdit, true);
+        assert.equal(pushPackets[1].payload.silent, true);
+        assert.ok(
+            sseEvents.some((e) => e.event === 'message' && e.data?.notify?.isEdit === true && e.data?.notify?.preview === 'Test 1'),
+            'SSE emits isEdit notification update for backgrounded tab'
+        );
+
+        // 4. User reads Israel's message on primary phone (read-self) -> auto-dismiss push + SSE read event!
+        sock.ev.emit('messages.update', [{
+            key: { id: 'ISR_MSG_1', remoteJid: israelPn, fromMe: false },
+            update: { status: 4, messageTimestamp: nowSec + 10 },
+        }]);
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(pushPackets.length, 3, 'reading on primary phone dispatched dismiss Web Push');
+        assert.equal(pushPackets[2].payload.action, 'dismiss');
+        assert.equal(pushPackets[2].payload.tag, `june-msg-${israelPn}`);
+        assert.equal(pushPackets[2].payload.data?.jid, israelPn);
+        assert.ok(
+            sseEvents.some((e) => e.event === 'chats' && e.data?.action === 'read' && e.data?.jid === israelPn),
+            'SSE emits chats read action to dismiss tab notifications'
+        );
+
+        // 5. Editing AFTER the chat has already been read must NOT fire another notification!
+        sock.ev.emit('messages.update', [{
+            key: { id: 'ISR_MSG_1', remoteJid: israelPn, fromMe: false },
+            update: {
+                message: { editedMessage: { message: { conversation: 'Test 1 edited after read' } } },
+                messageTimestamp: nowSec + 15,
+            },
+        }]);
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(pushPackets.length, 3, 'edit on already-read chat does not send stray push');
+
+        // 6. Anti-Delete with LID sender: resolves LID -> PN & uses clickable @mention (NEVER renders @lid!)
+        // Enable .antidelete chat (in-chat recovery) first
+        sock.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'CMD_AD_CHAT', remoteJid: `${phone}@s.whatsapp.net`, fromMe: true },
+                message: { conversation: '.antidelete chat' },
+                messageTimestamp: nowSec + 20,
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 60));
+
+        // Israel sends from @lid with remoteJidAlt = real PN, then deletes it
+        sock.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'LID_DEL_1', remoteJid: israelLid, remoteJidAlt: israelPn, fromMe: false },
+                message: { conversation: 'Test101' },
+                messageTimestamp: nowSec + 22,
+                pushName: 'Israel',
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        sock.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'LID_REV_1', remoteJid: israelLid, remoteJidAlt: israelPn, fromMe: false },
+                message: { protocolMessage: { type: 0, key: { id: 'LID_DEL_1', remoteJid: israelLid, fromMe: false } } },
+                messageTimestamp: nowSec + 24,
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 80));
+
+        const adRecovered = sock.sent.find((s) => String(s.content?.text || '').includes('Test101'));
+        assert.ok(adRecovered, 'anti-delete recovered deleted LID message');
+        assert.ok(!String(adRecovered.content.text).includes('@lid'), 'anti-delete NEVER renders raw @lid');
+        assert.ok(String(adRecovered.content.text).includes('@2348011119999'), 'anti-delete renders clickable @mention with resolved PN');
+        assert.deepEqual(adRecovered.content.mentions, [israelPn], 'anti-delete passes resolved PN in mentions array');
+
+        // Also test fallback when ONLY @lid exists (no PN mapping at all) in private mode:
+        // still uses clickable @mention with the exact @lid in mentions[] and NEVER prints "@lid" in text!
+        const lidOnly = '99887766554433@lid';
+        sock.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'CMD_AD_PRIV', remoteJid: `${phone}@s.whatsapp.net`, fromMe: true },
+                message: { conversation: '.antidelete private' },
+                messageTimestamp: nowSec + 30,
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 60));
+        sock.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'LID_ONLY_1', remoteJid: lidOnly, fromMe: false },
+                message: { conversation: 'SecretLidOnly' },
+                messageTimestamp: nowSec + 32,
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        sock.ev.emit('messages.upsert', {
+            messages: [{
+                key: { id: 'LID_ONLY_REV', remoteJid: lidOnly, fromMe: false },
+                message: { protocolMessage: { type: 0, key: { id: 'LID_ONLY_1', remoteJid: lidOnly, fromMe: false } } },
+                messageTimestamp: nowSec + 34,
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 80));
+        const adLidOnly = sock.sent.find((s) => String(s.content?.text || '').includes('SecretLidOnly'));
+        assert.ok(adLidOnly, 'anti-delete recovered LID-only message to Saved Messages');
+        assert.ok(!String(adLidOnly.content.text).includes('@lid'), 'LID-only anti-delete NEVER prints raw @lid');
+        assert.ok(String(adLidOnly.content.text).includes('@99887766554433'), 'LID-only anti-delete uses @mention token');
+        assert.deepEqual(adLidOnly.content.mentions, [lidOnly], 'LID-only anti-delete passes exact @lid in mentions[]');
+    } finally {
+        global.fetch = origFetch;
+        try { sseReq?.destroy(); } catch (_) {}
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

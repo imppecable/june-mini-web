@@ -263,6 +263,7 @@ function createWebPushManager({ storeDir, vapidPath, subject, log, fetchImpl } =
     }
 
     function allowedByPrefs(sub, kind, notify) {
+        if (kind === 'dismiss') return true;
         const p = sub?.prefs;
         if (!p || typeof p !== 'object') return true;
         if (kind === 'calls') return p.calls !== false;
@@ -290,8 +291,8 @@ function createWebPushManager({ storeDir, vapidPath, subject, log, fetchImpl } =
             const payload = buildPushPayload(kind, notify, hidePreview);
             if (!payload) return;
             const r = await sendOne(sub, payload, {
-                ttl: kind === 'calls' ? 35 : 300,
-                urgency: kind === 'updates' ? 'normal' : 'high',
+                ttl: kind === 'calls' ? 35 : (kind === 'dismiss' ? 120 : 300),
+                urgency: (kind === 'updates' || kind === 'dismiss' || payload.silent) ? 'normal' : 'high',
                 topic: payload.tag || '',
             });
             if (r.ok) sent++;
@@ -352,11 +353,22 @@ function buildPushPayload(kind, notify, hidePreview = false) {
             data: { jid: '', name: title, isGroup: false, tab: 'updates' },
         };
     }
+    if (kind === 'dismiss') {
+        const jid = String(notify.jid || '');
+        const tag = String(notify.tag || (jid ? `june-msg-${jid}` : ''));
+        if (!jid && !tag) return null;
+        return {
+            action: 'dismiss',
+            tag,
+            data: { jid, tab: String(notify.tab || '') },
+        };
+    }
     if (kind === 'message') {
         if (!notify.jid || notify.muted || notify.archived || notify.isChannel) return null;
         const title = notify.name || String(notify.jid).split('@')[0];
         const isGroup = Boolean(notify.isGroup);
-        let body = notify.isReaction ? 'New reaction' : 'New message';
+        const isEdit = Boolean(notify.isEdit);
+        let body = notify.isReaction ? 'New reaction' : (isEdit ? 'Edited message' : 'New message');
         if (!hidePreview && notify.preview) {
             body = (isGroup && notify.sender) ? `${notify.sender}: ${notify.preview}` : notify.preview;
         }
@@ -367,6 +379,8 @@ function buildPushPayload(kind, notify, hidePreview = false) {
             icon: '/icon-192.png',
             badge: '/badge-96.png',
             isCall: false,
+            isEdit,
+            silent: isEdit,
             data: { jid: notify.jid, name: title, isGroup, tab: '' },
         };
     }

@@ -683,7 +683,7 @@ export function showBannerNotification({ title, body, jid = '', name = '', isGro
   scheduleBannerHide(durationMs || (isCall ? 7500 : 4800));
 }
 
-async function showSystemNotification({ title, body, tag, icon, jid, name, isGroup, tab, shouldSound, isCall = false, forceSystemSound = false }) {
+async function showSystemNotification({ title, body, tag, icon, jid, name, isGroup, tab, shouldSound, isCall = false, isEdit = false, forceSystemSound = false }) {
   if (typeof Notification === 'undefined') {
     return { ok: false, error: 'Notifications API unsupported' };
   }
@@ -692,7 +692,8 @@ async function showSystemNotification({ title, body, tag, icon, jid, name, isGro
   }
   // CRITICAL: Never set `silent: true` when sound is enabled on backgrounded or forced alerts —
   // Android suppresses heads-up banners and sound for silent notifications.
-  const silent = !shouldSound || (!document.hidden && !forceSystemSound);
+  // For edited-message updates (`isEdit`), update in-place silently without ringing again.
+  const silent = isEdit || !shouldSound || (!document.hidden && !forceSystemSound);
   const data = { jid: jid || '', name: name || title || '', isGroup: !!isGroup, tab: tab || '' };
   const opts = {
     body: body || 'New message',
@@ -708,7 +709,7 @@ async function showSystemNotification({ title, body, tag, icon, jid, name, isGro
   }
   if (tag) {
     opts.tag = String(tag);
-    if (!silent) opts.renotify = true;
+    opts.renotify = !silent && !isEdit;
   }
   // Chromium throws `TypeError: Silent notifications must not specify vibration patterns`
   // if `vibrate` (even an empty array `[]`) is present when `silent: true`!
@@ -807,7 +808,79 @@ export async function sendTestNotification() {
   return { ok: res.ok, reason: res.ok ? 'sent' : 'failed', error: res.error || '' };
 }
 
-/** Live incoming message or reaction alert from SSE. */
+/** Auto-dismiss OS + in-app notifications for a chat once viewed/read (in June Web or on primary phone). */
+export async function dismissChatNotifications(jid) {
+  const key = String(jid || '');
+  if (!key) return;
+  if (bannerAction && bannerAction.jid === key) {
+    dismissNotificationBanner();
+  }
+  const tag = `june-msg-${key}`;
+  try {
+    navigator.serviceWorker?.controller?.postMessage({ type: 'DISMISS_NOTIFICATIONS', jid: key, tag });
+  } catch (_) {}
+  try {
+    if ('serviceWorker' in navigator) {
+      const reg = swRegistration || await navigator.serviceWorker.getRegistration('/');
+      if (reg && typeof reg.getNotifications === 'function') {
+        const list = await reg.getNotifications();
+        for (const n of list) {
+          if (n.tag === tag || n.data?.jid === key) n.close();
+        }
+      }
+    }
+  } catch (_) {}
+}
+
+/** Auto-dismiss OS notifications for a Status poster once viewed (on June Web or primary phone). */
+export async function dismissStatusNotifications(senderJid) {
+  const key = String(senderJid || '');
+  if (!key) return;
+  const tag = `june-status-${key}`;
+  try {
+    navigator.serviceWorker?.controller?.postMessage({ type: 'DISMISS_NOTIFICATIONS', jid: key, tag });
+  } catch (_) {}
+  try {
+    if ('serviceWorker' in navigator) {
+      const reg = swRegistration || await navigator.serviceWorker.getRegistration('/');
+      if (reg && typeof reg.getNotifications === 'function') {
+        const list = await reg.getNotifications({ tag });
+        for (const n of list) n.close();
+      }
+    }
+  } catch (_) {}
+}
+
+/** Reconcile active OS notifications against latest chat unread counts — closes any already-read chats. */
+export async function syncDismissedNotifications(chats) {
+  if (!Array.isArray(chats) || !chats.length) return;
+  const readJids = [];
+  for (const c of chats) {
+    if (c?.jid && (Number(c.unread) || 0) <= 0) readJids.push(String(c.jid));
+  }
+  if (!readJids.length) return;
+  try {
+    navigator.serviceWorker?.controller?.postMessage({ type: 'DISMISS_NOTIFICATIONS', jids: readJids });
+  } catch (_) {}
+  try {
+    if ('serviceWorker' in navigator) {
+      const reg = swRegistration || await navigator.serviceWorker.getRegistration('/');
+      if (reg && typeof reg.getNotifications === 'function') {
+        const readSet = new Set(readJids);
+        const list = await reg.getNotifications();
+        for (const n of list) {
+          const nTag = String(n.tag || '');
+          const nJid = String(n.data?.jid || '');
+          if (readSet.has(nJid) || (nTag.startsWith('june-msg-') && readSet.has(nTag.slice(9)))) {
+            n.close();
+          }
+        }
+      }
+    }
+  } catch (_) {}
+}
+
+/** Live incoming message, edit, or reaction alert from SSE. */
 export function handleIncomingMessageNotification(notify) {
   if (!notify || !notify.jid) return;
   if (notify.muted || notify.archived || notify.isChannel) return;
@@ -815,6 +888,7 @@ export function handleIncomingMessageNotification(notify) {
 
   const prefs = getNotifPrefs();
   const isGroup = !!notify.isGroup;
+  const isEdit = !!notify.isEdit;
   if (isGroup && !prefs.groups) return;
   if (!isGroup && !prefs.messages) return;
   if (notify.isReaction) {
@@ -823,10 +897,10 @@ export function handleIncomingMessageNotification(notify) {
   }
 
   const tone = isGroup ? (prefs.groupTone || 'default') : (prefs.messageTone || 'default');
-  const shouldSound = tone !== 'none';
+  const shouldSound = !isEdit && tone !== 'none';
   const isViewingThisChat = !document.hidden && state.currentJid === notify.jid;
 
-  // Play crisp in-page audio when tab is in the foreground
+  // Play crisp in-page audio when tab is in the foreground (never buzz again for silent edits)
   if (!document.hidden && shouldSound) {
     if (isViewingThisChat) playInChatIncomingSound({ tone });
     else playIncomingSound({ tone });
@@ -835,7 +909,7 @@ export function handleIncomingMessageNotification(notify) {
   if (isViewingThisChat) return;
 
   const title = notify.name || String(notify.jid).split('@')[0];
-  let body = notify.isReaction ? 'New reaction' : 'New message';
+  let body = notify.isReaction ? 'New reaction' : (isEdit ? 'Edited message' : 'New message');
   if (prefs.preview) {
     const cleaned = parseMediaPreview(notify.preview || '').text;
     const text = cleaned || body;
@@ -843,7 +917,9 @@ export function handleIncomingMessageNotification(notify) {
   }
 
   if (!document.hidden) {
-    // Foregrounded on another chat/tab -> drop sleek WhatsApp-style top banner (no silent tray clutter!)
+    // If an edited message arrives while foregrounded on another chat, only update if banner
+    // is currently open for that same chat — otherwise avoid intrusive banner spam.
+    if (isEdit && (!bannerAction || bannerAction.jid !== notify.jid)) return;
     showBannerNotification({
       title,
       body,
@@ -854,7 +930,7 @@ export function handleIncomingMessageNotification(notify) {
     return;
   }
 
-  // Backgrounded -> fire full non-silent native OS notification with crisp June badge & heads-up vibration
+  // Backgrounded -> fire native OS notification (or silently replace existing tag in-place on edits)
   showSystemNotification({
     title,
     body,
@@ -864,6 +940,7 @@ export function handleIncomingMessageNotification(notify) {
     name: title,
     isGroup,
     shouldSound,
+    isEdit,
   }).catch(() => {});
 }
 

@@ -11,7 +11,7 @@ import { initModals, openForwardModal, openInfoModal, openStatusViewer, openStat
 import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
 import { initSettings, openSettings, handleSettingsBack, isSettingsOpen } from './settings.js';
 import { initMetaAi, closeMetaAi, isMetaAiOpen, handleMetaAiProgress, handleMetaAiDone, handleMetaAiError, handleMetaAiSync } from './metaAi.js';
-import { initNotifications, handleIncomingMessageNotification, handleIncomingStatusNotification, handleIncomingCallNotification, playOutgoingSound, dismissNotificationBanner, canInstallPwa, onPwaInstallChange, promptPwaInstall } from './notifications.js';
+import { initNotifications, handleIncomingMessageNotification, handleIncomingStatusNotification, handleIncomingCallNotification, playOutgoingSound, dismissNotificationBanner, dismissChatNotifications, dismissStatusNotifications, canInstallPwa, onPwaInstallChange, promptPwaInstall } from './notifications.js';
 import { initVoip, applyVoipState, syncChatHeaderCallButtons, placeCall } from './voip.js';
 
 hydrateIcons(document);
@@ -118,6 +118,7 @@ function syncHeadStatusRing() {
 function openChat(jid, name, isGroup, jumpMsgId = null) {
   if (!jid) return;
   dismissNotificationBanner();
+  dismissChatNotifications(jid);
   const switching = state.currentJid !== jid;
   if (switching) {
     stopTyping();
@@ -608,6 +609,12 @@ const sse = createEventStream({
       applyLiveChatStatus(payload.jid, su.id, su.status);
       applyLiveStatusUpdate(payload.jid, su.id, su.status);
     }
+    if (payload?.action === 'read' && payload?.jid) {
+      dismissChatNotifications(payload.jid);
+    }
+    if (payload?.statusViewed) {
+      dismissStatusNotifications(payload.statusViewed);
+    }
     scheduleChatsRefresh();
     if (payload?.blocklist && state.currentJid) scheduleMessagesRefresh();
   },
@@ -625,6 +632,7 @@ const sse = createEventStream({
   voip: (payload) => applyVoipState(payload),
   updates: (payload) => {
     if (payload?.notify) handleIncomingStatusNotification(payload.notify);
+    if (payload?.action === 'read' && payload?.sender) dismissStatusNotifications(payload.sender);
     scheduleUpdatesRefresh();
   },
   status: () => loadStatus(),
@@ -686,7 +694,10 @@ function triggerResumeSync(forceSse = true) {
   loadChats(true);
   loadUpdates();
   if (state.tab === 'calls') loadCalls();
-  if (state.currentJid) loadMessages(true);
+  if (state.currentJid) {
+    dismissChatNotifications(state.currentJid);
+    loadMessages(true);
+  }
 }
 
 document.addEventListener('visibilitychange', () => {

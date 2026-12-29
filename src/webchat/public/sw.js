@@ -85,8 +85,32 @@ self.addEventListener('message', (event) => {
         await cache.delete(new Request(keyUrl, { method: 'GET' }));
       } catch (_) {}
     })());
+  } else if (data.type === 'DISMISS_NOTIFICATIONS') {
+    event.waitUntil(dismissMatchingNotifications({ jid: data.jid, tag: data.tag, jids: data.jids }));
   }
 });
+
+async function dismissMatchingNotifications({ jid = '', tag = '', jids = null } = {}) {
+  try {
+    const all = await self.registration.getNotifications();
+    const jidSet = Array.isArray(jids) && jids.length ? new Set(jids.map(String)) : null;
+    for (const n of all) {
+      const nTag = String(n.tag || '');
+      const nJid = String(n.data?.jid || '');
+      if (tag && nTag === tag) {
+        n.close();
+        continue;
+      }
+      if (jid && (nJid === jid || nTag === `june-msg-${jid}` || nTag === `june-status-${jid}`)) {
+        n.close();
+        continue;
+      }
+      if (jidSet && (jidSet.has(nJid) || (nTag.startsWith('june-msg-') && jidSet.has(nTag.slice(9))))) {
+        n.close();
+      }
+    }
+  } catch (_) {}
+}
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
@@ -156,12 +180,21 @@ self.addEventListener('push', (event) => {
       }
     }
 
+    const tag = payload.tag ? String(payload.tag) : undefined;
+    const data = payload.data && typeof payload.data === 'object' ? payload.data : {};
+
+    // Auto-dismiss read/viewed notifications from the OS tray (e.g. read on primary phone)
+    if (payload.action === 'dismiss') {
+      await dismissMatchingNotifications({ jid: data.jid || '', tag: tag || '' });
+      return;
+    }
+
     const title = String(payload.title || 'June Chat');
     const body = String(payload.body || 'New message');
-    const tag = payload.tag ? String(payload.tag) : undefined;
     const isTest = Boolean(tag && tag.startsWith('june-push-test'));
     const isCall = Boolean(payload.isCall);
-    const data = payload.data && typeof payload.data === 'object' ? payload.data : {};
+    const isEdit = Boolean(payload.isEdit);
+    const isSilent = Boolean(payload.silent || isEdit);
 
     // Skip duplicate OS push if user already has a focused visible June Chat tab open (except test pushes)
     if (!isTest) {
@@ -177,13 +210,15 @@ self.addEventListener('push', (event) => {
       icon: payload.icon || '/icon-192.png',
       badge: payload.badge || '/badge-96.png',
       timestamp: Date.now(),
-      silent: false,
-      vibrate: isCall ? [300, 120, 300, 120, 300] : [200, 80, 200],
+      silent: isSilent,
       data,
     };
+    if (!isSilent) {
+      opts.vibrate = isCall ? [300, 120, 300, 120, 300] : [200, 80, 200];
+    }
     if (tag) {
       opts.tag = tag;
-      opts.renotify = true;
+      opts.renotify = !isSilent;
     }
     if (isCall) {
       opts.requireInteraction = true;
@@ -197,6 +232,8 @@ self.addEventListener('push', (event) => {
         body,
         icon: '/icon-192.png',
         badge: '/badge-96.png',
+        silent: isSilent,
+        ...(tag ? { tag } : {}),
         data,
       });
     }

@@ -684,10 +684,22 @@ function createMiniBot({
         const text = extractText(msg);
         if (!text) return;
         const id = String(msg.key.id);
+        const isGroup = jid.endsWith('@g.us');
+        const sender = msg.key.participant || jid;
+        const senderPn = resolvePhoneJid(
+            msg.key.participantAlt,
+            msg.key.participant,
+            !isGroup ? msg.key.remoteJidAlt : '',
+            !isGroup ? jid : ''
+        );
         if (recentMsgs.has(id)) recentMsgs.delete(id);
         recentMsgs.set(id, {
             jid,
-            sender: msg.key.participant || jid,
+            remoteJidAlt: msg.key.remoteJidAlt || '',
+            participantAlt: msg.key.participantAlt || '',
+            sender,
+            senderPn,
+            pushName: msg.pushName || '',
             text,
             ts: Date.now(),
         });
@@ -738,28 +750,110 @@ function createMiniBot({
         return '';
     }
 
-    async function handleRevoke(sock, settings, jid, deletedId, actorJid) {
+    async function resolveMentionTarget(sock, ...candidates) {
+        const cleaned = candidates
+            .filter(Boolean)
+            .map((v) => String(v).replace(/:\d+(?=@)/, '').trim())
+            .filter((v) => v && !v.endsWith('@g.us') && v !== 'status@broadcast');
+
+        // 1. Prefer a real phone JID (@s.whatsapp.net) directly or via jidMap
+        const directPn = resolvePhoneJid(...cleaned);
+        if (directPn) {
+            return { jid: directPn, tag: digits(directPn) || directPn.split('@')[0] };
+        }
+
+        // 2. Ask Baileys native lidMapping store for LID -> PN
+        const lidGetter = sock?.signalRepository?.lidMapping?.getPNForLID;
+        if (typeof lidGetter === 'function') {
+            for (const c of cleaned) {
+                if (!c.endsWith('@lid')) continue;
+                try {
+                    const pn = await lidGetter.call(sock.signalRepository.lidMapping, c);
+                    if (pn) {
+                        const norm = String(pn).includes('@')
+                            ? String(pn).replace(/:\d+(?=@)/, '')
+                            : `${digits(pn)}@s.whatsapp.net`;
+                        if (/@s\.whatsapp\.net$/i.test(norm)) {
+                            try { jidMap?.link?.(c, norm); } catch (_) {}
+                            return { jid: norm, tag: digits(norm) || norm.split('@')[0] };
+                        }
+                    }
+                } catch (_) {}
+            }
+        }
+
+        // 3. Fallback to the exact JID (including @lid) — passing it in `mentions`
+        //    makes WhatsApp render a native clickable `@ContactName` mention!
+        const fallback = cleaned[0] || '';
+        if (fallback) {
+            return { jid: fallback, tag: digits(fallback) || fallback.split('@')[0] };
+        }
+        return { jid: '', tag: 'unknown' };
+    }
+
+    async function formatChatLabel(sock, originChat, targetJid, mention) {
+        const chat = String(originChat || '');
+        if (chat.endsWith('@g.us')) {
+            try {
+                const meta = typeof sock?.groupMetadata === 'function' ? await sock.groupMetadata(chat) : null;
+                if (meta?.subject) return `👥 *${meta.subject}*`;
+            } catch (_) {}
+            return '👥 Group';
+        }
+        // Never print raw `1234567890@lid` — use Private Chat in-thread or clickable @mention in Saved Messages!
+        if (!targetJid || chat === targetJid) {
+            return '💬 Private Chat';
+        }
+        return mention?.tag ? `💬 DM (@${mention.tag})` : '💬 Private Chat';
+    }
+
+    async function handleRevoke(sock, settings, jid, deletedId, actorJid, extraKey = null) {
         if (settings.antiDeleteMode === 'off' || !deletedId) return;
         const saved = recentMsgs.get(deletedId) || (() => {
             const m = store?.getMessage?.(jid, deletedId) || store?.getMessageById?.(deletedId);
             if (!m) return null;
             return {
                 jid: m.key?.remoteJid || jid,
+                remoteJidAlt: m.key?.remoteJidAlt || '',
+                participantAlt: m.key?.participantAlt || '',
                 sender: m.key?.participant || m.key?.remoteJid || jid,
+                senderPn: resolvePhoneJid(m.key?.participantAlt, m.key?.participant, m.key?.remoteJidAlt, m.key?.remoteJid),
                 text: extractText(m),
             };
         })();
         if (!saved || !saved.text) return;
 
-        const targetJid = settings.antiDeleteMode === 'chat' ? (saved.jid || jid) : getSelfJid(sock);
-        const who = digits(saved.sender || actorJid) || saved.sender || 'unknown';
-        const header = toSerifBoldItalic(
-            `🗑️ *Anti-Delete Recovered*\n` +
-            `• *From:* +${who}\n` +
-            `• *Chat:* ${saved.jid || jid}\n\n`
+        const originChat = saved.jid || jid;
+        const targetJid = settings.antiDeleteMode === 'chat' ? originChat : getSelfJid(sock);
+        const isGroup = String(originChat).endsWith('@g.us');
+        const mention = await resolveMentionTarget(
+            sock,
+            saved.senderPn,
+            saved.participantAlt,
+            !isGroup ? saved.remoteJidAlt : '',
+            extraKey?.participantAlt,
+            !isGroup ? extraKey?.remoteJidAlt : '',
+            saved.sender,
+            actorJid,
+            !isGroup ? originChat : ''
         );
+        const mentions = mention.jid ? [mention.jid] : [];
+        const chatLabel = await formatChatLabel(sock, originChat, targetJid, mention);
+
+        // Keep `@<mention.tag>` exact ASCII (never mutated) + pass `mentions` so WhatsApp renders a clickable @mention!
+        const fromLine = mention.jid
+            ? `${toSerifBoldItalic('• *From:* ')}@${mention.tag}\n`
+            : `${toSerifBoldItalic(`• *From:* ${mention.tag}`)}\n`;
+        const chatLine = chatLabel.includes(`@${mention.tag}`)
+            ? `${toSerifBoldItalic('• *Chat:* 💬 DM (')}@${mention.tag})\n\n`
+            : `${toSerifBoldItalic(`• *Chat:* ${chatLabel}`)}\n\n`;
+        const header = `${toSerifBoldItalic('🗑️ *Anti-Delete Recovered*\n')}${fromLine}${chatLine}`;
+
         // Keep the recovered original message text completely verbatim.
-        await sock.sendMessage(targetJid, { text: `${header}${saved.text}` }).catch(() => {});
+        await sock.sendMessage(targetJid, {
+            text: `${header}${saved.text}`,
+            mentions,
+        }).catch(() => {});
     }
 
     async function handleEditEvent(sock, settings, key, rawMessage) {
@@ -783,7 +877,10 @@ function createMiniBot({
             if (!m) return null;
             return {
                 jid: m.key?.remoteJid || chatId,
+                remoteJidAlt: m.key?.remoteJidAlt || '',
+                participantAlt: m.key?.participantAlt || '',
                 sender: m.key?.participant || m.key?.remoteJid || chatId,
+                senderPn: resolvePhoneJid(m.key?.participantAlt, m.key?.participant, m.key?.remoteJidAlt, m.key?.remoteJid),
                 text: extractText(m),
             };
         })();
@@ -793,27 +890,44 @@ function createMiniBot({
         if (newText) {
             recentMsgs.set(origId, {
                 jid: chatId,
+                remoteJidAlt: prev?.remoteJidAlt || targetKey.remoteJidAlt || key?.remoteJidAlt || '',
+                participantAlt: prev?.participantAlt || targetKey.participantAlt || key?.participantAlt || '',
                 sender: prev?.sender || targetKey.participant || key?.participant || chatId,
+                senderPn: prev?.senderPn || '',
                 text: newText,
                 ts: Date.now(),
             });
         }
 
-        const senderJid = prev?.sender || targetKey.participant || key?.participant || chatId;
-        const displaySender = digits(senderJid) || String(senderJid).split('@')[0];
         const isGroup = chatId.endsWith('@g.us');
-        const chatType = isGroup ? '👥 Group' : '💬 Private Chat';
-        const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        const targetJid = settings.antiEditMode === 'pm' ? getSelfJid(sock) : chatId;
-
-        const styledHeader = toSerifBoldItalic(
-            `✏️ *EDITED MESSAGE* ✏️\n` +
-            `━━━━━━━━━━━━━━━━━━━━\n` +
-            `👤 *Sender:* @${displaySender}\n` +
-            `📌 *Chat:* ${chatType}\n` +
-            `🕐 *Time:* ${timeStr}\n` +
-            `━━━━━━━━━━━━━━━━━━━━\n${READMORE}\n`
+        const mention = await resolveMentionTarget(
+            sock,
+            prev?.senderPn,
+            prev?.participantAlt,
+            !isGroup ? prev?.remoteJidAlt : '',
+            targetKey.participantAlt,
+            key?.participantAlt,
+            !isGroup ? (targetKey.remoteJidAlt || key?.remoteJidAlt) : '',
+            prev?.sender,
+            targetKey.participant,
+            key?.participant,
+            !isGroup ? chatId : ''
         );
+        const mentions = mention.jid ? [mention.jid] : [];
+        const targetJid = settings.antiEditMode === 'pm' ? getSelfJid(sock) : chatId;
+        const chatLabel = await formatChatLabel(sock, chatId, targetJid, mention);
+        const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+        const senderLine = mention.jid
+            ? `${toSerifBoldItalic('👤 *Sender:* ')}@${mention.tag}\n`
+            : `${toSerifBoldItalic(`👤 *Sender:* ${mention.tag}`)}\n`;
+        const chatLine = chatLabel.includes(`@${mention.tag}`)
+            ? `${toSerifBoldItalic('📌 *Chat:* 💬 DM (')}@${mention.tag})\n`
+            : `${toSerifBoldItalic(`📌 *Chat:* ${chatLabel}`)}\n`;
+        const styledHeader =
+            `${toSerifBoldItalic('✏️ *EDITED MESSAGE* ✏️\n━━━━━━━━━━━━━━━━━━━━\n')}` +
+            `${senderLine}${chatLine}` +
+            `${toSerifBoldItalic(`🕐 *Time:* ${timeStr}\n━━━━━━━━━━━━━━━━━━━━\n${READMORE}\n`)}`;
         const origLabel = toSerifBoldItalic('📝 *Original:*\n');
         const editLabel = toSerifBoldItalic('\n\n📝 *Edited to:*\n');
         const footer = '\n━━━━━━━━━━━━━━━━━━━━';
@@ -825,7 +939,7 @@ function createMiniBot({
 
         await sock.sendMessage(targetJid, {
             text: `${styledHeader}${origLabel}${origBody}${editLabel}${editBody}${footer}`,
-            mentions: senderJid ? [senderJid] : [],
+            mentions,
         }).catch(() => {});
     }
 
@@ -878,7 +992,7 @@ function createMiniBot({
                 const proto = update.message?.protocolMessage;
                 if (settings.antiDeleteMode !== 'off' && proto && (proto.type === 0 || proto.type === 'REVOKE')) {
                     const deletedId = String(proto.key?.id || key.id || '');
-                    await handleRevoke(sock, settings, key.remoteJid, deletedId, key.participant || key.remoteJid);
+                    await handleRevoke(sock, settings, key.remoteJid, deletedId, key.participant || key.remoteJid, key);
                 }
             } catch (_) {}
         }
@@ -1024,7 +1138,7 @@ function createMiniBot({
         const proto = msg.message?.protocolMessage;
         if (proto && (proto.type === 0 || proto.type === 'REVOKE')) {
             const deletedId = String(proto.key?.id || '');
-            await handleRevoke(sock, settings, jid, deletedId, sender);
+            await handleRevoke(sock, settings, jid, deletedId, sender, msg.key);
             return;
         }
 

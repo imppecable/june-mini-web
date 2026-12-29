@@ -147,6 +147,12 @@ function createApp(overrides = {}) {
     const app = express();
     if (config.trustProxy) app.set('trust proxy', 1);
     app.disable('x-powered-by');
+    app.use((_req, res, next) => {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('X-Frame-Options', 'DENY');
+        res.setHeader('Referrer-Policy', 'no-referrer');
+        next();
+    });
 
     // Global static June Web assets (mounted ONCE for all 100+ tenants!).
     const WORKER_ASSET_VERSION = Date.now().toString(36);

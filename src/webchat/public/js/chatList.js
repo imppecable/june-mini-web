@@ -5,6 +5,7 @@ import { $, el, fmtChatTime, fmtTime, createAvatar, updateAvatar, preloadAvatar,
 import { iconHtml } from './icons.js';
 import { setFormattedSingleLine } from './format.js';
 import { state } from './state.js';
+import { dismissChatNotifications, syncDismissedNotifications } from './notifications.js';
 
 let callbacks = {
   onOpenChat: () => {},
@@ -316,7 +317,10 @@ async function doChatAction(c, action) {
   else if (action === 'unarchive') target.archived = false;
   else if (action === 'pin') target.pinned = true;
   else if (action === 'unpin') target.pinned = false;
-  else if (action === 'markRead') target.unread = 0;
+  else if (action === 'markRead') {
+    target.unread = 0;
+    dismissChatNotifications(c.jid);
+  }
   else if (action === 'markUnread') target.unread = Math.max(1, Number(target.unread) || 0);
   else if (action === 'favorite') target.favorite = true;
   else if (action === 'unfavorite') target.favorite = false;
@@ -421,6 +425,7 @@ export async function loadChats(force = false) {
       const changed = sig !== lastChatsSig;
       state.chats = next;
       updateTotalUnreadBadge(typeof r.unreadChats === 'number' ? r.unreadChats : null);
+      syncDismissedNotifications(next);
       // Warm active chat avatars first, then ALL archived chat avatars into browser + SW cache
       // so scrolling or opening Archived chats renders every profile picture instantaneously.
       const warmOrder = [

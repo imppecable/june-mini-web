@@ -519,13 +519,44 @@ function attachChatUI(app, deps) {
     // without heavy polling loops.
     const sseClients = new Set();
     const MAX_SSE_CLIENTS = 50;
+    // Track chats/statuses for which a background Web Push was actually dispatched so
+    // reading on primary phone (read-self / markChatAsRead) can auto-dismiss them cleanly.
+    const pushedNotifTags = new Map(); // tag -> { jid, ts }
+    const PUSHED_TAG_TTL_MS = 24 * 60 * 60 * 1000;
+
+    function rememberPushedTag(tag, jid) {
+        if (!tag) return;
+        pushedNotifTags.delete(tag);
+        pushedNotifTags.set(tag, { jid: String(jid || ''), ts: Date.now() });
+        while (pushedNotifTags.size > 300) {
+            pushedNotifTags.delete(pushedNotifTags.keys().next().value);
+        }
+    }
+
+    function dismissPushedTag(tag, jid, { tab = '' } = {}) {
+        if (!tag) return;
+        const entry = pushedNotifTags.get(tag);
+        pushedNotifTags.delete(tag);
+        if (!entry || (Date.now() - entry.ts) > PUSHED_TAG_TTL_MS) return;
+        if (!webPush || webPush.count() <= 0) return;
+        const hasForegroundTab = sseClients.size > 0 && activeVisibleTabs > 0 && !presenceExplicitlyHidden;
+        if (hasForegroundTab) return; // foreground tab closes SW notifications directly via SSE
+        webPush.sendNotification('dismiss', { jid: jid || entry.jid, tag, tab }, { force: true }).catch(() => {});
+    }
+
     function emitEvent(type, payload = {}) {
         // Dispatch true encrypted RFC 8291/8292 Web Push whenever no foreground browser tab
         // is actively looking at June Web (even when Chrome is completely closed!).
         if (payload && payload.notify && webPush && webPush.count() > 0) {
             const hasForegroundTab = sseClients.size > 0 && activeVisibleTabs > 0 && !presenceExplicitlyHidden;
             if (!hasForegroundTab) {
-                webPush.sendNotification(type, payload.notify).catch(() => {});
+                const n = payload.notify;
+                if (type === 'message' && n.jid && !n.muted && !n.archived && !n.isChannel) {
+                    rememberPushedTag(`june-msg-${n.jid}`, n.jid);
+                } else if (type === 'updates' && n.sender && !n.hidden) {
+                    rememberPushedTag(`june-status-${n.sender}`, n.sender);
+                }
+                webPush.sendNotification(type, n).catch(() => {});
             }
         }
         if (!sseClients.size) return;
@@ -1343,7 +1374,7 @@ function attachChatUI(app, deps) {
         return best;
     }
 
-    function markChatReadAllAliases(rawJid, readTsMs, { emit = true } = {}) {
+    function markChatReadAllAliases(rawJid, readTsMs, { emit = true, dismissPush = true } = {}) {
         if (!rawJid) return false;
         const cleanRaw = stripDeviceJid(String(rawJid));
         if (!cleanRaw || cleanRaw === 'status@broadcast' || cleanRaw.endsWith('@broadcast') || cleanRaw.endsWith('@newsletter')) {
@@ -1360,6 +1391,13 @@ function attachChatUI(app, deps) {
             chatStore.setFlag(alias, 'manual_unread', false);
         }
         chatStore.clearSyncedUnread?.(related);
+        if (dismissPush) {
+            for (const alias of related) {
+                dismissPushedTag(`june-msg-${alias}`, canon);
+            }
+        } else {
+            for (const alias of related) pushedNotifTags.delete(`june-msg-${alias}`);
+        }
         if (emit) emitEvent('chats', { jid: canon, action: 'read' });
         return true;
     }
@@ -1452,7 +1490,8 @@ function attachChatUI(app, deps) {
                     chatStore.setRead('status:' + j, nextTs);
                 }
                 updated++;
-                emitEvent('updates', { sender: posterCanon });
+                dismissPushedTag(`june-status-${posterCanon}`, posterCanon, { tab: 'updates' });
+                emitEvent('updates', { sender: posterCanon, action: 'read' });
                 emitEvent('chats', { statusViewed: posterCanon });
             }
         }
@@ -1498,6 +1537,75 @@ function attachChatUI(app, deps) {
         return null;
     }
 
+    // Notify open background tabs & Web Push subscribers when an unread incoming message is edited
+    // so the existing OS notification updates its text in-place (matching WhatsApp).
+    function emitEditedMessageNotification(rawChatJid, targetId, editedText, { key = null, msg = null } = {}) {
+        try {
+            const canon = canonicalChat(rawChatJid) || stripDeviceJid(String(rawChatJid || ''));
+            if (!canon || canon === 'status@broadcast' || canon.endsWith('@broadcast') || canon.endsWith('@newsletter')) {
+                return false;
+            }
+            const id = String(targetId || '');
+            const preview = String(editedText || '').trim().slice(0, 120);
+            if (!id || !preview || isSystemNoticeText(preview)) return false;
+
+            const aliases = Array.from(new Set([canon, String(rawChatJid || ''), ...getJidMap().related(canon)].filter(Boolean)));
+            const muted = (chatStore.getChatMuteEnd?.(aliases) || 0) > Date.now();
+            const archived = aliases.some((j) => chatStore.isArchived(j));
+            if (muted || archived) return false;
+
+            // Locate original message in RAM or SQLite to verify sender, fromMe, and unread state
+            let origMsg = null;
+            let origIdx = null;
+            for (const a of aliases) {
+                if (!origMsg && store?.messages?.get(a)?.has(id)) origMsg = store.messages.get(a).get(id);
+                if (!origIdx) origIdx = chatStore.getIndexed?.(a, id) || null;
+            }
+            const fromMe = Boolean(
+                origMsg?.key?.fromMe ??
+                origIdx?.fromMe ??
+                key?.fromMe ??
+                msg?.key?.fromMe ??
+                false
+            );
+            if (fromMe) return false;
+
+            const origTs = (origMsg ? msgTs(origMsg) : 0) || Number(origIdx?.ts || 0) || Date.now();
+            const now = Date.now();
+            if (now - origTs > 24 * 60 * 60 * 1000) return false;
+            const maxRead = getMaxReadTs(canon);
+            const hadPush = pushedNotifTags.has(`june-msg-${canon}`);
+            // Only update notification if the edited message is still unread or has an active notification!
+            if (maxRead >= origTs && !hadPush) return false;
+
+            const isGroup = canon.endsWith('@g.us');
+            const name = chatDisplayName(canon, origMsg || msg) || cleanDisplayName(origIdx?.pushName) || formatPhonePretty(digits(canon)) || canon.split('@')[0];
+            const rawParticipant = origMsg?.key?.participant || origMsg?.key?.participantAlt || origIdx?.sender || key?.participant || msg?.key?.participant || '';
+            const sender = isGroup
+                ? (formatGroupPreviewSender(rawParticipant, origMsg?.pushName || origIdx?.pushName || msg?.pushName) || null)
+                : null;
+
+            const notify = {
+                id: `edit:${id}:${now}`,
+                msgId: id,
+                jid: canon,
+                isGroup,
+                isChannel: false,
+                isEdit: true,
+                name,
+                sender,
+                preview,
+                muted: false,
+                archived: false,
+                ts: now,
+            };
+            emitEvent('message', { jid: canon, notify });
+            return true;
+        } catch (_) {
+            return false;
+        }
+    }
+
     function applyEditedMessageText(chatJid, targetId, editedMessage, extraKey = null) {
         if (!targetId || !editedMessage) return false;
         const unwrapped = unwrapMessage(editedMessage);
@@ -1510,8 +1618,12 @@ function attachChatUI(app, deps) {
             chatStore.setMsgMeta(c, id, { editText: text, edited: true });
             chatStore.updateIndexText(c, id, text);
             chatStore.updateChatPreviewForMsg?.(c, id, text);
-            emitEvent('message', { jid: c });
             emitEvent('chats', { jid: c });
+        }
+        const primary = canonicalChat(extraKey?.remoteJid || chatJid || chats[0] || '');
+        const sentEditNotif = primary ? emitEditedMessageNotification(primary, id, text, { key: extraKey }) : false;
+        if (!sentEditNotif) {
+            for (const c of chats) emitEvent('message', { jid: c });
         }
         return true;
     }
@@ -11967,7 +12079,7 @@ function attachChatUI(app, deps) {
                 let upsertUnread = -1;
                 if (typeof c.unreadCount === 'number' && Number.isFinite(c.unreadCount)) {
                     if (c.unreadCount === 0) {
-                        markChatReadAllAliases(canon, Date.now(), { emit: false });
+                        markChatReadAllAliases(canon, Date.now(), { emit: true });
                     } else if (c.unreadCount < 0) {
                         // Baileys app-state markChatAsReadAction(read: false) emits unreadCount: -1.
                         chatStore.setFlag(canon, 'manual_unread', true);
@@ -12468,12 +12580,12 @@ function attachChatUI(app, deps) {
                 }
             }
             if (inner.protocolMessage && protoTypeOf(inner.protocolMessage) !== 25) {
-                handleProtocol(inner, msg);
+                handleProtocol(inner, msg, { silent });
                 if (!silent) emitEvent('message', { jid: canonicalChat(msg?.key?.remoteJid) });
                 return;
             }
             if (secretEditOf(inner)) {
-                handleSecretEdit(msg, secretEditOf(inner));
+                handleSecretEdit(msg, secretEditOf(inner), { silent });
                 if (!silent) emitEvent('message', { jid: canonicalChat(msg?.key?.remoteJid) });
                 return;
             }
@@ -12668,7 +12780,7 @@ function attachChatUI(app, deps) {
                 // Sending a live reply from your primary phone (or any device) means you read all
                 // messages in this chat up to your reply timestamp!
                 if (!silent && fromMe && !isStub && !callInfo) {
-                    markChatReadAllAliases(canon, msgTs(msg) || Date.now(), { emit: false });
+                    markChatReadAllAliases(canon, msgTs(msg) || Date.now(), { emit: true });
                 }
                 // Track live @mentions of the owner in groups for the green @ badge.
                 if (!silent && !msg.key?.fromMe && canon.endsWith('@g.us')) {
@@ -12917,7 +13029,7 @@ function attachChatUI(app, deps) {
 
     // Encrypted edit (secretEncryptedMessage, MESSAGE_EDIT): decrypt with the original
     // message's secret, then show the new text on the original message.
-    function handleSecretEdit(msg, sem) {
+    function handleSecretEdit(msg, sem, opts = {}) {
         const target = sem?.targetMessageKey || {};
         if (!target.id) return;
         const id = String(target.id);
@@ -12952,9 +13064,11 @@ function attachChatUI(app, deps) {
             chatStore.updateChatPreviewForMsg?.(c, id, text);
             emitEvent('chats', { jid: c });
         }
+        const primary = canonicalChat(target.remoteJid || msg?.key?.remoteJid || chats[0] || '');
+        if (!opts?.silent && primary && text) emitEditedMessageNotification(primary, id, text, { key: target, msg });
     }
 
-    function handleProtocol(inner, msg) {
+    function handleProtocol(inner, msg, opts = {}) {
         const proto = inner.protocolMessage;
         const type = protoTypeOf(proto);
         if (type === 30) { // GROUP_MEMBER_LABEL_CHANGE
@@ -12985,6 +13099,8 @@ function attachChatUI(app, deps) {
                 chatStore.updateChatPreviewForMsg?.(c, id, text);
                 emitEvent('chats', { jid: c });
             }
+            const primaryEdit = canonicalChat(target.remoteJid || msg?.key?.remoteJid || chats[0] || '');
+            if (!opts?.silent && primaryEdit && text) emitEditedMessageNotification(primaryEdit, id, text, { key: target, msg });
             // If the original message wasn't in our local store yet (e.g. an edited Channel post
             // delivered only as its edited protocolMessage), synthesize and index the target row
             // so edited posts never disappear from the thread.
@@ -13112,6 +13228,7 @@ function attachChatUI(app, deps) {
         webPresenceOnline = false;
         try { voipBridge.destroy?.(); } catch (_) {}
         sseClients.clear();
+        pushedNotifTags.clear();
         mediaCache.clear();
         avatarCache.clear();
         avatarInFlight.clear();
