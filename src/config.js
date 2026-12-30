@@ -116,7 +116,6 @@ function createConfig(overrides = {}) {
         autoUpdateIntervalMs: (overrides.autoUpdateIntervalSec ?? numEnv('AUTO_UPDATE_INTERVAL_SEC', 60, 15)) * 1000,
         updateRepo: String(overrides.updateRepo ?? (process.env.UPDATE_REPO || 'imppecable/june-mini-web')).trim() || 'imppecable/june-mini-web',
         githubToken: String(overrides.githubToken ?? (process.env.GITHUB_TOKEN || '')).trim(),
-        updateRemote: String(overrides.updateRemote ?? (process.env.UPDATE_REMOTE || 'origin')).trim() || 'origin',
         updateBranch: String(overrides.updateBranch ?? (process.env.UPDATE_BRANCH || 'auto')).trim() || 'auto',
         updateRestartCmd: String(overrides.updateRestartCmd ?? (process.env.UPDATE_RESTART_CMD || '')).trim(),
         updateExitCode: overrides.updateExitCode ?? (

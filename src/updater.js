@@ -154,19 +154,6 @@ function createUpdater({
         } catch (_) {}
     }
 
-    async function git(args, timeoutMs = 20000) {
-        const { stdout } = await execFileImpl('git', args, { cwd: rootDir, timeout: timeoutMs });
-        return stdout.trim();
-    }
-
-    function hasGitDir() {
-        try {
-            return fs.existsSync(path.join(rootDir, '.git'));
-        } catch (_) {
-            return false;
-        }
-    }
-
     function githubHeaders(extra = {}) {
         const h = {
             'User-Agent': 'june-mini-web-updater/1.0',
@@ -179,20 +166,20 @@ function createUpdater({
         return h;
     }
 
-    function getRepoAndBranch(localBranch) {
+    function getRepoAndBranch() {
         const repo = String(config.updateRepo || 'imppecable/june-mini-web').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
         const branch = (config.updateBranch && config.updateBranch !== 'auto')
             ? config.updateBranch
-            : (localBranch && localBranch !== 'HEAD' ? localBranch : 'main');
+            : 'main';
         return { repo, branch };
     }
 
     async function readLocalVersion() {
         const saved = readSavedState();
-        const base = {
+        cachedVersion = {
             appVersion,
-            gitAvailable: hasGitDir(),
-            mode: hasGitDir() ? 'git' : 'github',
+            gitAvailable: false,
+            mode: 'github',
             branch: (config.updateBranch && config.updateBranch !== 'auto')
                 ? config.updateBranch
                 : (saved?.branch || 'main'),
@@ -201,52 +188,16 @@ function createUpdater({
             commitMessage: saved?.commitMessage || '',
             commitDate: saved?.updatedAt || '',
         };
-
-        if (!base.gitAvailable) {
-            cachedVersion = base;
-            return base;
-        }
-
-        try {
-            const [commit, shortCommit, branchRaw, commitMessage, commitDate] = await Promise.all([
-                git(['rev-parse', 'HEAD'], 5000).catch(() => ''),
-                git(['rev-parse', '--short', 'HEAD'], 5000).catch(() => ''),
-                git(['rev-parse', '--abbrev-ref', 'HEAD'], 5000).catch(() => ''),
-                git(['log', '-1', '--pretty=%s'], 5000).catch(() => ''),
-                git(['log', '-1', '--pretty=%cI'], 5000).catch(() => ''),
-            ]);
-            if (!commit) {
-                // .git directory exists but git binary isn't installed — seamlessly fall back to GitHub API mode!
-                cachedVersion = { ...base, gitAvailable: false, mode: 'github' };
-                return cachedVersion;
-            }
-            const branch = (config.updateBranch && config.updateBranch !== 'auto')
-                ? config.updateBranch
-                : (branchRaw && branchRaw !== 'HEAD' ? branchRaw : 'main');
-            cachedVersion = {
-                ...base,
-                mode: 'git',
-                branch,
-                commit,
-                shortCommit,
-                commitMessage,
-                commitDate,
-            };
-            return cachedVersion;
-        } catch (_) {
-            cachedVersion = { ...base, gitAvailable: false, mode: 'github' };
-            return cachedVersion;
-        }
+        return cachedVersion;
     }
 
     function getVersionSync() {
         if (cachedVersion) return cachedVersion;
-        readLocalVersion().catch(() => {});
         const saved = readSavedState();
         return {
             appVersion,
-            gitAvailable: hasGitDir(),
-            mode: hasGitDir() ? 'git' : 'github',
+            gitAvailable: false,
+            mode: 'github',
             branch: saved?.branch || (config.updateBranch !== 'auto' ? config.updateBranch : 'main'),
             commit: saved?.commitSha || '',
             shortCommit: saved?.shortCommit || '',
@@ -257,73 +208,7 @@ function createUpdater({
 
     readLocalVersion().catch(() => {});
 
-    // ─── Mode A: Native Git Check ────────────────────────────────────────────
-    async function checkViaGit(local) {
-        const remote = config.updateRemote || 'origin';
-        const branch = local.branch || 'main';
-        await git(['fetch', '--quiet', remote, branch], 25000);
-
-        const remoteRef = `${remote}/${branch}`;
-        const [remoteSha, shortRemote, behindRaw] = await Promise.all([
-            git(['rev-parse', remoteRef], 5000).catch(() => ''),
-            git(['rev-parse', '--short', remoteRef], 5000).catch(() => ''),
-            git(['rev-list', '--count', `HEAD..${remoteRef}`], 5000).catch(() => '0'),
-        ]);
-        const behindCount = Math.max(0, parseInt(behindRaw, 10) || 0);
-        const hasUpdate = Boolean(remoteSha && local.commit && remoteSha !== local.commit && behindCount > 0);
-
-        if (!hasUpdate) {
-            return {
-                ok: true,
-                supported: true,
-                mode: 'git',
-                hasUpdate: false,
-                upToDate: true,
-                status: 'up_to_date',
-                nodeId: config.nodeId,
-                appVersion: local.appVersion,
-                branch,
-                currentCommit: local.shortCommit,
-                latestCommit: shortRemote || local.shortCommit,
-                latestSha: remoteSha || local.commit,
-                behindCount: 0,
-                commits: [],
-                depsChanged: false,
-                checkedAt: lastCheckedAt,
-                message: `No updates available — already running latest commit (${local.shortCommit || local.appVersion}).`,
-            };
-        }
-
-        const [logRaw, diffRaw] = await Promise.all([
-            git(['log', '--oneline', '-n', '10', `HEAD..${remoteRef}`], 5000).catch(() => ''),
-            git(['diff', '--name-only', `HEAD..${remoteRef}`], 5000).catch(() => ''),
-        ]);
-        const commits = logRaw ? logRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
-        const changedFiles = diffRaw ? diffRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
-        const depsChanged = changedFiles.some((f) => f === 'package.json' || f === 'package-lock.json');
-
-        return {
-            ok: true,
-            supported: true,
-            mode: 'git',
-            hasUpdate: true,
-            upToDate: false,
-            status: 'update_available',
-            nodeId: config.nodeId,
-            appVersion: local.appVersion,
-            branch,
-            currentCommit: local.shortCommit,
-            latestCommit: shortRemote,
-            latestSha: remoteSha,
-            behindCount,
-            commits,
-            depsChanged,
-            checkedAt: lastCheckedAt,
-            message: `Update available: ${behindCount} new commit${behindCount === 1 ? '' : 's'} (${local.shortCommit} → ${shortRemote}).`,
-        };
-    }
-
-    // ─── Mode B: Pure-HTTPS GitHub API Check (NO .git or git binary needed!) ─
+    // ─── HTTPS GitHub API Check (no .git or git binary needed) ──────────────
     async function fetchRemoteHeadCommit(repo, branch) {
         const headers = githubHeaders(lastCommitEtag ? { 'If-None-Match': lastCommitEtag } : {});
         const r = await doFetch(`https://api.github.com/repos/${repo}/commits/${encodeURIComponent(branch)}`, {
@@ -587,9 +472,6 @@ function createUpdater({
         const local = await readLocalVersion();
         lastCheckedAt = Date.now();
         try {
-            if (local.gitAvailable && local.mode === 'git') {
-                return await checkViaGit(local);
-            }
             return await checkViaGitHub(local);
         } catch (err) {
             return {
@@ -721,18 +603,7 @@ function createUpdater({
             const fromCommit = check.currentCommit;
             let toCommit = check.latestCommit;
 
-            if (check.mode === 'git') {
-                const remote = config.updateRemote || 'origin';
-                const branch = check.branch || 'main';
-                const remoteRef = `${remote}/${branch}`;
-                log(`[updater] Applying git update on ${config.nodeId}: ${fromCommit} → ${check.latestCommit} (${check.behindCount} commit(s))...`);
-                try {
-                    await git(['pull', '--ff-only', remote, branch], 30000);
-                } catch (_) {
-                    await git(['reset', '--hard', remoteRef], 30000);
-                }
-            } else {
-                const { repo, branch } = getRepoAndBranch(check.branch);
+                const { repo, branch } = getRepoAndBranch();
                 const refSha = check.latestSha || check.latestCommit || branch;
                 log(`[updater] Applying GitHub tarball update on ${config.nodeId} (${repo}@${check.latestCommit})...`);
                 const written = await downloadAndExtractGitHubTarball(repo, refSha);
@@ -745,7 +616,6 @@ function createUpdater({
                     commitMessage: (check.commits?.[0] || '').slice(0, 140),
                     updatedAt: new Date().toISOString(),
                 });
-            }
 
             let npmInstalled = false;
             if (check.depsChanged) {
