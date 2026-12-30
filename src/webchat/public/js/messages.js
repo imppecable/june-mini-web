@@ -953,6 +953,12 @@ export function loadOlder() {
       const r = await api(url);
       if (gen !== state.historyGen || jid !== state.currentJid) return false;
       const older = r.messages || [];
+      // Tag every paged-in row: these are BACKFILL, not new arrivals. Without this
+      // the scroll-down badge counted the whole page (e.g. "45") the moment you
+      // scrolled up, which WhatsApp never does.
+      for (const m of older) {
+        if (m && typeof m === 'object') m.isHistory = true;
+      }
       state.history = [...older, ...state.history];
       state.hasMore = !!r.hasMore && older.length > 0;
       state.historyFailures = 0;
@@ -1121,7 +1127,7 @@ export function renderMessages(scrollToBottomIfNear = true) {
         const row = buildMessageRow(m, cont);
         cached = { row, sig, mediaKey: m.media ? `${m.media.kind}|${m.id}` : '' };
         rowNodes.set(key, cached);
-        if (!wasEmpty && !m.fromMe && !m.history) appendedNew++;
+        if (!wasEmpty && !m.fromMe && !m.history && !m.isHistory) appendedNew++;
       } else if (cached.sig !== sig) {
         // Patch in place if media didn't change (prevents audio/video/img reload!)
         const nextMediaKey = m.media ? `${m.media.kind}|${m.id}` : '';
@@ -1140,7 +1146,10 @@ export function renderMessages(scrollToBottomIfNear = true) {
       prev = m;
     }
 
-    if (appendedNew > 0 && !nearBottom) {
+    // WhatsApp parity: the bubble only counts REAL new arrivals while you're
+    // reading further up. Paging history in (renderMessages(false)) must never
+    // bump it — the chevron just appears, with no number.
+    if (appendedNew > 0 && !nearBottom && scrollToBottomIfNear) {
       unreadBelowCount += appendedNew;
       updateScrollBottomBtn();
     }
