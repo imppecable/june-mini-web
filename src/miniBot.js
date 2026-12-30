@@ -2183,6 +2183,7 @@ function createMiniBot({
                 out += `┃ *Platform:* ${detectPlatform()}\n`;
                 out += `┃ *Speed:* ${speed} ms\n`;
                 out += `┃ *Uptime:* ${fmtUptime(Date.now() - (getConnectedAt() || Date.now()))}\n`;
+                out += `┃ *Menustyle:* ${settings.menuStyle}\n`;
                 out += `┃ *Usage:* ${formatMemory(botMem)} of ${formatMemory(totalMem)}\n`;
                 out += `┃ *RAM:* ${progressBar(sysUsed, totalMem)}\n`;
                 out += `┃ *Commands:* ${COMMAND_CATALOG.length}\n`;
@@ -2199,7 +2200,7 @@ function createMiniBot({
                 const styledMenu = toSerifBoldItalic(out);
                 if (settings.menuStyle === '2') {
                     // Plain text menu: no banner, no fancy font, no read-more
-                    let plain = `${settings.botName}\nPrefix: [ ${prefix || 'none'} ] | Owner: ${ownerName} | Mode: ${settings.mode} | Commands: ${COMMAND_CATALOG.length}\n`;
+                    let plain = `${settings.botName}\nPrefix: [ ${prefix || 'none'} ] | Owner: ${ownerName} | Mode: ${settings.mode} | Commands: ${COMMAND_CATALOG.length}\nUptime: ${fmtUptime(Date.now() - (getConnectedAt() || Date.now()))}\nMenustyle: ${settings.menuStyle}\n`;
                     for (const cat of CATEGORY_ORDER) {
                         const cmds = COMMAND_CATALOG.filter((c) => c.category === cat.key);
                         if (!cmds.length) continue;
