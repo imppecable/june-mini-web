@@ -463,6 +463,14 @@ async function startServer(overrides = {}) {
         if (ctx.config.smallBox) {
             console.log(`   • Boot profile:     1 session at a time, full-history replay OFF`);
         }
+        // A connected session costs roughly 60-90 MB RSS (socket + signal keys + stores).
+        // Pairing more than this box can hold is what ends in an OOM kill, so say it out loud.
+        if (memMb > 0) {
+            const safeSessions = Math.max(1, Math.floor((memMb - 220) / 90));
+            if (ctx.config.maxSessions > safeSessions) {
+                console.log(`   • Warning:           MAX_SESSIONS=${ctx.config.maxSessions} but ~${safeSessions} fit in ${memMb} MB — pair more and the box gets OOM-killed.`);
+            }
+        }
         console.log(`   • Capacity:         ${ctx.config.maxSessions} max sessions\n`);
     }
 
