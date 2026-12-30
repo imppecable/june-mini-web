@@ -910,8 +910,8 @@
 .e2e-notice {
   align-self: center;
   max-width: 460px;
-  margin: 4px 0 10px;
-  padding: 7px 14px;
+  margin: 6px 0 12px;
+  padding: 8px 14px;
   border-radius: 8px;
   background: var(--bg-e2e);
   color: var(--text-e2e);
@@ -923,8 +923,8 @@
 
 .date-sep {
   align-self: center;
-  margin: 10px 0 6px;
-  padding: 5px 12px;
+  margin: 14px 0 8px;
+  padding: 6px 12px;
   border-radius: 8px;
   background: var(--bg-date-pill);
   color: var(--text-secondary);
@@ -992,12 +992,12 @@
 .msg-row {
   display: flex;
   position: relative;
-  margin-top: 6px;
+  margin-top: 10px;
   touch-action: pan-y;
 }
 
 .msg-row.cont {
-  margin-top: 1px;
+  margin-top: 2px;
 }
 
 .msg-row.me { justify-content: flex-end; }
@@ -1038,12 +1038,12 @@
 
 .bubble {
   position: relative;
-  max-width: min(65%, 500px);
+  max-width: min(65%, 520px);
   min-width: 72px;
-  padding: 5px 8px 4px;
+  padding: 6px 9px 5px;
   border-radius: 9px;
-  font-size: 0.87rem;
-  line-height: 1.32;
+  font-size: 0.9rem;
+  line-height: 1.38;
   word-wrap: break-word;
   overflow-wrap: anywhere;
   box-shadow: var(--shadow-bubble);
@@ -1068,8 +1068,8 @@
   content: '';
   position: absolute;
   top: 0;
-  right: -7px;
-  width: 8px;
+  right: -6px;
+  width: 7px;
   height: 12px;
   background: var(--bg-bubble-me);
   clip-path: polygon(0 0, 100% 0, 0 100%);
@@ -1079,8 +1079,8 @@
   content: '';
   position: absolute;
   top: 0;
-  left: -7px;
-  width: 8px;
+  left: -6px;
+  width: 7px;
   height: 12px;
   background: var(--bg-bubble-them);
   clip-path: polygon(0 0, 100% 0, 100% 100%);
@@ -3775,8 +3775,8 @@ html.kb-open .rec-bar {
 }
 
 @media (max-width: 768px) {
-  .bubble { max-width: 76%; font-size: 0.84rem; }
-  .msg-row.has-group-av .bubble { max-width: 74%; }
+  .bubble { max-width: 80%; font-size: 0.875rem; }
+  .msg-row.has-group-av .bubble { max-width: 78%; }
   .doc-card,
   .status-mention-card,
   .group-invite-card {
@@ -6524,31 +6524,31 @@ html.kb-open .rec-bar {
 [data-wallpaper="festive_pine"] .messages-wrap {
   background-color: #071e17;
   background-image:
-    radial-gradient(620px 380px at 18% 12%, rgba(0, 168, 132, 0.16), transparent 62%),
-    radial-gradient(480px 340px at 88% 88%, rgba(214, 48, 76, 0.12), transparent 62%),
-    radial-gradient(360px 260px at 78% 14%, rgba(56, 189, 248, 0.08), transparent 60%);
+    radial-gradient(620px 380px at 18% 12%, rgba(0, 168, 132, 0.09), transparent 62%),
+    radial-gradient(480px 340px at 88% 88%, rgba(214, 48, 76, 0.06), transparent 62%),
+    radial-gradient(360px 260px at 78% 14%, rgba(56, 189, 248, 0.05), transparent 60%);
 }
 
 [data-theme="light"][data-wallpaper="festive_pine"] .messages-wrap {
   background-color: #e3f2ec;
   background-image:
-    radial-gradient(600px 360px at 18% 12%, rgba(0, 168, 132, 0.12), transparent 62%),
-    radial-gradient(440px 320px at 88% 88%, rgba(37, 99, 235, 0.08), transparent 62%),
-    radial-gradient(360px 240px at 78% 14%, rgba(0, 168, 132, 0.1), transparent 60%);
+    radial-gradient(600px 360px at 18% 12%, rgba(0, 168, 132, 0.07), transparent 62%),
+    radial-gradient(440px 320px at 88% 88%, rgba(37, 99, 235, 0.05), transparent 62%),
+    radial-gradient(360px 240px at 78% 14%, rgba(0, 168, 132, 0.06), transparent 60%);
 }
 
 [data-wallpaper="winter_frost"] .messages-wrap {
   background-color: #0c1926;
   background-image:
-    radial-gradient(640px 400px at 50% 0%, rgba(125, 211, 252, 0.12), transparent 60%),
-    radial-gradient(480px 340px at 90% 92%, rgba(56, 189, 248, 0.1), transparent 62%);
+    radial-gradient(640px 400px at 50% 0%, rgba(125, 211, 252, 0.07), transparent 60%),
+    radial-gradient(480px 340px at 90% 92%, rgba(56, 189, 248, 0.06), transparent 62%);
 }
 
 [data-theme="light"][data-wallpaper="winter_frost"] .messages-wrap {
   background-color: #e8f1f8;
   background-image:
-    radial-gradient(640px 380px at 50% 0%, rgba(56, 189, 248, 0.12), transparent 60%),
-    radial-gradient(480px 320px at 90% 92%, rgba(0, 168, 132, 0.1), transparent 62%);
+    radial-gradient(640px 380px at 50% 0%, rgba(56, 189, 248, 0.07), transparent 60%),
+    radial-gradient(480px 320px at 90% 92%, rgba(0, 168, 132, 0.06), transparent 62%);
 }
 
 /* ── Opt-in Christmas Festive Mode inside June Chat ─────────────────────── */
@@ -7891,7 +7891,7 @@ html.kb-open .rec-bar {
 }
 
 .notif-send-btn:hover {
-  background: rgba(0, 168, 132, 0.12);
+  background: rgba(0, 168, 132, 0.07);
   border-color: var(--accent);
 }
 

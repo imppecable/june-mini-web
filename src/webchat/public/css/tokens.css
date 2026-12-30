@@ -28,9 +28,9 @@
   --accent-text: #00a884;
 
   --text-primary: #e9edef;
-  --text-secondary: #8696a0;
-  --text-meta-me: rgba(233,237,239,.65);
-  --text-meta-them: rgba(233,237,239,.6);
+  --text-secondary: #93a5af;
+  --text-meta-me: rgba(233,237,239,.74);
+  --text-meta-them: rgba(233,237,239,.7);
   --badge-text: #111b21;
 
   --tick: rgba(233,237,239,.6);
@@ -40,10 +40,11 @@
 
   --border: rgba(233,237,239,.1);
   --border-strong: rgba(233,237,239,.18);
-  --shadow-bubble: 0 1px 0.5px rgba(0, 0, 0, 0.22);
+  --shadow-bubble: 0 1px 1px rgba(0, 0, 0, 0.3);
   --shadow-menu: 0 8px 28px rgba(0, 0, 0, 0.45);
   --scrim: rgba(0, 0, 0, 0.72);
-  --doodle-opacity: 0.06;
+  --doodle-opacity: 0.05;
+  --doodle-color: #8696a0;
   --scrollbar: rgba(233,237,239,.25);
   --bg-chat: #0b141a;
 }
@@ -75,9 +76,9 @@
   --accent-text: #008069;
 
   --text-primary: #111b21;
-  --text-secondary: #667781;
-  --text-meta-me: rgba(17,27,33,.55);
-  --text-meta-them: rgba(17,27,33,.5);
+  --text-secondary: #5b6b73;
+  --text-meta-me: rgba(17,27,33,.64);
+  --text-meta-them: rgba(17,27,33,.6);
   --badge-text: #ffffff;
 
   --tick: #667781;
@@ -87,10 +88,11 @@
 
   --border: rgba(17,27,33,.09);
   --border-strong: rgba(17,27,33,.16);
-  --shadow-bubble: 0 1px 0.5px rgba(2, 6, 23, 0.13);
+  --shadow-bubble: 0 1px 1px rgba(11, 20, 26, 0.17);
   --shadow-menu: 0 8px 28px rgba(2, 6, 23, 0.18);
   --scrim: rgba(2, 6, 23, 0.5);
-  --doodle-opacity: 0.08;
+  --doodle-opacity: 0.055;
+  --doodle-color: #7d7264;
   --scrollbar: rgba(17,27,33,.22);
   --bg-chat: #efeae2;
 }
