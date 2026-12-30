@@ -1350,19 +1350,14 @@ function renderAccountList(accounts, activePhone) {
       row.appendChild(rmBtn);
 
       const doSwitch = async () => {
-        if (row.dataset.busy === '1') return;
-        row.dataset.busy = '1';
-        toast(`Switching to ${displayName}…`);
-        try {
-          const r = await postJson('/api/hub/accounts/switch', { phone: acct.phone });
-          window.location.replace(r.webUrl || '/chat');
-        } catch (err) {
-          row.dataset.busy = '0';
-          toast(err.message || 'Please sign in to this account again');
-          const inp = $('acct-login-phone');
-          if (inp) inp.value = acct.phone;
-          showAddAccountView('login');
-        }
+        // Switching always asks for that account's password first.
+        const inp = $('acct-login-phone');
+        if (inp) inp.value = acct.phone;
+        const pass = $('acct-login-pass');
+        if (pass) pass.value = '';
+        showAddAccountView('login');
+        toast(`Enter password for ${displayName}`);
+        setTimeout(() => { try { pass?.focus(); } catch (_) {} }, 50);
       };
       row.addEventListener('click', doSwitch);
       row.addEventListener('keydown', (ev) => {
@@ -1538,8 +1533,10 @@ export function initSettings(cbs = {}) {
         return;
       }
       if (d.alreadyConnected) {
-        toast('Account already connected! Opening chats…');
-        window.location.replace(d.webUrl || '/chat');
+        toast('Account already connected! Enter its password to open chats.');
+        const inp = $('acct-login-phone');
+        if (inp) inp.value = phone;
+        showAddAccountView('login');
         return;
       }
       if (codeEl) codeEl.textContent = d.code || '—';
@@ -1563,10 +1560,14 @@ export function initSettings(cbs = {}) {
           return;
         }
         try {
-          const pr = await fetch(`/api/hub/pair/${encodeURIComponent(phone)}`);
+          const pr = await fetch(`/api/hub/pair/${encodeURIComponent(phone)}`, { headers: d.pairToken ? { 'x-pair-token': d.pairToken } : {} });
           const pd = await pr.json().catch(() => null);
           if (pd && (pd.connected || pd.status === 'connected')) {
             stopAccountPairPoll();
+            if (genPassEl && pd.generatedPassword) {
+              genPassEl.textContent = `Save your June Web password: ${pd.generatedPassword}`;
+              genPassEl.hidden = false;
+            }
             if (statusEl) statusEl.textContent = 'Connected! Opening chats…';
             window.location.replace(pd.webUrl || d.webUrl || '/chat');
           }

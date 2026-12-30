@@ -130,7 +130,7 @@ test('1. Multi-tenant isolation, pairing code flow, login/logout & zero cross-us
         assert.equal(pairA.status, 200);
         assert.equal(pairA.json.ok, true);
         assert.match(pairA.json.code, /^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
-        const cookieA = pairA.cookie;
+        let cookieA = ''; // claimed after WhatsApp confirms pairing
 
         const pairB = await reqJson(base, '/api/hub/pair', {
             method: 'POST',
@@ -138,7 +138,7 @@ test('1. Multi-tenant isolation, pairing code flow, login/logout & zero cross-us
         });
         assert.equal(pairB.status, 200);
         assert.equal(pairB.json.ok, true);
-        const cookieB = pairB.cookie;
+        let cookieB = ''; // claimed after WhatsApp confirms pairing
 
         // Simulate WhatsApp confirming both connections
         const sockA = mock.sockets.get('2348011112222');
@@ -146,10 +146,12 @@ test('1. Multi-tenant isolation, pairing code flow, login/logout & zero cross-us
         sockA.user = { id: '2348011112222:1@s.whatsapp.net', name: 'Alice' };
         sockA.authState.creds.registered = true;
         sockA.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${'2348011112222'}`, { headers: { 'x-pair-token': pairA.json.pairToken } }); cookieA = claim.cookie; }
 
         sockB.user = { id: '254712345678:2@s.whatsapp.net', name: 'Bob' };
         sockB.authState.creds.registered = true;
         sockB.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${'254712345678'}`, { headers: { 'x-pair-token': pairB.json.pairToken } }); cookieB = claim.cookie; }
 
         // Poll confirms connected
         const pollA = await reqJson(base, '/api/hub/pair/2348011112222');
@@ -1010,7 +1012,7 @@ test('5. HistorySync statusV3Messages (24h statuses + viewed state) & callLogRec
             body: { phone, password: 'status-pass-123' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
 
         const sock = mock.sockets.get(phone);
         assert.ok(sock);
@@ -1018,6 +1020,7 @@ test('5. HistorySync statusV3Messages (24h statuses + viewed state) & callLogRec
         sock.authState.creds.me = sock.user;
         sock.authState.creds.registered = true;
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
 
         // Inline HistorySync payload for syncType = 1 (INITIAL_STATUS_V3)
         const statusSyncBuf = proto.HistorySync.encode({
@@ -1180,7 +1183,7 @@ test('6. WhatsApp Channel (@newsletter): plaintext photo/sticker media without m
             body: { phone, password: 'chan-pass-123' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
 
         const sock = mock.sockets.get(phone);
         assert.ok(sock);
@@ -1194,6 +1197,7 @@ test('6. WhatsApp Channel (@newsletter): plaintext photo/sticker media without m
             description: 'Official June-X Channel',
         });
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
 
         const nowSec = Math.floor(Date.now() / 1000);
         sock.ev.emit('messages.upsert', {
@@ -1353,7 +1357,7 @@ test('7. Channel Owner/Admin posting, Link Previews (protobuf + OG crawl + send)
             body: { phone, password: 'chanux123' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
         const sock = mock.sockets.get(phone);
         assert.ok(sock);
         sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Channel Owner' };
@@ -1472,6 +1476,7 @@ test('7. Channel Owner/Admin posting, Link Previews (protobuf + OG crawl + send)
         };
 
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
 
         // Push 5 messages into the owner channel:
         // 1. Existing post matched by timestamp to server_id 142
@@ -1985,7 +1990,7 @@ test('10. Status ghost-row filtering & LID dedup (exact count) + persistent SQLi
             body: { phone, password: 'status-chan-pass' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
 
         const sock = mock.sockets.get(phone);
         assert.ok(sock);
@@ -1998,6 +2003,7 @@ test('10. Status ghost-row filtering & LID dedup (exact count) + persistent SQLi
             viewer_metadata: { role: 'OWNER' },
         });
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
         await new Promise((r) => setTimeout(r, 60));
 
         // Link Wifey's LID <-> PN
@@ -2127,7 +2133,7 @@ test('Direct-chat header presence (last seen + active web online), Contact About
             body: { phone, password: 'presence-test-pass' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
 
         const sock = mock.sockets.get(phone);
         const presenceSent = [];
@@ -2141,6 +2147,7 @@ test('Direct-chat header presence (last seen + active web online), Contact About
         sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'impeccable✌️😎' };
         sock.authState.creds.registered = true;
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
 
         // Link LID <-> PN for Israel and seed a chat message
         const inst = srv.sessionManager.getSession(phone);
@@ -2273,7 +2280,7 @@ test('WhatsApp Web Settings APIs: Profile, About, Display Name, Avatar & Privacy
             body: { phone, password: 'settings-test-pass' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
 
         const sock = mock.sockets.get(phone);
         const calls = [];
@@ -2306,6 +2313,7 @@ test('WhatsApp Web Settings APIs: Profile, About, Display Name, Avatar & Privacy
         sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'impeccable✌️😎' };
         sock.authState.creds.registered = true;
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
 
         // 1. GET /api/me/profile returns live About, Name, @username, Number, JID
         const prof1 = await reqJson(base, '/api/me/profile', { cookie });
@@ -2402,7 +2410,7 @@ test('WhatsApp Web Settings APIs: Profile, About, Display Name, Avatar & Privacy
         assert.ok(calls.some((c) => c.fn === 'updateReadReceiptsPrivacy' && c.v === 'none'));
         assert.ok(calls.some((c) => c.fn === 'updateDefaultDisappearingMode' && c.d === 86400));
 
-        // 6. Standalone Multi-Account Switcher (add second account, list, switch, reject unauthorized, remove)
+        // 6. Standalone Multi-Account Switcher (add second account, list, switch with password, reject unauthorized, remove)
         const phone2 = '2348088899900';
         const pair2 = await reqJson(base, '/api/hub/pair', {
             method: 'POST',
@@ -2410,13 +2418,18 @@ test('WhatsApp Web Settings APIs: Profile, About, Display Name, Avatar & Privacy
             body: { phone: phone2, password: 'second-account-pass' },
         });
         assert.equal(pair2.status, 200);
-        const mergedJar = pair2.cookie;
+        let mergedJar = ''; // claimed after WhatsApp confirms pairing
+        const sock2 = mock.sockets.get(phone2);
+        sock2.user = { id: `${phone2}:1@s.whatsapp.net`, name: 'Second' };
+        sock2.authState.creds.registered = true;
+        sock2.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone2}`, { cookie, headers: { 'x-pair-token': pair2.json.pairToken } }); mergedJar = claim.cookie; }
         const acctList = await reqJson(base, '/api/hub/accounts', { cookie: mergedJar });
         assert.equal(acctList.status, 200);
         assert.equal(acctList.json.activePhone, phone2);
         assert.equal(acctList.json.accounts.length, 2, 'Both accounts kept in signed vault');
 
-        const swBack = await reqJson(base, '/api/hub/accounts/switch', { method: 'POST', cookie: mergedJar, body: { phone } });
+        const swBack = await reqJson(base, '/api/hub/accounts/switch', { method: 'POST', cookie: mergedJar, body: { phone, password: 'settings-test-pass' } });
         assert.equal(swBack.status, 200);
         assert.equal(swBack.json.phone, phone);
 
@@ -2530,12 +2543,13 @@ test('13. Canonical Auth June Meta AI: threads CRUD, SSE live streaming, vision 
             body: { phone, password: 'meta-ai-password' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
 
         const sock = mock.sockets.get(phone);
         sock.user = { id: `${phone}:5@s.whatsapp.net`, name: 'Impeccable' };
         sock.authState.creds.registered = true;
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
         await new Promise((r) => setTimeout(r, 50));
 
         // Verify /chat renders June Meta AI rail button, mobile FAB & workspace + JS asset loads
@@ -2545,14 +2559,14 @@ test('13. Canonical Auth June Meta AI: threads CRUD, SSE live streaming, vision 
         assert.ok(html.includes('id="rail-meta-ai"'), '/chat includes desktop June Meta AI rail button');
         assert.ok(html.includes('id="mobile-meta-ai-fab"'), '/chat includes mobile floating Meta AI FAB');
         assert.ok(html.includes('id="meta-ai-view"'), '/chat includes June Meta AI workspace');
-        const jsRes = await fetch(`${base}/webchat-assets/js/metaAi.js`);
+        const jsRes = await fetch(`${base}/webchat-assets/js/metaAi.js`, { headers: { Cookie: cookie } });
         assert.equal(jsRes.status, 200);
         const metaAiJsText = await jsRes.text();
         assert.ok(metaAiJsText.includes('fmtAiTime('), 'metaAi.js normalizes Unix seconds to ms for fmtTime()');
-        const iconsText = await (await fetch(`${base}/webchat-assets/js/icons.js`)).text();
+        const iconsText = await (await fetch(`${base}/webchat-assets/js/icons.js`, { headers: { Cookie: cookie } })).text();
         const ringLine = iconsText.split('\n').find((l) => l.includes('metaAiRing:'));
         assert.ok(ringLine && !ringLine.includes('url(#'), 'metaAiRing SVG avoids duplicate gradient IDs hidden on mobile');
-        const cssText = await (await fetch(`${base}/webchat-assets/css/components.css`)).text();
+        const cssText = await (await fetch(`${base}/webchat-assets/css/components.css`, { headers: { Cookie: cookie } })).text();
         assert.equal(/var\(--(?:bg-chat|bg-panel|bubble-out|bubble-in|head-h)\)/.test(cssText), false, 'components.css uses real tokens.css variables');
 
         // Sync Canonical threads from WhatsApp
@@ -2677,7 +2691,7 @@ test('14. 2-way Meta AI sync: phone deviceSentMessage prompt + msmsg reply decry
             body: { phone, password: 'meta-ai-2way-password' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
 
         const sock = mock.sockets.get(phone);
         assert.ok(sock);
@@ -2685,6 +2699,7 @@ test('14. 2-way Meta AI sync: phone deviceSentMessage prompt + msmsg reply decry
         sock.user = { id: `${phone}:1@s.whatsapp.net`, lid: '112233445566:1@lid', name: 'Impeccable' };
         sock.authState.creds.registered = true;
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
         await new Promise((r) => setTimeout(r, 80));
 
         // Verify frontend SSE listener & handler are wired
@@ -2986,7 +3001,7 @@ test('15. Web-Only Canonical Meta AI: mute forever + auto-deleteChat on WhatsApp
             body: { phone, password: 'webonly-password' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
 
         const sock = mock.sockets.get(phone);
         const modCalls = [];
@@ -2997,6 +3012,7 @@ test('15. Web-Only Canonical Meta AI: mute forever + auto-deleteChat on WhatsApp
         sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Impeccable' };
         sock.authState.creds.registered = true;
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
         await new Promise((r) => setTimeout(r, 50));
 
         // 1) Creating a Canonical thread immediately mutes it forever on Main WhatsApp
@@ -3106,12 +3122,13 @@ test('16. Primary-phone read/view sync: 1:1 DM read-self (full & partial), Group
             body: { phone, password: 'read-sync-password' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
 
         const sock = mock.sockets.get(phone);
         sock.user = { id: `${phone}:1@s.whatsapp.net`, lid: '554433221100:1@lid', name: 'Impeccable' };
         sock.authState.creds.registered = true;
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
         await new Promise((r) => setTimeout(r, 60));
 
         const nowS = Math.floor(Date.now() / 1000) - 60;
@@ -3288,7 +3305,7 @@ test('17. Status Viewer: Reply, Like/Emoji Reactions, Phone Reaction Sync & Real
             body: { phone, password: 'status-password-123' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
         assert.ok(cookie);
 
         const sock = mock.sockets.get(phone);
@@ -3309,6 +3326,7 @@ test('17. Status Viewer: Reply, Like/Emoji Reactions, Phone Reaction Sync & Real
             };
         };
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
         await new Promise((r) => setTimeout(r, 60));
 
         const nowS = Math.floor(Date.now() / 1000);
@@ -3547,7 +3565,7 @@ test('18. Subscribed empty Channels (xwa2_newsletter_subscribed) + Channel Statu
             body: { phone, password: 'ch-status-password-123' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
 
         const sock = mock.sockets.get(phone);
         assert.ok(sock);
@@ -3648,6 +3666,7 @@ test('18. Subscribed empty Channels (xwa2_newsletter_subscribed) + Channel Statu
         };
 
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
         await new Promise((r) => setTimeout(r, 80));
 
         // Seed Test401 with an older regular post from Monday
@@ -3870,7 +3889,7 @@ test('19. Live SSE Notification Metadata (incoming messages, muted/archived, gro
             body: { phone, password: 'notif-pass-123' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
 
         // Verify notifications.js asset is served with ?v= import stamping
         const assetRes = await fetch(`${base}/webchat-assets/js/notifications.js?v=testv1`, {
@@ -3887,6 +3906,7 @@ test('19. Live SSE Notification Metadata (incoming messages, muted/archived, gro
         sock.authState.creds.registered = true;
         sock.chatModify = async () => {};
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
 
         // Open real SSE stream on /api/events and capture parsed events
         const events = [];
@@ -4094,7 +4114,7 @@ test('20. Hidden/Muted Statuses: real regular_high App State Sync (encrypted use
             body: { phone, password: 'hidden-st-pass-123' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
 
         const sock = mock.sockets.get(phone);
         assert.ok(sock);
@@ -4189,6 +4209,7 @@ test('20. Hidden/Muted Statuses: real regular_high App State Sync (encrypted use
         };
 
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
         sock.ev.emit('lid-mapping.update', { lid: lidMutedLid, pn: lidMutedPn });
 
         const nowSec = Math.floor(Date.now() / 1000);
@@ -4325,10 +4346,10 @@ test('21. Notifications & Presence: /sw.js served at root, visibility-driven ava
         const badgeRes = await fetch(`${base}/badge-96.png`);
         assert.equal(badgeRes.status, 200);
         assert.ok(String(badgeRes.headers.get('content-type') || '').includes('image/png'), '/badge-96.png serves PNG');
-        const notifJs = await (await fetch(`${base}/webchat-assets/js/notifications.js`)).text();
+        const notifJs = await (await fetch(`${base}/webchat-assets/js/notifications.js`, { headers: { Cookie: cookie } })).text();
         assert.ok(notifJs.includes("badge: '/badge-96.png'"), 'notifications.js uses monochrome /badge-96.png status badge');
         assert.ok(notifJs.includes('showBannerNotification'), 'notifications.js includes top drop-down banner');
-        const chatListJs = await (await fetch(`${base}/webchat-assets/js/chatList.js`)).text();
+        const chatListJs = await (await fetch(`${base}/webchat-assets/js/chatList.js`, { headers: { Cookie: cookie } })).text();
         assert.ok(chatListJs.includes('markUpdatesTabSeen') && chatListJs.includes('syncUpdatesNewsletterDot'), 'chatList.js drives Updates dot from newsletters and clears on tab open');
 
         const phone = '2348095556666';
@@ -4337,7 +4358,7 @@ test('21. Notifications & Presence: /sw.js served at root, visibility-driven ava
             body: { phone, password: 'notif-pass-21' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
 
         const sock = mock.sockets.get(phone);
         assert.ok(sock);
@@ -4350,6 +4371,7 @@ test('21. Notifications & Presence: /sw.js served at root, visibility-driven ava
             presenceSent.push({ type, jid: jid || null });
         };
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
 
         // 2) Opening /api/events?visible=0 (backgrounded tab) MUST NOT announce `available`
         //    so WhatsApp never silences primary phone notifications!
@@ -4581,13 +4603,14 @@ test('22. Cross-chat isolation: companion fromMe remoteJidAlt (= own LID/PN) nev
             body: { phone, password: 'crosschat-guard-pass' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
         const sock = mock.sockets.get(phone);
         assert.ok(sock);
         sock.user = { id: `${phone}:2@s.whatsapp.net`, lid: `${ME_LID.split('@')[0]}:2@lid`, name: 'Owner' };
         sock.authState.creds.registered = true;
         sock.authState.creds.me = sock.user;
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
         await new Promise((r) => setTimeout(r, 80));
 
         const nowSec = Math.floor(Date.now() / 1000);
@@ -4736,7 +4759,7 @@ test('23. Call Log App-State Sync (regular): encrypted callLogAction snapshot + 
             body: { phone, password: 'call-sync-pass-123' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
 
         const sock = mock.sockets.get(phone);
         assert.ok(sock);
@@ -4901,6 +4924,7 @@ test('23. Call Log App-State Sync (regular): encrypted callLogAction snapshot + 
         };
 
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
         await new Promise((r) => setTimeout(r, 80));
 
         // 1) Trigger defensive regular App-State Sync (also runs automatically 3s after open)
@@ -5033,7 +5057,7 @@ test('24. Channel (@newsletter) read/view/unread parity: HistorySync unreadCount
             body: { phone, password: 'chan-read-pass-123' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
 
         const sock = mock.sockets.get(phone);
         assert.ok(sock);
@@ -5066,6 +5090,7 @@ test('24. Channel (@newsletter) read/view/unread parity: HistorySync unreadCount
         };
 
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
         await new Promise((r) => setTimeout(r, 60));
 
         const nowSec = Math.floor(Date.now() / 1000);
@@ -5205,7 +5230,7 @@ test('25. Channel Unfollow (/api/channel/unfollow), Channel Mute via newsletterM
             body: { phone, password: 'chan-unfollow-pass-123' },
         });
         assert.equal(pairRes.status, 200);
-        const cookie = pairRes.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
         const sock = mock.sockets.get(phone);
         assert.ok(sock);
         sock.user = { id: `${phone}:5@s.whatsapp.net`, lid: '111222333444@lid', name: 'Owner' };
@@ -5220,6 +5245,7 @@ test('25. Channel Unfollow (/api/channel/unfollow), Channel Mute via newsletterM
         sock.newsletterUnmute = async (jid) => { unmutedChannels.push(jid); return { ok: true }; };
 
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pairRes.json.pairToken } }); cookie = claim.cookie; }
         await new Promise((r) => setTimeout(r, 60));
 
         // 1) Status Viewer asset sanity: modals.js imports iconHtml and chatInfo.js includes Unfollow
@@ -5448,7 +5474,7 @@ test('26) WhatsApp Web Live VoIP Calling (/ws/call, accept/hangup duration, Answ
             body: { phone, password: 'voip-test-pass' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
 
         const sock = mock.sockets.get(phone);
         let registeredHandler = null;
@@ -5456,6 +5482,7 @@ test('26) WhatsApp Web Live VoIP Calling (/ws/call, accept/hangup duration, Answ
         sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Voip Tester' };
         sock.authState.creds.registered = true;
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
         await new Promise((r) => setTimeout(r, 120));
 
         assert.ok(engineInstance, 'VoipEngine initialized on socket open');
@@ -5809,11 +5836,12 @@ test('27. Web Push engine: RFC 8291 aes128gcm round-trip, RFC 8292 VAPID ES256 v
                 body: { phone, password: 'push-test-pass' },
             });
             assert.equal(pair.status, 200);
-            const cookie = pair.cookie;
+            let cookie = ''; // claimed after WhatsApp confirms pairing
             const sock = mock.sockets.get(phone);
             sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Push Tester' };
             sock.authState.creds.registered = true;
             sock.ev.emit('connection.update', { connection: 'open' });
+            { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
             await new Promise((r) => setTimeout(r, 80));
 
             const keyRes = await reqJson(base, '/api/push/vapid-public-key', { cookie });
@@ -5880,12 +5908,13 @@ test('28. Mobile Chat Parity (#2/#3/#4): View-Once send, Disappearing timer API,
             body: { phone, password: 'mobile-test-pass' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
         const sock = mock.sockets.get(phone);
         assert.ok(sock, 'Tenant socket online');
         sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Mobile Tester' };
         sock.authState.creds.registered = true;
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
         await new Promise((r) => setTimeout(r, 80));
 
         const sentPayloads = [];
@@ -5989,7 +6018,7 @@ test('29. Personal Status Add/Delete & Add Channel Status (Text/Photo/Voice/Ques
             body: { phone, password: 'status-add-pass' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
         const sock = mock.sockets.get(phone);
         assert.ok(sock, 'Tenant socket online');
         sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Impeccable' };
@@ -6026,6 +6055,7 @@ test('29. Personal Status Add/Delete & Add Channel Status (Text/Photo/Voice/Ques
         };
 
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
         await new Promise((r) => setTimeout(r, 80));
 
         // 1. Post Personal Text Status (with custom color & font)
@@ -6197,7 +6227,7 @@ test('30. Channel Polls (V3 options + <votes> tallies + live updates + newslette
             body: { phone, password: 'channel-poll-pass' },
         });
         assert.equal(pair.status, 200);
-        const cookie = pair.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
         const sock = mock.sockets.get(phone);
         assert.ok(sock, 'Mock socket ready');
 
@@ -6264,6 +6294,10 @@ test('30. Channel Polls (V3 options + <votes> tallies + live updates + newslette
         };
 
         // 1. Open channel — syncChannelFeed decodes poll V3 + <votes> + <forwards_count> + merges duplicate hearts!
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
+        sock.authState.creds.registered = true;
+        sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pair.json.pairToken } }); cookie = claim.cookie; }
         const res1 = await reqJson(base, `/api/messages?jid=${encodeURIComponent(CHAN_JID)}`, { cookie });
         assert.equal(res1.status, 200);
         const pollMsg = (res1.json.messages || []).find((m) => m.id === 'CH_POLL_1');
@@ -6682,10 +6716,11 @@ test('32. June Web live edited messages (messages.update editedMessage & protoco
             body: { phone, password: 'edit-test-password' },
         });
         assert.equal(pairRes.status, 200);
-        const cookie = pairRes.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
         const sock = mockFactory.sockets.get(phone);
         sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pairRes.json.pairToken } }); cookie = claim.cookie; }
         await new Promise((r) => setTimeout(r, 80));
 
         const hopeJid = '2348011112222@s.whatsapp.net';
@@ -6801,7 +6836,7 @@ test('33. June Web instant persistent avatars (SQLite persistence across restart
             body: { phone, password: 'avatar-test-password' },
         });
         assert.equal(pairRes.status, 200);
-        const cookie1 = pairRes.cookie;
+        let cookie1 = ''; // claimed after WhatsApp confirms pairing
         const sock1 = mockFactory1.sockets.get(phone);
         sock1.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
         sock1.profilePictureUrl = async (jid, type) => {
@@ -6820,6 +6855,7 @@ test('33. June Web instant persistent avatars (SQLite persistence across restart
             throw err;
         };
         sock1.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base1, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pairRes.json.pairToken } }); cookie1 = claim.cookie; }
         await new Promise((r) => setTimeout(r, 60));
 
         // Seed an active chat + an ARCHIVED chat via chats.upsert
@@ -7032,10 +7068,11 @@ test('34. Security headers, auto-dismiss read notifications, live edited-text no
             body: { phone, password: 'notif-test-password' },
         });
         assert.equal(pairRes.status, 200);
-        const cookie = pairRes.cookie;
+        let cookie = ''; // claimed after WhatsApp confirms pairing
         const sock = mockFactory.sockets.get(phone);
         sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
         sock.ev.emit('connection.update', { connection: 'open' });
+        { const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pairRes.json.pairToken } }); cookie = claim.cookie; }
         await new Promise((r) => setTimeout(r, 80));
 
         // Register a Web Push subscription on this session (simulates closed/backgrounded Android Chrome)

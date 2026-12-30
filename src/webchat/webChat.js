@@ -4296,6 +4296,10 @@ function attachChatUI(app, deps) {
 
     /* ── static UI assets (lightweight CSS/JS modules, cacheable) ─────────── */
     if (!deps?.skipStatic && fs.existsSync(PUBLIC_DIR)) {
+        app.use('/webchat-assets', (req, res, next) => {
+            if (/\.(png|ico|svg|webmanifest)$/i.test(req.path) || req.path === '/sw.js' || req.path === '/login.html') return next();
+            return requireAuth(req, res, next);
+        });
         app.get('/webchat-assets/js/:file', (req, res, next) => {
             const file = String(req.params.file || '');
             if (!/^[a-zA-Z0-9._-]+\.js$/.test(file)) return next();

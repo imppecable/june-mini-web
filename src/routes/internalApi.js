@@ -9,7 +9,7 @@ function createInternalRouter({ config, sessionManager, workerAgent, updater }) 
     const json = express.json({ limit: '64kb' });
 
     function requireClusterSecret(req, res, next) {
-        if (!config.clusterSecret) return next();
+        if (!config.clusterSecret) return res.status(403).json({ ok: false, error: 'forbidden' });
         const provided = req.headers['x-cluster-secret'];
         if (typeof provided === 'string' && safeEqual(provided, config.clusterSecret)) {
             return next();

@@ -397,6 +397,12 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
 
             if (connection === 'open') {
                 if (sess.pairTimer) { clearTimeout(sess.pairTimer); sess.pairTimer = null; }
+                // Password is set ONLY now that WhatsApp confirmed pairing.
+                if (sess.pendingPairPassword !== undefined) {
+                    const up = authStore.upsertUser(sess.phone, sess.pendingPairPassword);
+                    sess.generatedPassword = up.generatedPassword;
+                    sess.pendingPairPassword = undefined;
+                }
                 sess.state = 'connected';
                 sess.pairingCode = null;
                 sess.connectedAt = Date.now();
@@ -799,11 +805,9 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
 
         const existing = sessions.get(phone);
         if (existing && existing.state === 'connected') {
-            // Update password if user supplied a new one and return already connected!
-            if (password && String(password).trim().length >= 8) {
-                authStore.upsertUser(phone, password);
-            }
-            return { ok: true, phone, alreadyConnected: true, status: 'connected' };
+            // Already paired: never change the password or grant chat from
+            // a pairing request — the account password login is required.
+            return { ok: true, phone, alreadyConnected: true, requireLogin: true, status: 'connected' };
         }
 
         if (!existing && activeCount() >= config.maxSessions) {
@@ -817,8 +821,6 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             await removeSession(phone, { deleteFiles: true, deleteUser: false });
         }
 
-        const { generatedPassword } = authStore.upsertUser(phone, password);
-
         const sess = {
             phone,
             state: 'pairing',
@@ -827,6 +829,8 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             createdAt: Date.now(),
             connectedAt: null,
             reconnectAttempts: 0,
+            pendingPairPassword: password ? String(password).trim() : null,
+            generatedPassword: null,
             welcomeSent: false,
             destroyed: false,
             sock: null,
@@ -866,7 +870,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                 code,
                 status: 'pairing',
                 expiresInSec: Math.floor(config.pairingTtlMs / 1000),
-                generatedPassword,
+                generatedPassword: null,
             };
         } catch (err) {
             await removeSession(phone, { deleteFiles: true, deleteUser: false });

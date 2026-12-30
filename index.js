@@ -158,6 +158,16 @@ function createApp(overrides = {}) {
     // Global static June Web assets (mounted ONCE for all 100+ tenants!).
     const WORKER_ASSET_VERSION = Date.now().toString(36);
     if (fs.existsSync(WEBCHAT_ASSETS_DIR)) {
+        // Chat shell/JS/CSS require a signed-in password session (or the
+        // hub's trusted proxy headers); icons/manifest/SW/login stay public.
+        app.use('/webchat-assets', (req, res, next) => {
+            if (/\.(png|ico|svg|webmanifest)$/i.test(req.path) || req.path === '/sw.js' || req.path === '/login.html') return next();
+            if (authStore.readUserSession(req)) return next();
+            const hdrPhone = normalizePhone(req.headers['x-tenant-phone']);
+            if (hdrPhone && config.clusterSecret && safeEqual(req.headers['x-cluster-secret'], config.clusterSecret)) return next();
+            if (/\.html$/i.test(req.path)) return res.redirect(config.isWorkerMode && config.coordinatorUrl ? `${config.coordinatorUrl}/login` : '/login');
+            return res.status(401).json({ ok: false, error: 'unauthorized' });
+        });
         app.get('/webchat-assets/js/:file', (req, res, next) => {
             const file = String(req.params.file || '');
             if (!/^[a-zA-Z0-9._-]+\.js$/.test(file)) return next();
@@ -282,7 +292,7 @@ function createApp(overrides = {}) {
     //   2) Direct signed HttpOnly user cookie (Direct Mode after /sso, or Standalone Mode)
     app.use(async (req, res, next) => {
         const isWebChatPath =
-            req.path === '/chat' ||
+            (req.path === '/chat' || req.path === '/chat/') ||
             (req.path.startsWith('/api/') && !req.path.startsWith('/api/hub/') && !req.path.startsWith('/api/admin/'));
         if (!isWebChatPath) return next();
 
@@ -291,7 +301,7 @@ function createApp(overrides = {}) {
         // 1) Check trusted Coordinator proxy headers
         const hdrPhone = normalizePhone(req.headers['x-tenant-phone']);
         if (hdrPhone && isValidPhone(hdrPhone)) {
-            const secretOk = !config.clusterSecret || safeEqual(req.headers['x-cluster-secret'], config.clusterSecret);
+            const secretOk = Boolean(config.clusterSecret) && safeEqual(req.headers['x-cluster-secret'], config.clusterSecret);
             if (secretOk) {
                 tenantPhone = hdrPhone;
             }
@@ -393,7 +403,7 @@ async function startServer(overrides = {}) {
             let tenantPhone = null;
             const hdrPhone = normalizePhone(req.headers['x-tenant-phone']);
             if (hdrPhone && isValidPhone(hdrPhone)) {
-                const secretOk = !ctx.config.clusterSecret || safeEqual(req.headers['x-cluster-secret'], ctx.config.clusterSecret);
+                const secretOk = Boolean(ctx.config.clusterSecret) && safeEqual(req.headers['x-cluster-secret'], ctx.config.clusterSecret);
                 if (secretOk) tenantPhone = hdrPhone;
             }
             if (!tenantPhone) {

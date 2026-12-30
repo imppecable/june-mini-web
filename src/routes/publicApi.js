@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('crypto');
 const express = require('express');
 const { createRateLimiter, getClientIp } = require('../rateLimit');
 const { normalizePhone, isValidPhone } = require('../authStore');
@@ -21,6 +22,21 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
         windowMs: config.loginRateIpWindowMs,
     });
     const loginAccountLimiter = createRateLimiter({ max: 8, windowMs: 15 * 60 * 1000 });
+
+    // Pending pairing claims: a chat cookie is issued only after WhatsApp
+    // confirms pairing AND the requesting browser claims with this token.
+    const pendingPair = new Map();
+    const pairSweep = setInterval(() => {
+        const cutoff = Date.now() - 10 * 60 * 1000;
+        for (const [id, rec] of pendingPair.entries()) if (rec.createdAt < cutoff) pendingPair.delete(id);
+    }, 60 * 1000);
+    pairSweep.unref?.();
+    const hashPairToken = (t) => crypto.createHash('sha256').update(String(t || '')).digest('hex');
+    function newPairClaim(phone) {
+        const pairToken = crypto.randomBytes(24).toString('base64url');
+        pendingPair.set(hashPairToken(pairToken), { phone, claimed: false, createdAt: Date.now() });
+        return pairToken;
+    }
 
     // Public Hub Status (drives live Active Sessions / Online Nodes / Maintenance overlay)
     router.get('/api/hub/status', async (req, res) => {
@@ -79,15 +95,14 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
             // Pick best available node (local or remote cluster worker).
             const existingLocal = !config.coordinatorOnly ? sessionManager.getSession(phone) : null;
             if (existingLocal && existingLocal.state === 'connected') {
-                if (password) authStore.upsertUser(phone, password);
-                authStore.issueUserCookie(req, res, phone);
                 return res.json({
                     ok: true,
                     phone,
                     alreadyConnected: true,
+                    requireLogin: true,
                     status: 'connected',
                     nodeId: config.nodeId,
-                    webUrl: '/chat',
+                    webUrl: '/login',
                 });
             }
 
@@ -101,12 +116,15 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
 
             if (target.local) {
                 const result = await sessionManager.startPairingCode(phone, password || null);
-                // Issue cookie right away so once WhatsApp connects, "Open My June Web" works in 1 tap!
-                authStore.issueUserCookie(req, res, phone);
+                if (result.alreadyConnected) {
+                    return res.json({ ...result, requireLogin: true, nodeId: config.nodeId, webUrl: '/login' });
+                }
                 return res.json({
                     ...result,
+                    pairToken: newPairClaim(phone),
+                    generatedPassword: null,
                     nodeId: config.nodeId,
-                    webUrl: '/chat',
+                    webUrl: '/login',
                 });
             }
 
@@ -135,14 +153,30 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
             }
 
             const sess = sessionManager.getSession(phone);
-            if (!sess) return res.json({ ok: true, phone, status: 'not_found' });
+            if (!sess) return res.json({ ok: true, phone, status: 'not_found', connected: false, webUrl: '/login' });
+            const connected = sess.state === 'connected';
+            const pairToken = String(req.headers['x-pair-token'] || req.query?.pairToken || '');
+            const rec = pairToken ? pendingPair.get(hashPairToken(pairToken)) : null;
+            const claim = rec && rec.phone === phone && Date.now() - rec.createdAt < 10 * 60 * 1000 ? rec : null;
+            const me = authStore.readUserSession(req);
+            let webUrl = '/login';
+            let generatedPassword = null;
+            if (connected && claim) {
+                claim.claimed = true;
+                generatedPassword = sess.generatedPassword || null;
+                authStore.issueUserCookie(req, res, phone);
+                webUrl = '/chat';
+            } else if (connected && me?.phone === phone) {
+                webUrl = '/chat';
+            }
             return res.json({
                 ok: true,
                 phone,
                 status: sess.state,
-                name: sess.displayName || '',
-                connected: sess.state === 'connected',
-                webUrl: '/chat',
+                connected,
+                requireLogin: connected && webUrl === '/login',
+                generatedPassword,
+                webUrl,
             });
         } catch (err) {
             res.status(500).json({ ok: false, error: err?.message || 'Poll failed' });
@@ -235,12 +269,29 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
 
     router.post('/api/hub/accounts/switch', json, (req, res) => {
         const phone = normalizePhone(req.body?.phone || req.body?.number);
+        const password = typeof req.body?.password === 'string' ? req.body.password : '';
         if (!isValidPhone(phone)) {
             return res.status(400).json({ ok: false, error: 'Invalid WhatsApp number.' });
         }
-        const switched = authStore.switchUserAccount(req, res, phone);
+        if (!password) {
+            return res.status(401).json({ ok: false, error: 'Enter the password for this account.', passwordRequired: true });
+        }
+        const ip = getClientIp(req);
+        const ipHit = loginIpLimiter.peek(ip);
+        const acctHit = loginAccountLimiter.peek(phone);
+        const blocked = !ipHit.allowed ? ipHit : (!acctHit.allowed ? acctHit : null);
+        if (blocked) {
+            res.setHeader('Retry-After', String(blocked.retryAfterSec));
+            return res.status(429).json({ ok: false, error: `Too many failed login attempts. Account locked, wait ${blocked.retryAfterSec}s.` });
+        }
+        if (!authStore.verifyUserCredentials(phone, password)) {
+            loginIpLimiter.record(ip); loginAccountLimiter.record(phone);
+            return res.status(401).json({ ok: false, error: 'Invalid WhatsApp number or password.', passwordRequired: true });
+        }
+        loginAccountLimiter.reset(phone);
+        const switched = authStore.switchUserAccount(req, res, phone) || (authStore.issueUserCookie(req, res, phone), { phone });
         if (!switched) {
-            return res.status(401).json({ ok: false, error: 'Account is not signed in on this browser. Sign in with password first.' });
+            return res.status(401).json({ ok: false, error: 'Sign in with password first.', passwordRequired: true });
         }
         return res.json({ ok: true, phone, webUrl: '/chat' });
     });
@@ -256,8 +307,12 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
 
     // ─── Internal Cluster Worker API (used when another Coordinator proxies to this node) ───
     function requireClusterSecret(req, res, next) {
-        if (!config.clusterSecret) return next();
-        if (req.headers['x-cluster-secret'] === config.clusterSecret) return next();
+        // Fail closed: no CLUSTER_SECRET, no trusted cluster caller.
+        if (!config.clusterSecret) return res.status(403).json({ ok: false, error: 'forbidden' });
+        const provided = String(req.headers['x-cluster-secret'] || '');
+        const a = crypto.createHash('sha256').update(provided).digest();
+        const b = crypto.createHash('sha256').update(String(config.clusterSecret)).digest();
+        if (provided && crypto.timingSafeEqual(a, b)) return next();
         return res.status(403).json({ ok: false, error: 'forbidden' });
     }
 
@@ -282,6 +337,7 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
     });
 
     router.destroyLimiters = () => {
+        try { clearInterval(pairSweep); } catch (_) {}
         pairIpLimiter.destroy();
         pairPhoneLimiter.destroy();
         loginIpLimiter.destroy(); loginAccountLimiter.destroy();
