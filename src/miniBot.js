@@ -186,6 +186,7 @@ const COMMAND_CATALOG = [
     { name: 'crop', aliases: ['cropsticker'], category: 'sticker', usage: '{p}crop (reply image/video)', desc: 'Square-crop sticker 512x512' },
     { name: 'toimg', aliases: ['toimage', 'stickertoimg'], category: 'sticker', usage: '{p}toimg (reply sticker)', desc: 'Convert sticker to image' },
     { name: 'setsticker', aliases: ['setpack'], category: 'sticker', usage: '{p}setsticker Pack|Author', desc: 'Set sticker pack & author', ownerOnly: true },
+    { name: 'stickeraudio', aliases: ['as', 'audiosticker', 'soundsticker'], category: 'sticker', usage: '{p}as [Pack|Author] (reply video/image/audio)', desc: 'Sound sticker, audio up to 10s' },
 
     // OWNER-CMD
     {
@@ -731,6 +732,71 @@ async function imageBufferToWebp(buf, { animated = false, crop = false } = {}) {
     throw lastErr || new Error('sticker conversion failed: ffmpeg not found');
 }
 
+
+// ── Audio sticker (.as / .take with sound) ─────────────────────────────
+// junexbaileys@1.5.1 native API: { audioSticker: { sticker, audio, seconds } }
+// with audio <= 10s. There is no { sticker, sound } shape in junexbaileys.
+const MAX_STICKER_SOUND_BYTES = 1000000;
+const MAX_STICKER_SOUND_SECONDS = 10;
+
+async function prepareStickerSound(buf, knownSeconds = 0) {
+    const secs = Number(knownSeconds || 0);
+    const isOggOpus = buf.toString('latin1', 0, 4) === 'OggS' && buf.subarray(0, 512).includes('OpusHead');
+    const isMp4 = buf.toString('latin1', 4, 8) === 'ftyp';
+    if ((isOggOpus || isMp4) && buf.length <= MAX_STICKER_SOUND_BYTES && secs > 0 && secs <= MAX_STICKER_SOUND_SECONDS) {
+        return { data: buf, seconds: Math.max(1, Math.ceil(secs)) };
+    }
+    // 9.5 not 10: -t 10 can yield a 10.01s container WhatsApp rejects.
+    const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-i', 'pipe:0',
+        '-map', '0:a:0', '-vn', '-t', '9.5', '-c:a', 'libopus', '-b:a', '48k', '-ac', '1', '-ar', '48000',
+        '-f', 'ogg', 'pipe:1'];
+    let lastErr = null;
+    for (const bin of ffmpegCandidates()) {
+        try {
+            const data = await runFfmpegWebp(bin, args, buf);
+            if (data.length < 200) throw new Error('audio is empty or too short');
+            cachedFfmpegPath = bin;
+            const measured = secs > 0 ? Math.min(secs, 9.5) : 9.5;
+            return { data, seconds: Math.max(1, Math.min(10, Math.ceil(measured))) };
+        } catch (err) {
+            lastErr = err;
+            if (!['ENOENT', 'EACCES', 'ENOEXEC'].includes(err?.code)) throw err;
+        }
+    }
+    throw lastErr || new Error('audio conversion failed: ffmpeg not found');
+}
+
+// Waveform visual for .as on audio alone.
+async function audioVisualWebp(buf) {
+    const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-i', 'pipe:0',
+        '-filter_complex', '[0:a]showwavespic=s=512x512:colors=0x38bdf8[fg];color=c=black:s=512x512[bg];[bg][fg]overlay=format=auto,format=yuv420p[v]',
+        '-map', '[v]', '-frames:v', '1', '-c:v', 'libwebp', '-lossless', '0', '-q:v', '70', '-f', 'webp', 'pipe:1'];
+    let lastErr = null;
+    for (const bin of ffmpegCandidates()) {
+        try {
+            const out = await runFfmpegWebp(bin, args, buf);
+            cachedFfmpegPath = bin;
+            return out;
+        } catch (err) {
+            lastErr = err;
+            if (!['ENOENT', 'EACCES', 'ENOEXEC'].includes(err?.code)) throw err;
+        }
+    }
+    throw lastErr || new Error('waveform failed: ffmpeg not found');
+}
+
+function stickerHashKey(fileSha256) {
+    if (!fileSha256) return '';
+    try {
+        if (Buffer.isBuffer(fileSha256) || fileSha256 instanceof Uint8Array) {
+            return Buffer.from(fileSha256).toString('hex');
+        }
+        const s = String(fileSha256);
+        // base64 (proto JSON) or hex
+        return /^[0-9a-f]{64}$/i.test(s) ? s.toLowerCase() : Buffer.from(s, 'base64').toString('hex');
+    } catch (_) { return ''; }
+}
+
 // Light WebP EXIF pack/author (no extra deps): insert EXIF chunk, wrap VP8X if needed.
 function addStickerExif(webp, pack, author) {
     try {
@@ -938,6 +1004,125 @@ function createMiniBot({
             const first = recentMsgs.keys().next().value;
             recentMsgs.delete(first);
         }
+    }
+
+
+    // Audio-sticker sound cache by sticker hash: WhatsApp strips the nested
+    // audioMessage from quoted stickers, so .take/.as can only keep the
+    // sound if it was cached when the audiosticker was first seen (like wdp).
+    const audioStickerCache = new Map(); // hash|msgId -> { audioMessage, audioBuffer, seconds, ts }
+    const asSessions = new Map(); // jid:sender -> { webp, pack, author, expires }
+    function trimAudioStickerCache() {
+        while (audioStickerCache.size > 60) {
+            const first = audioStickerCache.keys().next().value;
+            if (first === undefined) break;
+            audioStickerCache.delete(first);
+        }
+    }
+    function cacheAudioStickerEntry(keys, entry) {
+        for (const k of keys.filter(Boolean)) {
+            if (audioStickerCache.has(k)) audioStickerCache.delete(k);
+            audioStickerCache.set(k, entry);
+        }
+        trimAudioStickerCache();
+    }
+    function cacheAudioStickerFromMessage(sock, msg) {
+        try {
+            const inner = unwrapMessage(msg.message);
+            const sticker = inner?.stickerMessage;
+            const audioMessage = sticker?.audioMessage;
+            if (!sticker || !audioMessage) return;
+            const entry = {
+                audioMessage,
+                audioBuffer: null,
+                seconds: Number(audioMessage.seconds || 0),
+                ts: Date.now(),
+            };
+            cacheAudioStickerEntry([stickerHashKey(sticker.fileSha256), String(msg.key?.id || '')], entry);
+            // Cache the sound bytes now; the quoted proto later loses them.
+            const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+            downloadMediaMessage({ key: msg.key, message: { audioMessage } }, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage })
+                .then((buf) => { if (buf && buf.length <= 2 * 1024 * 1024) entry.audioBuffer = buf; })
+                .catch(() => {});
+        } catch (_) {}
+    }
+    async function resolveStickerSound(sock, msg, src, ctx) {
+        const sticker = src?.stickerMessage;
+        const downloadAudio = async (audioMessage) => {
+            const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+            const buf = await downloadMediaMessage(
+                { key: msg.key, message: { audioMessage } }, 'buffer', {},
+                { reuploadRequest: sock.updateMediaMessage });
+            return { buf, seconds: Number(audioMessage.seconds || 0) };
+        };
+        if (sticker?.audioMessage) {
+            try { return await downloadAudio(sticker.audioMessage); } catch (_) {}
+        }
+        const entry = audioStickerCache.get(stickerHashKey(sticker?.fileSha256))
+            || audioStickerCache.get(String(ctx?.stanzaId || ''));
+        if (!entry) return null;
+        if (entry.audioBuffer) return { buf: entry.audioBuffer, seconds: entry.seconds };
+        if (entry.audioMessage) {
+            try {
+                const got = await downloadAudio(entry.audioMessage);
+                entry.audioBuffer = got.buf;
+                return got;
+            } catch (_) { return null; }
+        }
+        return null;
+    }
+    async function sendAudioSticker(sock, jid, webp, audio, seconds, msg) {
+        const secs = Math.max(1, Math.min(10, Math.ceil(Number(seconds || 1))));
+        const cacheSent = (id) => {
+            const crypto = require('crypto');
+            const hash = crypto.createHash('sha256').update(webp).digest('hex');
+            cacheAudioStickerEntry([hash, String(id || '')], {
+                audioMessage: null, audioBuffer: audio, seconds: secs, ts: Date.now(),
+            });
+        };
+        // 1) Native junexbaileys@1.5.1 { audioSticker: { sticker, audio, seconds } }
+        try {
+            const sent = await sock.sendMessage(jid, { audioSticker: { sticker: webp, audio, seconds: secs } }, { quoted: msg });
+            if (!sent?.key?.id) throw new Error('native audioSticker returned no message id');
+            const sentInner = sent.message?.audioStickerMessage?.message || sent.message;
+            if (sent.message && !sentInner?.stickerMessage?.audioMessage) {
+                throw new Error('native audioSticker sent without sound');
+            }
+            cacheSent(sent.key.id);
+            return true;
+        } catch (_) {}
+        // 2) Manual audioStickerMessage relay fallback (proven live on wdp)
+        try {
+            const baileys = require('@whiskeysockets/baileys');
+            const prepareWAMessageMedia = baileys.prepareWAMessageMedia;
+            const generateWAMessageFromContent = baileys.generateWAMessageFromContent;
+            if (typeof prepareWAMessageMedia === 'function'
+                && typeof generateWAMessageFromContent === 'function'
+                && typeof sock.waUploadToServer === 'function'
+                && typeof sock.relayMessage === 'function') {
+                const upload = sock.waUploadToServer;
+                const [preparedSticker, preparedAudio] = await Promise.all([
+                    prepareWAMessageMedia({ sticker: webp }, { upload, jid, logger: sock.logger }),
+                    prepareWAMessageMedia({
+                        audio,
+                        mimetype: audio.toString('latin1', 4, 8) === 'ftyp' ? 'audio/mp4' : 'audio/ogg; codecs=opus',
+                        seconds: secs,
+                        ptt: false,
+                    }, { upload, jid, logger: sock.logger }),
+                ]);
+                const stickerMessage = preparedSticker.stickerMessage;
+                stickerMessage.audioMessage = preparedAudio.audioMessage;
+                const full = generateWAMessageFromContent(
+                    jid, { audioStickerMessage: { message: { stickerMessage } } },
+                    { quoted: msg, userJid: sock.user?.id });
+                await sock.relayMessage(jid, full.message, { messageId: full.key.id });
+                cacheSent(full.key.id);
+                return true;
+            }
+        } catch (_) {}
+        // 3) Never lose the sticker over its sound.
+        await sock.sendMessage(jid, { sticker: webp }, { quoted: msg });
+        return false;
     }
 
     function getSelfDigits(sock) {
@@ -1492,6 +1677,7 @@ function createMiniBot({
         }
 
         rememberMessage(msg);
+        cacheAudioStickerFromMessage(sock, msg);
 
         // Parse text & check whether it is a command before running Auto-VV / Anti-Link
         const rawBody = extractText(msg).trim();
@@ -2603,31 +2789,114 @@ function createMiniBot({
                 return;
             }
 
-            // ── Light sticker cmds: sticker/take/crop/toimg ────────────────
-            if (['sticker','take','crop','toimg'].includes(cmd)) {
+            // ── Light sticker cmds: sticker/take/crop/toimg/stickeraudio ──
+            if (['sticker','take','crop','toimg','stickeraudio'].includes(cmd)) {
                 const inner = unwrapMessage(msg.message);
-                const quoted = getQuotedContext(msg)?.quotedMessage;
-                const src = quoted || inner;
-                const kind = src?.imageMessage ? 'image' : src?.videoMessage ? 'video' : src?.stickerMessage ? 'sticker' : null;
-                if (!kind || (cmd === 'toimg' && kind !== 'sticker')) {
+                const ctx = getQuotedContext(msg);
+                const quoted = ctx?.quotedMessage;
+                const src = unwrapMessage(quoted || inner);
+                const kind = src?.imageMessage ? 'image' : src?.videoMessage ? 'video'
+                    : src?.stickerMessage ? 'sticker' : src?.audioMessage ? 'audio' : null;
+                const node = kind ? src[`${kind}Message`] : null;
+                const [argPack, argAuthor] = String(rawArg || '').split('|').map((x) => x.trim().slice(0, 60));
+                // .take/.as pack = sender display name, author = DB stickerAuthor/botName
+                const pack = argPack || msg.pushName || settings.stickerPack || settings.botName;
+                const author = argAuthor || settings.stickerAuthor || settings.botName;
+                const sessionKey = `${jid}:${sender}`;
+                const downloadSrc = async () => {
+                    const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+                    const buf = await downloadMediaMessage({ key: msg.key, message: src }, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage });
+                    if (buf.length > 16 * 1024 * 1024) throw new Error('Media too large (max 16MB light).');
+                    return buf;
+                };
+
+                if (cmd === 'stickeraudio') {
+                    if (/^cancel$/i.test(String(rawArg || '').trim())) {
+                        asSessions.delete(sessionKey);
+                        await reply('✅ Sound-sticker session cancelled.');
+                        return;
+                    }
+                    const session = asSessions.get(sessionKey);
+                    const active = session && session.expires > Date.now() ? session : null;
+                    if (!active) asSessions.delete(sessionKey);
+                    if (!kind) {
+                        await reply(active
+                            ? `🔊 Sticker ready! Reply to an audio / voice note with ${prefix}as within 60s.\nCancel: ${prefix}as cancel`
+                            : `🔊 *Sound Sticker*\n➤ Reply to a *video* with ${prefix}as — sticker + its sound\n➤ Reply to an *image/sticker* with ${prefix}as, then reply to an *audio* with ${prefix}as\n➤ Reply to an *audio* with ${prefix}as — waveform sticker\n◷ Sound limit: 10 seconds · Pack: ${prefix}as Pack|Author`);
+                        return;
+                    }
+                    react('⏳');
+                    const buf = await downloadSrc();
+                    // Staged image/sticker + this audio/video sound
+                    if (active && (kind === 'audio' || kind === 'video')) {
+                        const sound = await prepareStickerSound(buf, node?.seconds);
+                        const ok = await sendAudioSticker(sock, jid, active.webp, sound.data, sound.seconds, msg);
+                        asSessions.delete(sessionKey);
+                        if (!ok) await reply('⚠️ Sound could not attach, sent plain sticker.');
+                        react('✅');
+                        return;
+                    }
+                    if (kind === 'video') {
+                        const webp = addStickerExif(await imageBufferToWebp(buf, { animated: true }), pack, author);
+                        const sound = await prepareStickerSound(buf, node?.seconds);
+                        const ok = await sendAudioSticker(sock, jid, webp, sound.data, sound.seconds, msg);
+                        if (!ok) await reply('⚠️ Sound could not attach, sent plain sticker.');
+                        react('✅');
+                        return;
+                    }
+                    if (kind === 'audio') {
+                        const webp = addStickerExif(await audioVisualWebp(buf), pack, author);
+                        const sound = await prepareStickerSound(buf, node?.seconds);
+                        const ok = await sendAudioSticker(sock, jid, webp, sound.data, sound.seconds, msg);
+                        if (!ok) await reply('⚠️ Sound could not attach, sent plain sticker.');
+                        react('✅');
+                        return;
+                    }
+                    // image/sticker: keep its own sound if it is an audiosticker
+                    if (kind === 'sticker') {
+                        const own = await resolveStickerSound(sock, msg, src, ctx);
+                        if (own) {
+                            const webp = addStickerExif(buf, pack, author);
+                            const sound = await prepareStickerSound(own.buf, own.seconds);
+                            const ok = await sendAudioSticker(sock, jid, webp, sound.data, sound.seconds, msg);
+                            if (!ok) await reply('⚠️ Sound could not attach, sent plain sticker.');
+                            react('✅');
+                            return;
+                        }
+                    }
+                    const webp = addStickerExif(
+                        kind === 'sticker' ? buf : await imageBufferToWebp(buf, {}), pack, author);
+                    asSessions.set(sessionKey, { webp, pack, author, expires: Date.now() + 60000 });
+                    await reply(`🔊 Sticker staged! Now reply to an audio / voice note with ${prefix}as within 60s.\nCancel: ${prefix}as cancel`);
+                    return;
+                }
+
+                if (!kind || kind === 'audio' || (cmd === 'toimg' && kind !== 'sticker')) {
                     await reply(cmd === 'toimg' ? `❌ Reply to a sticker with ${prefix}toimg.`
                         : `❌ Reply to an image, short video or sticker with ${prefix}${cmd}.`);
                     return;
                 }
                 react('⏳');
-                const { downloadMediaMessage } = require('@whiskeysockets/baileys');
-                const buf = await downloadMediaMessage({ key: msg.key, message: src }, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage });
-                if (buf.length > 16 * 1024 * 1024) { await reply('❌ Media too large (max 16MB light).'); return; }
+                const buf = await downloadSrc();
                 if (cmd === 'toimg') {
                     await sock.sendMessage(jid, { image: buf, caption: toSerifBoldItalic(settings.botName) }, { quoted: msg });
                     return;
                 }
                 let webp = kind === 'sticker' && cmd === 'take' ? buf
                     : await imageBufferToWebp(buf, { animated: kind === 'video', crop: cmd === 'crop' });
-                const [argPack, argAuthor] = String(rawArg || '').split('|').map((x) => x.trim().slice(0, 60));
-                const pack = argPack || settings.stickerPack || msg.pushName || settings.botName;
-                const author = argAuthor || settings.stickerAuthor || settings.botName;
-                webp = addStickerExif(webp, pack, author);
+                const usePack = cmd === 'take' ? pack : (argPack || settings.stickerPack || msg.pushName || settings.botName);
+                webp = addStickerExif(webp, usePack, author);
+                // .take keeps an audiosticker's sound (cached by hash at receipt)
+                if (cmd === 'take' && kind === 'sticker') {
+                    const own = await resolveStickerSound(sock, msg, src, ctx);
+                    if (own) {
+                        const sound = await prepareStickerSound(own.buf, own.seconds);
+                        const ok = await sendAudioSticker(sock, jid, webp, sound.data, sound.seconds, msg);
+                        if (!ok) await reply('⚠️ Sound could not attach, sent plain sticker.');
+                        react('✅');
+                        return;
+                    }
+                }
                 await sock.sendMessage(jid, { sticker: webp }, { quoted: msg });
                 react('✅');
                 return;
