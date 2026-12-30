@@ -796,7 +796,6 @@ button:focus-visible, .btn:focus-visible, a[class*="btn"]:focus-visible {
   <div class="top-actions">
     <a class="pill-link primary" id="openWebBtn" href="/login">June Web Login</a>
     <button class="icon-btn active-snow" id="snowBtn" type="button" title="Toggle snowfall" aria-label="Toggle snowfall">❄</button>
-    <button class="icon-btn" id="themeBtn" type="button" title="Toggle light/dark theme" aria-label="Toggle theme">◐</button>
   </div>
 </div>
 
@@ -932,11 +931,6 @@ const $ = (id) => document.getElementById(id);
 let pollTimer = null;
 
 /* ── Theme & Snowfall Preferences ──────────────────────────────────────── */
-if (localStorage.getItem('june_hub_theme') === 'light') document.body.classList.add('light');
-$('themeBtn').addEventListener('click', () => {
-  document.body.classList.toggle('light');
-  localStorage.setItem('june_hub_theme', document.body.classList.contains('light') ? 'light' : 'dark');
-});
 
 let snowEnabled = localStorage.getItem('june_hub_snow') !== 'off';
 function syncSnowUi() {
@@ -1284,6 +1278,26 @@ main.card,form.card,.wrap{position:relative!important;z-index:2!important;margin
 main.card,form.card{box-sizing:border-box}
 .credit-footer{margin:22px auto 6px!important}
 @media(max-width:640px){body{padding:18px 12px 30px!important}.official-strip{margin-bottom:18px!important}main.card,form.card,.wrap{margin:16px auto 26px!important;border-radius:22px!important}.wrap{padding:16px!important}}
+</style>
+<style id="june-mini-simple">
+/* Simple clean plate: one theme toggle, flat simple colors, no clutter */
+:root,[data-theme="dark"]{--bg:#000000;--card-solid:#0a0a0a;--surface:#111111;--input:#111111;--text:#f5f5f5;--sub:#a3a3a3;--muted:#a3a3a3;--accent:#2563eb;--sky:#60a5fa;--border:#262626;--border-soft:#1f1f1f}
+[data-theme="light"]{--bg:#f5f7fa;--card-solid:#ffffff;--surface:#ffffff;--input:#ffffff;--text:#111827;--sub:#5b6b7f;--muted:#5b6b7f;--accent:#2563eb;--sky:#2563eb;--border:#dbe3ee;--border-soft:#e6edf5}
+html,body{background:var(--bg)!important;color:var(--text)!important}
+body::before,body::after{display:none!important}
+.garland,.season-badge,.season-tag,.feature-pills,.santa-hat,#snowBtn,#snowCanvas{display:none!important}
+.official-strip{background:transparent!important;box-shadow:none!important;border:0!important;color:var(--sub)!important}
+main.card,form.card,.wrap{background:var(--card-solid)!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;box-shadow:0 8px 30px rgba(0,0,0,.18)!important;border:1px solid var(--border)!important;transform:none!important}
+.card,.panel,.kpi,.stat,.step,.topbar,.table-wrap,.login-box{background:var(--surface)!important;box-shadow:none!important;border:1px solid var(--border-soft)!important}
+h1,h2,h3,h4{background:none!important;-webkit-text-fill-color:var(--text)!important;color:var(--text)!important;text-shadow:none!important}
+p,.sub,.muted,.kpi-lbl,.stat-lbl,small{color:var(--sub)!important}
+.logo-ring,.logo-wrap{box-shadow:none!important;background:transparent!important;border-color:var(--border-soft)!important}
+.btn.primary,.primary,button[type="submit"],.submit-btn{background:var(--accent)!important;color:#ffffff!important;border:1px solid var(--accent)!important;box-shadow:none!important}
+button:not(.primary):not([type="submit"]),.btn:not(.primary),.pill-link,.channel-link,.theme-toggle{background:var(--surface)!important;color:var(--text)!important;border:1px solid var(--border)!important;box-shadow:none!important}
+button:hover,.btn:hover,.submit-btn:hover,.pill-link:hover,.channel-link:hover{transform:none!important;filter:none!important}
+input,select,textarea{background:var(--input)!important;color:var(--text)!important;border:1px solid var(--border)!important;box-shadow:none!important}
+a{color:var(--sky)}
+.credit-footer{color:var(--sub)!important;text-shadow:none!important}
 </style>
 </body>
 </html>

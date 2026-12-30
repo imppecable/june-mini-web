@@ -394,9 +394,7 @@ document.addEventListener('keydown', (ev) => {
 /* ── Theme Toggle (Official WhatsApp Dark / Light) ──────────────────────── */
 function syncThemeIcons() {
   const ico = getTheme() === 'dark' ? 'sun' : 'moon';
-  const desk = $('theme-icon');
   const mob = $('mobile-theme-btn');
-  if (desk) desk.innerHTML = iconHtml(ico);
   if (mob) mob.innerHTML = iconHtml(ico);
 }
 
@@ -405,7 +403,6 @@ function toggleTheme() {
   syncThemeIcons();
 }
 
-$('theme-toggle')?.addEventListener('click', toggleTheme);
 $('mobile-theme-btn')?.addEventListener('click', toggleTheme);
 
 /* ── Settings & Logout ──────────────────────────────────────────────────── */
