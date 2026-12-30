@@ -9083,9 +9083,9 @@ html.kb-open .rec-bar {
   }
 }
 
-/* June Mini square buttons: no circle edges, organised layout */
+/* June Mini round buttons: pill corners, organised layout */
 button, .btn, .button, [class*="-btn"], [class*="btn-"], input[type="button"], input[type="submit"], a[class*="btn"] {
-  border-radius: 0 !important;
+  border-radius: 999px !important;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -9107,8 +9107,8 @@ button:focus-visible, .btn:focus-visible, a[class*="btn"]:focus-visible {
 }
 
 
-/* June Mini padded rectangular buttons + light/black polish */
-.btn,.button,.settings-btn,.modal-btn,.dialog-btn,.primary-btn,.secondary-btn,a[class*="btn"]:not(.icon-btn){border-radius:0!important;padding:13px 22px!important;min-height:48px!important;display:inline-flex!important;align-items:center!important;justify-content:center!important;gap:8px!important;box-sizing:border-box!important}
-button[class*="-btn"]:not(.icon-btn):not(.rail-btn):not(.back-btn):not(.chat-item):not(.emoji-btn):not(.sticker-btn){border-radius:0!important;padding:11px 18px!important;min-height:44px}
+/* June Mini padded round buttons + light/black polish */
+.btn,.button,.settings-btn,.modal-btn,.dialog-btn,.primary-btn,.secondary-btn,a[class*="btn"]:not(.icon-btn){border-radius:999px!important;padding:13px 24px!important;min-height:48px!important;display:inline-flex!important;align-items:center!important;justify-content:center!important;gap:8px!important;box-sizing:border-box!important}
+button[class*="-btn"]:not(.icon-btn):not(.rail-btn):not(.back-btn):not(.chat-item):not(.emoji-btn):not(.sticker-btn){border-radius:999px!important;padding:11px 20px!important;min-height:44px}
 [data-theme="light"] .btn,[data-theme="light"] .settings-btn,[data-theme="light"] .secondary-btn{background:#fff!important;color:#075985!important;border:1px solid rgba(37,99,235,.32)!important}
 [data-theme="dark"] .btn,[data-theme="dark"] .settings-btn,[data-theme="dark"] .secondary-btn{background:#0a0a0a!important;color:#e0f2fe!important;border:1px solid rgba(56,189,248,.34)!important}
