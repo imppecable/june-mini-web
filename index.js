@@ -88,29 +88,86 @@ if (
 
 require('dotenv').config();
 
-// Silence noisy libsignal stdout lines (Closing session / prekey bundle / SessionEntry)
-// that otherwise flood multi-session worker logs when 25-100+ users run simultaneously.
+// Silence noisy libsignal lines that otherwise flood multi-session worker logs when
+// 25-100+ users run simultaneously: session-open/close chatter on stdout, and the
+// "Bad MAC" / "No matching sessions found" stack traces that go to STDERR.
+//
+// Bad MAC is not a bug — it is a stale Signal session (typical after a session folder
+// is copied to another box or duplicated) and it is re-requested automatically. The
+// full stack for every occurrence buried pairing codes and real boot errors, so those
+// traces are dropped and replaced with one throttled summary line per minute.
+// LOG_FILTER=off / DEBUG_SIGNAL=1 brings everything back.
 if (!global.__juneMiniLogFilterInstalled && process.env.DEBUG_SIGNAL !== '1') {
-    global.__juneMiniLogFilterInstalled = true;
-    const SIGNAL_NOISE_RE = /^(Closing (?:stale )?open session|Closing session:|Closing session\b|Opening session:|SessionEntry\s*\{|Removing old closed session|Migrating session|Decrypted message with closed session|Failed to decrypt message with any known session)/i;
-    const isSignalNoise = (val) => {
-        const s = (Buffer.isBuffer(val) ? val.toString('utf8') : String(val || '')).trim();
-        return s.length > 0 && SIGNAL_NOISE_RE.test(s);
-    };
-    const origLog = console.log;
-    console.log = function filteredLog(first, ...rest) {
-        if (isSignalNoise(first)) return;
-        return origLog.call(this, first, ...rest);
-    };
-    const origStdoutWrite = process.stdout.write.bind(process.stdout);
-    process.stdout.write = function filteredStdout(chunk, encoding, cb) {
-        if (isSignalNoise(chunk)) {
-            const done = typeof encoding === 'function' ? encoding : cb;
-            if (typeof done === 'function') done();
-            return true;
+    const filterFlag = String(process.env.LOG_FILTER || '').trim().toLowerCase();
+    if (!['off', '0', 'false', 'no'].includes(filterFlag)) {
+        global.__juneMiniLogFilterInstalled = true;
+
+        const SIGNAL_NOISE_RE = /^(Closing (?:stale )?open session|Closing session:|Closing session\b|Opening session:|SessionEntry\s*\{|Removing old closed session|Migrating session|Decrypted message with closed session|Failed to decrypt message with any known session|Session error)/i;
+        const BAD_MAC_RE = /bad mac|no matching sessions found|verifyMAC|doDecryptWhisperMessage|session_cipher|libsignal/i;
+
+        let suppressed = 0;
+        let lastSummaryAt = 0;
+        const noteSuppressed = () => {
+            const now = Date.now();
+            if (!suppressed || now - lastSummaryAt < 60 * 1000) return;
+            lastSummaryAt = now;
+            const n = suppressed;
+            suppressed = 0;
+            try {
+                process.stdout.write(
+                    `[mini] libsignal: ${n} undecryptable trace(s) silenced ` +
+                    `(stale Signal session — harmless; re-pair that chat only if it stops replying). ` +
+                    `LOG_FILTER=off to see them.\n`
+                );
+            } catch (_) {}
+        };
+
+        const asText = (val) => (Buffer.isBuffer(val) ? val.toString('utf8') : String(val || ''));
+        const isSignalNoise = (val) => {
+            const s = asText(val).trim();
+            if (!s) return false;
+            if (SIGNAL_NOISE_RE.test(s)) return true;
+            if (BAD_MAC_RE.test(s) && /\bat\s|error:/i.test(s)) { noteSuppressed(); return true; }
+            return false;
+        };
+        // console.error passes ("Session error:", Error) as several args — match any of them.
+        const isNoiseArgs = (args) => args.some((a) => {
+            if (a && typeof a === 'object' && typeof a.stack === 'string') return isSignalNoise(a.stack);
+            return isSignalNoise(a);
+        });
+
+        const origLog = console.log;
+        console.log = function filteredLog(first, ...rest) {
+            if (isSignalNoise(first)) return;
+            return origLog.call(this, first, ...rest);
+        };
+
+        for (const method of ['error', 'warn']) {
+            const orig = console[method].bind(console);
+            console[method] = function filteredConsole(...args) {
+                if (isNoiseArgs(args)) { suppressed++; noteSuppressed(); return; }
+                return orig(...args);
+            };
         }
-        return origStdoutWrite(chunk, encoding, cb);
-    };
+
+        for (const streamName of ['stdout', 'stderr']) {
+            const stream = process[streamName];
+            const origWrite = stream.write.bind(stream);
+            stream.write = function filteredWrite(chunk, encoding, cb) {
+                if (isSignalNoise(chunk)) {
+                    suppressed++;
+                    noteSuppressed();
+                    const done = typeof encoding === 'function' ? encoding : cb;
+                    if (typeof done === 'function') { try { done(); } catch (_) {} }
+                    return true;
+                }
+                return origWrite(chunk, encoding, cb);
+            };
+        }
+
+        const summaryTimer = setInterval(noteSuppressed, 60 * 1000);
+        summaryTimer.unref?.();
+    }
 }
 
 const fs = require('fs');
