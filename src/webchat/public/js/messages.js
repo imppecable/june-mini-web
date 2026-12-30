@@ -217,20 +217,20 @@ export function initMessages(cbs) {
 
 function bindPinnedBanner() {
   const bar = $('pinned-msg-bar');
-  const unpinBtn = $('pinned-msg-unpin');
   if (!bar) return;
+  const LONG_PRESS_MS = 420;
+
+  const closePinnedMenu = () => {
+    const menu = $('pinned-msg-menu');
+    if (menu) menu.hidden = true;
+  };
+
   const go = () => {
+    closePinnedMenu();
     if (state.pinnedMessage?.msgId) jumpToMessage(state.pinnedMessage.msgId);
   };
-  bar.addEventListener('click', (ev) => {
-    if (unpinBtn && unpinBtn.contains(ev.target)) return;
-    go();
-  });
-  bar.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); go(); }
-  });
-  unpinBtn?.addEventListener('click', async (ev) => {
-    ev.stopPropagation();
+
+  const unpin = async () => {
     const pm = state.pinnedMessage;
     if (!pm?.msgId || !state.currentJid) return;
     try {
@@ -241,6 +241,95 @@ function bindPinnedBanner() {
     } catch (err) {
       toast(err?.message || 'Could not unpin message');
     }
+  };
+
+  // WhatsApp parity: the pinned banner carries no close button. Tap jumps to the
+  // message; touch-and-hold (or right-click) slides a small menu down with
+  // "Unpin" and "Go to message".
+  const openPinnedMenu = () => {
+    const menu = $('pinned-msg-menu');
+    if (!menu) return;
+    menu.innerHTML = '';
+    const item = (label, fn) => {
+      const b = el('button', 'menu-item');
+      b.type = 'button';
+      b.setAttribute('role', 'menuitem');
+      b.textContent = label;
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closePinnedMenu();
+        fn();
+      });
+      menu.appendChild(b);
+    };
+    item('Unpin', () => { unpin(); });
+    item('Go to message', () => { go(); });
+
+    menu.hidden = false;
+    const barRect = bar.getBoundingClientRect();
+    const mw = menu.offsetWidth || 180;
+    const mh = menu.offsetHeight || 80;
+    let left = barRect.right - mw;
+    if (left < 8) left = 8;
+    if (left + mw > window.innerWidth - 8) left = window.innerWidth - mw - 8;
+    let top = barRect.bottom + 6;
+    if (top + mh > window.innerHeight - 8) top = Math.max(8, barRect.top - mh - 6);
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  };
+
+  let pressTimer = null;
+  let longPressed = false;
+  let startX = 0;
+  let startY = 0;
+  const cancelPress = () => {
+    if (pressTimer) clearTimeout(pressTimer);
+    pressTimer = null;
+  };
+
+  bar.addEventListener('pointerdown', (ev) => {
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    longPressed = false;
+    startX = ev.clientX;
+    startY = ev.clientY;
+    cancelPress();
+    pressTimer = setTimeout(() => {
+      longPressed = true;
+      try { navigator.vibrate?.(12); } catch (_) {}
+      openPinnedMenu();
+    }, LONG_PRESS_MS);
+  });
+  bar.addEventListener('pointermove', (ev) => {
+    if (!pressTimer) return;
+    if (Math.abs(ev.clientX - startX) > 8 || Math.abs(ev.clientY - startY) > 8) cancelPress();
+  });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach((t) => bar.addEventListener(t, cancelPress));
+
+  bar.addEventListener('contextmenu', (ev) => {
+    ev.preventDefault();
+    openPinnedMenu();
+  });
+
+  bar.addEventListener('click', (ev) => {
+    if (ev.target.closest('#pinned-msg-menu')) return;
+    if (longPressed) { longPressed = false; return; }
+    go();
+  });
+  bar.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); go(); }
+    if (ev.key === 'ContextMenu') { ev.preventDefault(); openPinnedMenu(); }
+  });
+
+  document.addEventListener('click', (ev) => {
+    const menu = $('pinned-msg-menu');
+    if (!menu || menu.hidden) return;
+    if (menu.contains(ev.target) || bar.contains(ev.target)) return;
+    closePinnedMenu();
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape') return;
+    const menu = $('pinned-msg-menu');
+    if (menu && !menu.hidden) closePinnedMenu();
   });
 }
 

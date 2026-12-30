@@ -788,6 +788,19 @@
   opacity: 1;
 }
 
+/* Small dropdown that slides down from the pinned banner — touch-and-hold or
+   right-click — holding "Unpin" and "Go to message" (WhatsApp parity: the
+   banner itself has no close button any more). */
+.pinned-msg-menu {
+  min-width: 168px;
+  animation: pinnedMenuIn 0.12s ease-out;
+}
+
+@keyframes pinnedMenuIn {
+  from { opacity: 0; transform: translateY(-6px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+
 .join-requests-bar {
   display: flex;
   align-items: center;
