@@ -531,10 +531,16 @@
 }
 
 .messages-wrap > .messages-scroll,
-.messages-wrap > .history-pill,
-.messages-wrap > .scroll-bottom-btn {
+.messages-wrap > .history-pill {
   position: relative;
   z-index: 1;
+}
+
+/* The scroll-to-bottom FAB must stay absolutely positioned (bottom-right, like
+   WhatsApp Web). It was included in the rule above, so `position: relative`
+   overrode it and the button sat in normal flow at the bottom-left. */
+.messages-wrap > .scroll-bottom-btn {
+  z-index: 2;
 }
 
 .messages-scroll {

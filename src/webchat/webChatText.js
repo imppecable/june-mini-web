@@ -294,10 +294,25 @@ function normalizeStubNoticeText(text) {
 }
 
 // Detect View-Once wrapper or viewOnce flag anywhere inside a raw message payload.
+const VO_MEDIA_KEYS = ['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage', 'documentMessage'];
+
 function isViewOnceContent(m) {
     let cur = m;
     for (let i = 0; i < 6 && cur && typeof cur === 'object'; i++) {
-        if (cur.viewOnceMessage || cur.viewOnceMessageV2 || cur.viewOnceMessageV2Extension) return true;
+        // A viewOnceMessage wrapper only means "view once" when it actually wraps
+        // view-once media. Bots abuse the same wrapper to ship interactive menus
+        // (text in footer/body + native-flow buttons), which are ordinary messages
+        // — classifying those made the whole menu render as an "Opened" card.
+        const wrapped =
+            cur.viewOnceMessage?.message ||
+            cur.viewOnceMessageV2?.message ||
+            cur.viewOnceMessageV2Extension?.message;
+        if (wrapped) {
+            const inner = unwrapMessage(wrapped);
+            if (VO_MEDIA_KEYS.some((k) => inner?.[k])) return true;
+            cur = wrapped;
+            continue;
+        }
         if (
             cur.imageMessage?.viewOnce ||
             cur.videoMessage?.viewOnce ||
