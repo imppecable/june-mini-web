@@ -14,6 +14,20 @@ function createRateLimiter({ max, windowMs, maxKeys = 10000 }) {
     }, Math.min(Math.max(windowMs, 30000), 5 * 60 * 1000));
     sweep.unref?.();
 
+    function peek(rawKey) {
+        const key = String(rawKey || 'unknown');
+        const now = Date.now();
+        const active = (hits.get(key) || []).filter((ts) => ts > now - windowMs);
+        if (active.length >= max) {
+            return { allowed: false, remaining: 0, retryAfterSec: Math.max(1, Math.ceil((active[0] + windowMs - now) / 1000)) };
+        }
+        return { allowed: true, remaining: Math.max(0, max - active.length), retryAfterSec: 0 };
+    }
+    function record(rawKey) { return check(rawKey); }
+    function reset(rawKey) {
+        if (rawKey == null) hits.clear();
+        else hits.delete(String(rawKey));
+    }
     function check(rawKey) {
         const key = String(rawKey || 'unknown');
         const now = Date.now();
@@ -33,25 +47,18 @@ function createRateLimiter({ max, windowMs, maxKeys = 10000 }) {
         return { allowed: true, remaining: Math.max(0, max - active.length), retryAfterSec: 0 };
     }
 
-    function reset(rawKey) {
-        if (rawKey == null) hits.clear();
-        else hits.delete(String(rawKey));
-    }
-
     function destroy() {
         try { clearInterval(sweep); } catch (_) {}
         hits.clear();
     }
 
-    return { check, reset, destroy };
+    return { check, peek, record, reset, destroy };
 }
 
 function getClientIp(req) {
-    const xff = req.headers?.['x-forwarded-for'];
-    if (typeof xff === 'string' && xff.trim()) {
-        return xff.split(',')[0].trim();
-    }
-    return req.ip || req.socket?.remoteAddress || 'unknown';
+    // req.ip already honours X-Forwarded-For only when Express trust-proxy is
+    // enabled; never trust the raw header directly (spoofable for lockout evasion).
+    return req?.ip || req?.socket?.remoteAddress || 'unknown';
 }
 
 module.exports = { createRateLimiter, getClientIp };

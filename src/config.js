@@ -39,7 +39,7 @@ function createConfig(overrides = {}) {
     let adminPassword = overrides.adminPassword || process.env.ADMIN_PASSWORD || '';
     let generatedAdminPassword = false;
     if (!adminPassword) {
-        adminPassword = saved.adminPassword || crypto.randomBytes(8).toString('hex');
+        adminPassword = saved.adminPassword || crypto.randomBytes(16).toString('hex');
         if (!saved.adminPassword) {
             saved.adminPassword = adminPassword;
             generatedAdminPassword = true;
@@ -74,8 +74,8 @@ function createConfig(overrides = {}) {
         pairRatePhoneMax: overrides.pairRatePhoneMax ?? numEnv('PAIR_RATE_PHONE_MAX', 3, 1),
         pairRatePhoneWindowMs: (overrides.pairRatePhoneWindowSec ?? numEnv('PAIR_RATE_PHONE_WINDOW_SEC', 600, 10)) * 1000,
 
-        loginRateIpMax: overrides.loginRateIpMax ?? numEnv('LOGIN_RATE_IP_MAX', 15, 1),
-        loginRateIpWindowMs: (overrides.loginRateIpWindowSec ?? numEnv('LOGIN_RATE_IP_WINDOW_SEC', 300, 10)) * 1000,
+        loginRateIpMax: overrides.loginRateIpMax ?? numEnv('LOGIN_RATE_IP_MAX', 10, 1),
+        loginRateIpWindowMs: (overrides.loginRateIpWindowSec ?? numEnv('LOGIN_RATE_IP_WINDOW_SEC', 900, 10)) * 1000,
 
         adminPassword,
         generatedAdminPassword,

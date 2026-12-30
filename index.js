@@ -431,7 +431,7 @@ async function startServer(overrides = {}) {
             console.log(`   • June Web Login:   http://localhost:${port}/login`);
             console.log(`   • Admin Dashboard:  http://localhost:${port}/admin`);
             if (ctx.config.generatedAdminPassword) {
-                console.log(`   • Generated ADMIN_PASSWORD: ${ctx.config.adminPassword}`);
+                console.log('   • ADMIN_PASSWORD not set in env — admin login is locked until you set ADMIN_PASSWORD (value not printed for security).');
             }
         }
         console.log(`   • Capacity:         ${ctx.config.maxSessions} max sessions\n`);

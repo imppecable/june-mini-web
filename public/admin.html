@@ -192,7 +192,7 @@ button:focus-visible, .btn:focus-visible, a[class*="btn"]:focus-visible {
     <h1 style="font-size:1.3rem;margin-bottom:6px">Admin Dashboard</h1>
     <p style="color:var(--sub);font-size:0.86rem">Enter your ADMIN_PASSWORD to manage sessions and nodes.</p>
     <form id="adminLoginForm">
-      <input id="adminPwd" type="password" placeholder="Admin password" required>
+      <input id="adminPwd" type="password" placeholder="Admin password" autocomplete="current-password" maxlength="128" required>
       <button class="btn primary" style="width:100%" type="submit">Unlock Admin</button>
       <div class="err" id="loginErr"></div>
     </form>

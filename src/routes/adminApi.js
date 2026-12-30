@@ -7,7 +7,7 @@ const { normalizePhone } = require('../authStore');
 function createAdminRouter({ config, authStore, sessionManager, cluster, updater }) {
     const router = express.Router();
     const json = express.json({ limit: '64kb' });
-    const adminLoginLimiter = createRateLimiter({ max: 10, windowMs: 5 * 60 * 1000 });
+    const adminLoginLimiter = createRateLimiter({ max: 5, windowMs: 15 * 60 * 1000 });
 
     function requireAdmin(req, res, next) {
         if (authStore.isAdminRequest(req)) return next();
@@ -15,14 +15,18 @@ function createAdminRouter({ config, authStore, sessionManager, cluster, updater
     }
 
     router.post('/api/admin/login', json, (req, res) => {
-        const hit = adminLoginLimiter.check(getClientIp(req));
+        const ip = getClientIp(req);
+        const hit = adminLoginLimiter.peek(ip);
         if (!hit.allowed) {
-            return res.status(429).json({ ok: false, error: `Too many attempts. Retry in ${hit.retryAfterSec}s.` });
+            res.setHeader('Retry-After', String(hit.retryAfterSec));
+            return res.status(429).json({ ok: false, error: `Too many failed attempts. Locked, retry in ${hit.retryAfterSec}s.` });
         }
         const password = typeof req.body?.password === 'string' ? req.body.password : '';
         if (!authStore.verifyAdminPassword(password)) {
+            adminLoginLimiter.record(ip);
             return res.status(401).json({ ok: false, error: 'Wrong admin password.' });
         }
+        adminLoginLimiter.reset(ip);
         authStore.issueAdminCookie(req, res);
         res.json({ ok: true });
     });

@@ -792,7 +792,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         const existing = sessions.get(phone);
         if (existing && existing.state === 'connected') {
             // Update password if user supplied a new one and return already connected!
-            if (password && String(password).trim().length >= 4) {
+            if (password && String(password).trim().length >= 8) {
                 authStore.upsertUser(phone, password);
             }
             return { ok: true, phone, alreadyConnected: true, status: 'connected' };
@@ -886,7 +886,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
 
         const rec = {
             id: qrId,
-            password: password && String(password).trim().length >= 4 ? String(password).trim() : null,
+            password: password && String(password).trim().length >= 8 ? String(password).trim() : null,
             generatedPassword: null,
             status: 'starting',
             qr: null,

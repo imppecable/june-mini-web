@@ -20,6 +20,7 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
         max: config.loginRateIpMax,
         windowMs: config.loginRateIpWindowMs,
     });
+    const loginAccountLimiter = createRateLimiter({ max: 8, windowMs: 15 * 60 * 1000 });
 
     // Public Hub Status (drives live Active Sessions / Online Nodes / Maintenance overlay)
     router.get('/api/hub/status', async (req, res) => {
@@ -62,12 +63,8 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
             }
 
             const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
-            if (password && password.length < 4) {
-                return res.status(400).json({
-                    ok: false,
-                    error: 'WebChat password must be at least 4 characters (or leave blank to auto-generate).',
-                });
-            }
+            const pwdErr = password ? authStore.validatePasswordStrength(password, phone) : null;
+            if (pwdErr) return res.status(400).json({ ok: false, error: pwdErr });
 
             const phoneHit = pairPhoneLimiter.check(phone);
             if (!phoneHit.allowed) {
@@ -171,9 +168,8 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
                 });
             }
             const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
-            if (password && password.length < 4) {
-                return res.status(400).json({ ok: false, error: 'WebChat password must be at least 4 characters.' });
-            }
+            const pwdErr = password ? authStore.validatePasswordStrength(password) : null;
+            if (pwdErr) return res.status(400).json({ ok: false, error: pwdErr });
             const result = await sessionManager.startQrPairing(password || null);
             return res.json({ ...result, nodeId: config.nodeId });
         } catch (err) {
@@ -192,23 +188,25 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
 
     // Multi-User June Web Login (phone + password)
     router.post('/api/hub/login', json, async (req, res) => {
-        const ipHit = loginIpLimiter.check(getClientIp(req));
-        if (!ipHit.allowed) {
-            res.setHeader('Retry-After', String(ipHit.retryAfterSec));
-            return res.status(429).json({
-                ok: false,
-                error: `Too many login attempts. Wait ${ipHit.retryAfterSec}s.`,
-            });
-        }
+        const ip = getClientIp(req);
         const phone = normalizePhone(req.body?.phone || req.body?.number);
         const password = typeof req.body?.password === 'string' ? req.body.password : '';
-        if (!isValidPhone(phone) || !password) {
+        if (!isValidPhone(phone) || !password || password.length > 128) {
             return res.status(400).json({ ok: false, error: 'Enter your WhatsApp number and password.' });
+        }
+        const ipHit = loginIpLimiter.peek(ip);
+        const acctHit = loginAccountLimiter.peek(phone);
+        const blocked = !ipHit.allowed ? ipHit : (!acctHit.allowed ? acctHit : null);
+        if (blocked) {
+            res.setHeader('Retry-After', String(blocked.retryAfterSec));
+            return res.status(429).json({ ok: false, error: `Too many failed login attempts. Account locked, wait ${blocked.retryAfterSec}s.` });
         }
         const user = authStore.verifyUserCredentials(phone, password);
         if (!user) {
+            loginIpLimiter.record(ip); loginAccountLimiter.record(phone);
             return res.status(401).json({ ok: false, error: 'Invalid WhatsApp number or password.' });
         }
+        loginAccountLimiter.reset(phone);
         authStore.issueUserCookie(req, res, phone);
         return res.json({ ok: true, phone, webUrl: '/chat' });
     });
@@ -286,7 +284,7 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
     router.destroyLimiters = () => {
         pairIpLimiter.destroy();
         pairPhoneLimiter.destroy();
-        loginIpLimiter.destroy();
+        loginIpLimiter.destroy(); loginAccountLimiter.destroy();
     };
 
     return router;

@@ -8,7 +8,7 @@ const USER_COOKIE = 'june_mini_session';
 const ACCOUNTS_COOKIE = 'june_mini_accounts';
 const ADMIN_COOKIE = 'june_mini_admin';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-const ADMIN_TTL_MS = 12 * 60 * 60 * 1000;       // 12 hours
+const ADMIN_TTL_MS = 2 * 60 * 60 * 1000;        // 2 hours
 const MAX_SAVED_ACCOUNTS = 5;
 
 function normalizePhone(input) {
@@ -33,27 +33,66 @@ function parseCookies(req) {
     return out;
 }
 
-function hashPassword(password, saltHex) {
-    const salt = saltHex || crypto.randomBytes(16).toString('hex');
-    const derived = crypto.scryptSync(String(password), salt, 32).toString('hex');
-    return { salt, hash: derived };
+function safeEqual(a, b) {
+    // Hash both sides first so timing does not leak the expected length.
+    const ha = crypto.createHash('sha256').update(String(a || '')).digest();
+    const hb = crypto.createHash('sha256').update(String(b || '')).digest();
+    return Boolean(a) && Boolean(b) && crypto.timingSafeEqual(ha, hb);
 }
 
+const MIN_PASSWORD_LENGTH = 8;
+const MAX_PASSWORD_LENGTH = 128;
+const COMMON_PASSWORDS = new Set(['password','password1','12345678','123456789','qwerty123','11111111','00000000','abcdefgh','iloveyou','whatsapp','junemini','admin123','letmein123']);
+function validatePasswordStrength(password, phone = '') {
+    const pwd = String(password || '');
+    if (pwd.length < MIN_PASSWORD_LENGTH) return `Password must be at least ${MIN_PASSWORD_LENGTH} characters (or leave blank to auto-generate).`;
+    if (pwd.length > MAX_PASSWORD_LENGTH) return `Password must be at most ${MAX_PASSWORD_LENGTH} characters.`;
+    const lower = pwd.toLowerCase();
+    if (COMMON_PASSWORDS.has(lower)) return 'That password is too common. Choose a stronger one.';
+    if (/^(.)\1+$/.test(pwd)) return 'Password cannot be one repeated character.';
+    if (phone && pwd === String(phone)) return 'Password cannot be your phone number.';
+    return null;
+}
+
+// scrypt v2: N=32768, r=8, p=1, 64-byte key, 24-byte random salt.
+// Stored as scrypt$N$r$p$<hex>; legacy bare-hex hashes still verify and are
+// transparently upgraded on next successful login (see needsPasswordRehash).
+const SCRYPT = { N: 32768, r: 8, p: 1, keylen: 64, maxmem: 128 * 1024 * 1024 };
+function hashPassword(password, saltHex) {
+    const salt = saltHex || crypto.randomBytes(24).toString('hex');
+    const derived = crypto.scryptSync(String(password).slice(0, MAX_PASSWORD_LENGTH), salt, SCRYPT.keylen, SCRYPT).toString('hex');
+    return { salt, hash: `scrypt$${SCRYPT.N}$${SCRYPT.r}$${SCRYPT.p}$${derived}` };
+}
+function needsPasswordRehash(expectedHash) {
+    return !String(expectedHash || '').startsWith(`scrypt$${SCRYPT.N}$`);
+}
 function verifyPasswordHash(password, salt, expectedHash) {
     if (!password || !salt || !expectedHash) return false;
     try {
-        const actual = Buffer.from(crypto.scryptSync(String(password), salt, 32).toString('hex'), 'utf8');
-        const expected = Buffer.from(String(expectedHash), 'utf8');
-        return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+        const pwd = String(password).slice(0, MAX_PASSWORD_LENGTH);
+        const stored = String(expectedHash);
+        if (stored.startsWith('scrypt$')) {
+            const [, n, r, p, hex] = stored.split('$');
+            const N = Number(n), R = Number(r), P = Number(p);
+            if (![N, R, P].every(Number.isFinite) || N < 16384 || N > 131072 || !hex) return false;
+            const actual = crypto.scryptSync(pwd, salt, hex.length / 2, { N, r: R, p: P, maxmem: 256 * 1024 * 1024 });
+            const expected = Buffer.from(hex, 'hex');
+            return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+        }
+        const actual = crypto.scryptSync(pwd, salt, 32);
+        const expected = Buffer.from(stored, 'hex');
+        return expected.length === actual.length && crypto.timingSafeEqual(actual, expected);
     } catch (_) {
         return false;
     }
 }
-
-function safeEqual(a, b) {
-    const ba = Buffer.from(String(a || ''), 'utf8');
-    const bb = Buffer.from(String(b || ''), 'utf8');
-    return ba.length > 0 && ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+// Fixed dummy hash so unknown-phone logins cost the same scrypt work as real
+// ones (no account-enumeration timing signal).
+const DUMMY_SALT = '0'.repeat(48);
+const DUMMY_HASH = (() => { try { return hashPassword('dummy-password-never-used', DUMMY_SALT).hash; } catch (_) { return ''; } })();
+function verifyDummyPassword(password) {
+    verifyPasswordHash(password || 'x', DUMMY_SALT, DUMMY_HASH);
+    return false;
 }
 
 function createAuthStore(config) {
@@ -120,12 +159,12 @@ function createAuthStore(config) {
         let passwordSalt = existing?.passwordSalt || '';
         let generatedPassword = null;
 
-        if (password && String(password).trim().length >= 4) {
+        if (password && !validatePasswordStrength(String(password).trim(), phone)) {
             const h = hashPassword(String(password).trim());
             passwordHash = h.hash;
             passwordSalt = h.salt;
         } else if (!passwordHash) {
-            generatedPassword = crypto.randomBytes(5).toString('hex');
+            generatedPassword = crypto.randomBytes(9).toString('base64url');
             const h = hashPassword(generatedPassword);
             passwordHash = h.hash;
             passwordSalt = h.salt;
@@ -185,16 +224,21 @@ function createAuthStore(config) {
     function verifyUserCredentials(rawPhone, password) {
         const phone = normalizePhone(rawPhone);
         const rec = users.get(phone);
-        if (!rec) return null;
+        if (!rec) { verifyDummyPassword(password); return null; }
         if (!verifyPasswordHash(password, rec.passwordSalt, rec.passwordHash)) return null;
+        if (needsPasswordRehash(rec.passwordHash)) {
+            const h = hashPassword(String(password));
+            rec.passwordHash = h.hash; rec.passwordSalt = h.salt;
+        }
         rec.lastLoginAt = Date.now();
         persist();
         return rec;
     }
 
-    function cookieFlags(req) {
-        const isHttps = req?.secure || req?.headers?.['x-forwarded-proto'] === 'https';
-        return `HttpOnly; SameSite=Lax; Path=/${isHttps ? '; Secure' : ''}`;
+    function cookieFlags(req, sameSite = 'Lax') {
+        const proto = String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim();
+        const isHttps = Boolean(req?.secure) || proto === 'https';
+        return `HttpOnly; SameSite=${sameSite}; Path=/${isHttps ? '; Secure' : ''}`;
     }
 
     function parseUserToken(raw) {
@@ -308,7 +352,7 @@ function createAuthStore(config) {
         adminTokens.set(tid, Date.now() + ADMIN_TTL_MS);
         if (adminTokens.size > 200) adminTokens.delete(adminTokens.keys().next().value);
         const signed = signValue(`admin:${tid}`);
-        res.append('Set-Cookie', `${ADMIN_COOKIE}=${encodeURIComponent(signed)}; ${cookieFlags(req)}; Max-Age=${Math.floor(ADMIN_TTL_MS / 1000)}`);
+        res.append('Set-Cookie', `${ADMIN_COOKIE}=${encodeURIComponent(signed)}; ${cookieFlags(req, 'Strict')}; Max-Age=${Math.floor(ADMIN_TTL_MS / 1000)}`);
         return signed;
     }
 
@@ -332,7 +376,7 @@ function createAuthStore(config) {
         const raw = parseCookies(req)[ADMIN_COOKIE];
         const payload = verifySignedValue(raw);
         if (payload && payload.startsWith('admin:')) adminTokens.delete(payload.slice(6));
-        res.append('Set-Cookie', `${ADMIN_COOKIE}=; ${cookieFlags(req)}; Max-Age=0`);
+        res.append('Set-Cookie', `${ADMIN_COOKIE}=; ${cookieFlags(req, 'Strict')}; Max-Age=0`);
     }
 
     function destroy() {
@@ -360,6 +404,7 @@ function createAuthStore(config) {
         removeUserAccount,
         revokeUserCookie,
         verifyAdminPassword,
+        validatePasswordStrength,
         issueAdminCookie,
         isAdminRequest,
         revokeAdminCookie,
@@ -367,4 +412,4 @@ function createAuthStore(config) {
     };
 }
 
-module.exports = { createAuthStore, normalizePhone, isValidPhone, parseCookies };
+module.exports = { createAuthStore, normalizePhone, isValidPhone, parseCookies, validatePasswordStrength, hashPassword, verifyPasswordHash };
