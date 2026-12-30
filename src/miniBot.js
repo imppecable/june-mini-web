@@ -6,7 +6,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { unwrapMessage, messageText, digits } = require('./webchat/webChatText');
 const { handleAppStateCommand } = require('./miniBotAppState');
-const { resolvePlayAudio, safePlayTitle, fetchProfilePicture } = require('./miniBotMedia');
+const { resolvePlayAudio, resolveJunexMedia, resolveLyrics, safePlayTitle, fetchProfilePicture } = require('./miniBotMedia');
 const { readAbout, writeAbout, parseDuration, humanDuration, MAX_LEN: ABOUT_MAX_LEN, DEFAULT_DURATION_SEC } = require('./miniBotAbout');
 
 const MENU_BANNER_PATH = path.join(__dirname, 'assets', 'menu-banner.jpg');
@@ -158,13 +158,20 @@ const COMMAND_CATALOG = [
         usage: '{p}vv (reply to view-once)',
         desc: 'Reveal a view-once photo, video or audio',
     },
-    {
-        name: 'sticker',
-        aliases: ['s'],
-        category: 'media',
-        usage: '{p}sticker (reply to image)',
-        desc: 'Convert an image to a WhatsApp sticker',
-    },
+    { name: 'video', aliases: ['ytmp4', 'ytv', 'mp4'], category: 'media', usage: '{p}video <YouTube URL>', desc: 'Download YouTube video (Junex)' },
+    { name: 'tiktok', aliases: ['tt', 'ttdl'], category: 'media', usage: '{p}tiktok <link>', desc: 'Download TikTok video (Junex)' },
+    { name: 'tiktokaudio', aliases: ['ttaudio', 'ttmp3'], category: 'media', usage: '{p}tiktokaudio <link>', desc: 'Download TikTok audio (Junex)' },
+    { name: 'instagram', aliases: ['ig', 'igdl'], category: 'media', usage: '{p}instagram <link>', desc: 'Download Instagram media 360p (Junex)' },
+    { name: 'facebook', aliases: ['fb', 'fbdl'], category: 'media', usage: '{p}facebook <link>', desc: 'Download Facebook video (Junex)' },
+    { name: 'twitter', aliases: ['x', 'tw', 'xdl'], category: 'media', usage: '{p}twitter <link>', desc: 'Download X/Twitter media (Junex)' },
+    { name: 'lyrics', aliases: ['lyric'], category: 'media', usage: '{p}lyrics <song title>', desc: 'Get song lyrics by title (Junex)' },
+
+    // STICKER-CMD (light)
+    { name: 'sticker', aliases: ['s', 'stiker'], category: 'sticker', usage: '{p}sticker (reply image/video)', desc: 'Image or short video to sticker' },
+    { name: 'take', aliases: ['steal', 'takes'], category: 'sticker', usage: '{p}take [Pack|Author] (reply sticker)', desc: 'Retake sticker with your pack name' },
+    { name: 'crop', aliases: ['cropsticker'], category: 'sticker', usage: '{p}crop (reply image/video)', desc: 'Square-crop sticker 512x512' },
+    { name: 'toimg', aliases: ['toimage', 'stickertoimg'], category: 'sticker', usage: '{p}toimg (reply sticker)', desc: 'Convert sticker to image' },
+    { name: 'setsticker', aliases: ['setpack'], category: 'sticker', usage: '{p}setsticker Pack|Author', desc: 'Set sticker pack & author', ownerOnly: true },
 
     // OWNER-CMD
     {
@@ -287,6 +294,14 @@ const COMMAND_CATALOG = [
         desc: 'Manage anti-call auto-reply messages',
         ownerOnly: true,
     },
+
+    { name: 'setbotname', aliases: ['botname', 'setname'], category: 'owner', usage: '{p}setbotname <name>', desc: 'Set bot name (menu + CONNECTED card)', ownerOnly: true },
+    { name: 'settings', aliases: ['botsettings', 'mysettings'], category: 'owner', usage: '{p}settings', desc: 'Show your bot settings', ownerOnly: true },
+    { name: 'block', aliases: ['blockuser'], category: 'owner', usage: '{p}block @user|reply|number', desc: 'Block a user', ownerOnly: true },
+    { name: 'unblock', aliases: ['unblockuser'], category: 'owner', usage: '{p}unblock @user|reply|number', desc: 'Unblock a user', ownerOnly: true },
+    { name: 'delete', aliases: ['del', 'dlt'], category: 'owner', usage: '{p}delete (reply to bot message)', desc: 'Delete a bot message for everyone', ownerOnly: true },
+    { name: 'react', aliases: ['reaction'], category: 'owner', usage: '{p}react <emoji> (reply)', desc: 'React to a message', ownerOnly: true },
+    { name: 'leave', aliases: ['leavegroup', 'exitgroup'], category: 'owner', usage: '{p}leave', desc: 'Leave this group', ownerOnly: true, groupOnly: true },
 
     // APP-STATE-CMD (all 14 June-X Ultra app-state commands)
     {
@@ -453,6 +468,7 @@ const COMMAND_CATALOG = [
 const CATEGORY_ORDER = [
     { key: 'general', menuLabel: 'GENERAL-CMD', title: 'General' },
     { key: 'media', menuLabel: 'MEDIA-CMD', title: 'Media' },
+    { key: 'sticker', menuLabel: 'STICKER-CMD', title: 'Sticker' },
     { key: 'owner', menuLabel: 'OWNER-CMD', title: 'Owner' },
     { key: 'appstate', menuLabel: 'APP-STATE-CMD', title: 'App-State' },
     { key: 'group', menuLabel: 'GROUP-CMD', title: 'Group' },
@@ -590,16 +606,19 @@ function getFfmpegPath() {
     return cachedFfmpegPath;
 }
 
-function imageBufferToWebp(buf) {
+function imageBufferToWebp(buf, { animated = false, crop = false } = {}) {
     return new Promise((resolve, reject) => {
-        const ff = spawn(getFfmpegPath(), [
-            '-y', '-i', 'pipe:0',
-            '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
-            '-c:v', 'libwebp', '-lossless', '0', '-q:v', '75', '-f', 'webp', 'pipe:1',
-        ], { stdio: ['pipe', 'pipe', 'pipe'] });
+        const vf = crop
+            ? 'crop=min(iw\,ih):min(iw\,ih),scale=512:512'
+            : 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
+        const args = ['-y', '-i', 'pipe:0'];
+        if (animated) args.push('-t', '6', '-vf', `fps=10,${vf}`, '-loop', '0', '-an');
+        else args.push('-frames:v', '1', '-vf', vf);
+        args.push('-c:v', 'libwebp', '-lossless', '0', '-q:v', '70', '-f', 'webp', 'pipe:1');
+        const ff = spawn(getFfmpegPath(), args, { stdio: ['pipe', 'pipe', 'pipe'] });
         const chunks = [];
         let stderr = '';
-        const timer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch (_) {} reject(new Error('ffmpeg timeout')); }, 15000);
+        const timer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch (_) {} reject(new Error('ffmpeg timeout')); }, 30000);
         ff.stdout.on('data', (c) => chunks.push(c));
         ff.stderr.on('data', (c) => { if (stderr.length < 600) stderr += c.toString(); });
         ff.on('error', (err) => { clearTimeout(timer); reject(err); });
@@ -610,6 +629,53 @@ function imageBufferToWebp(buf) {
         });
         ff.stdin.end(buf);
     });
+}
+
+// Light WebP EXIF pack/author (no extra deps): insert EXIF chunk, wrap VP8X if needed.
+function addStickerExif(webp, pack, author) {
+    try {
+        if (!Buffer.isBuffer(webp) || webp.toString('ascii', 0, 4) !== 'RIFF') return webp;
+        const json = Buffer.from(JSON.stringify({
+            'sticker-pack-id': 'junex-mini-' + String(pack || 'mini').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40),
+            'sticker-pack-name': String(pack || 'June Mini').slice(0, 60),
+            'sticker-pack-publisher': String(author || 'June Mini').slice(0, 60),
+            emojis: ['🙂'],
+        }), 'utf8');
+        const header = Buffer.from([0x49,0x49,0x2a,0x00,0x08,0x00,0x00,0x00,0x01,0x00,0x41,0x57,0x07,0x00,0x00,0x00,0x00,0x00,0x16,0x00,0x00,0x00]);
+        header.writeUIntLE(json.length, 14, 4);
+        const exifBody = Buffer.concat([header, json]);
+        const chunk = (type, body) => {
+            const h = Buffer.alloc(8); h.write(type, 0, 'ascii'); h.writeUInt32LE(body.length, 4);
+            return Buffer.concat([h, body, body.length % 2 ? Buffer.from([0]) : Buffer.alloc(0)]);
+        };
+        // Parse existing chunks
+        const chunks = []; let off = 12; let width = 512, height = 512, hasAlpha = false, hasAnim = false;
+        while (off + 8 <= webp.length) {
+            const type = webp.toString('ascii', off, off + 4);
+            const len = webp.readUInt32LE(off + 4);
+            const body = webp.subarray(off + 8, off + 8 + len);
+            if (type === 'VP8X' && body.length >= 10) {
+                hasAlpha = Boolean(body[0] & 0x10); hasAnim = Boolean(body[0] & 0x02);
+                width = body.readUIntLE(4, 3) + 1; height = body.readUIntLE(7, 3) + 1;
+                chunks.push({ type, body: Buffer.from(body) });
+            } else if (type !== 'EXIF') chunks.push({ type, body });
+            if (type === 'VP8L' && body.length >= 5) {
+                const b = body.readUInt32LE(1); width = (b & 0x3fff) + 1; height = ((b >> 14) & 0x3fff) + 1; hasAlpha = true;
+            }
+            off += 8 + len + (len % 2);
+        }
+        let vp8x = chunks.find((c) => c.type === 'VP8X');
+        if (!vp8x) {
+            const body = Buffer.alloc(10);
+            body[0] = (hasAlpha ? 0x10 : 0) | 0x08;
+            body.writeUIntLE(Math.max(0, width - 1), 4, 3);
+            body.writeUIntLE(Math.max(0, height - 1), 7, 3);
+            vp8x = { type: 'VP8X', body }; chunks.unshift(vp8x);
+        } else vp8x.body[0] |= 0x08;
+        const payload = Buffer.concat([Buffer.from('WEBP'), ...chunks.map((c) => chunk(c.type, c.body)), chunk('EXIF', exifBody)]);
+        const riff = Buffer.alloc(8); riff.write('RIFF', 0, 'ascii'); riff.writeUInt32LE(payload.length, 4);
+        return Buffer.concat([riff, payload]);
+    } catch (_) { return webp; }
 }
 
 // Per-user lightweight Mini-Bot (June-X Ultra command styles + Bold Italic Serif).
@@ -673,6 +739,9 @@ function createMiniBot({
             autoVv: Boolean(s.autoVv),
             autoVvMode,
             antiLinkGroups: s.antiLinkGroups || {},
+            botName: typeof s.botName === 'string' && s.botName ? s.botName : (config.brandName || 'June Mini'),
+            stickerPack: typeof s.stickerPack === 'string' ? s.stickerPack : '',
+            stickerAuthor: typeof s.stickerAuthor === 'string' ? s.stickerAuthor : '',
         };
     }
 
@@ -1579,6 +1648,89 @@ function createMiniBot({
                 return;
             }
 
+
+            // ── Light Junex media: video/tiktok/ig/fb/twitter/lyrics ───────
+            if (['video','tiktok','tiktokaudio','instagram','facebook','twitter','lyrics'].includes(cmd)) {
+                const input = String(rawArg || '').trim();
+                if (!input) { await reply(`❌ Usage: ${prefix}${cmd} ${cmd === 'lyrics' ? '<song title>' : '<link>'}`); return; }
+                react('⏳');
+                try {
+                    if (cmd === 'lyrics') {
+                        const r = await resolveLyrics(input, { fetchImpl });
+                        await reply(`🎵 *${r.title}*${r.artist ? ` — ${r.artist}` : ''}\n\n${r.lyrics}`);
+                        return;
+                    }
+                    if (!/^https?:\/\//i.test(input)) { await reply('❌ Send a valid link.'); return; }
+                    const kind = cmd === 'video' ? 'video' : cmd;
+                    const r = await resolveJunexMedia(kind, input, { fetchImpl });
+                    const cap = toSerifBoldItalic((r.caption || r.title || settings.botName).slice(0, 900));
+                    for (let i = 0; i < r.media.length; i++) {
+                        const m = r.media[i];
+                        const payload = m.type === 'image' ? { image: { url: m.url } }
+                            : m.type === 'audio' ? { audio: { url: m.url }, mimetype: 'audio/mpeg', ptt: false }
+                            : { video: { url: m.url }, mimetype: 'video/mp4' };
+                        if (i === 0 && m.type !== 'audio') payload.caption = cap;
+                        await sock.sendMessage(jid, payload, { quoted: msg });
+                    }
+                    react('✅');
+                } catch (err) { react('❌'); await reply(err?.userText || '❌ Download failed. Check link / try again.'); }
+                return;
+            }
+
+            // ── Important owner commands (per-user owner = paired number) ──
+            if (['setbotname','settings','block','unblock','delete','react','leave','setsticker'].includes(cmd)) {
+                if (!isOwner) { await reply('❌ Owner only.'); return; }
+                if (cmd === 'setbotname') {
+                    const name = String(rawArg || '').trim().slice(0, 40);
+                    if (!name) { await reply(`🤖 Bot name: *${settings.botName}*\nUsage: ${prefix}setbotname <name>`); return; }
+                    setSettings({ botName: name }); await reply(`✅ Bot name set: *${name}*`); return;
+                }
+                if (cmd === 'setsticker') {
+                    const [pack, author] = String(rawArg || '').split('|').map((x) => x.trim().slice(0, 60));
+                    if (!pack) { await reply(`🏷️ Pack: *${settings.stickerPack || settings.botName}* | Author: *${settings.stickerAuthor || settings.botName}*\nUsage: ${prefix}setsticker Pack|Author`); return; }
+                    setSettings({ stickerPack: pack, stickerAuthor: author || settings.botName });
+                    await reply(`✅ Sticker pack: *${pack}* | Author: *${author || settings.botName}*`); return;
+                }
+                if (cmd === 'settings') {
+                    await reply([
+                        `⚙️ *${settings.botName} Settings*`,
+                        `┃ Prefix: [ ${prefix || 'none'} ]`, `┃ Mode: ${settings.mode}`,
+                        `┃ Owner: @${phone}`, `┃ Platform: ${detectPlatform()}`,
+                        `┃ Sticker: ${settings.stickerPack || settings.botName} | ${settings.stickerAuthor || settings.botName}`,
+                        `┃ Antidelete: ${settings.antiDeleteMode} · Antiedit: ${settings.antiEditMode}`,
+                        `┃ Anticall: ${settings.antiCall ? settings.antiCallAction : 'off'} · Autoread: ${settings.autoReadMode}`,
+                        `┃ Uptime: ${fmtUptime(Date.now() - (getConnectedAt() || Date.now()))}`,
+                    ].join('\n'), { mentions: [`${phone}@s.whatsapp.net`] });
+                    return;
+                }
+                if (cmd === 'leave') {
+                    if (!isGroup) { await reply('❌ Groups only.'); return; }
+                    await reply('👋 Leaving group bro.'); await sock.groupLeave(jid); return;
+                }
+                if (cmd === 'react') {
+                    const ctx = getQuotedContext(msg);
+                    const emoji = extractEmojis(rawArg)[0];
+                    if (!ctx?.stanzaId || !emoji) { await reply(`❌ Reply to a message: ${prefix}react ❤️`); return; }
+                    await sock.sendMessage(jid, { react: { text: emoji, key: { remoteJid: jid, id: ctx.stanzaId, participant: ctx.participant, fromMe: digits(ctx.participant || '') === phone } } });
+                    return;
+                }
+                if (cmd === 'delete') {
+                    const ctx = getQuotedContext(msg);
+                    if (!ctx?.stanzaId) { await reply(`❌ Reply to a bot message: ${prefix}delete`); return; }
+                    await sock.sendMessage(jid, { delete: { remoteJid: jid, id: ctx.stanzaId, participant: ctx.participant, fromMe: true } });
+                    return;
+                }
+                // block / unblock
+                const ctx = getQuotedContext(msg);
+                let target = ctx?.mentionedJid?.[0] || ctx?.participant || null;
+                if (!target && args[0]) { const n = digits(args[0]); if (n.length >= 6) target = `${n}@s.whatsapp.net`; }
+                if (!target && !isGroup) target = jid;
+                if (!target || digits(target) === phone) { await reply(`❌ Usage: ${prefix}${cmd} @user | reply | number`); return; }
+                await sock.updateBlockStatus(target, cmd === 'block' ? 'block' : 'unblock');
+                await reply(`${cmd === 'block' ? '🚫 Blocked' : '✅ Unblocked'} @${digits(target)}`, { mentions: [target] });
+                return;
+            }
+
             // ── .menu (June-X Ultra header + banner + readmore + category boxes)
             if (cmd === 'menu') {
                 const msgTsMs = msg.messageTimestamp ? Number(msg.messageTimestamp) * 1000 : Date.now();
@@ -1589,7 +1741,7 @@ function createMiniBot({
                 const botMem = process.memoryUsage().rss;
                 const sysUsed = totalMem - os.freemem();
 
-                let out = `┏━━❐◈  ${config.brandName} ◈\n`;
+                let out = `┏━━❐◈  ${settings.botName} ◈\n`;
                 out += `┃ *Prefix:* [ ${prefix || 'none'} ]\n`;
                 out += `┃ *Owner:* ${ownerName}\n`;
                 out += `┃ *Mode:* ${settings.mode}\n`;
@@ -2166,28 +2318,33 @@ function createMiniBot({
                 return;
             }
 
-            // ── .sticker ─────────────────────────────────────────────────────
-            if (cmd === 'sticker') {
+            // ── Light sticker cmds: sticker/take/crop/toimg ────────────────
+            if (['sticker','take','crop','toimg'].includes(cmd)) {
                 const inner = unwrapMessage(msg.message);
                 const quoted = getQuotedContext(msg)?.quotedMessage;
-                const targetImg = inner?.imageMessage
-                    ? { key: msg.key, message: inner }
-                    : quoted?.imageMessage
-                        ? { key: msg.key, message: quoted }
-                        : null;
-                if (!targetImg) {
-                    await reply(`❌ Reply to an image (or caption an image) with ${prefix}sticker.`);
+                const src = quoted || inner;
+                const kind = src?.imageMessage ? 'image' : src?.videoMessage ? 'video' : src?.stickerMessage ? 'sticker' : null;
+                if (!kind || (cmd === 'toimg' && kind !== 'sticker')) {
+                    await reply(cmd === 'toimg' ? `❌ Reply to a sticker with ${prefix}toimg.`
+                        : `❌ Reply to an image, short video or sticker with ${prefix}${cmd}.`);
                     return;
                 }
+                react('⏳');
                 const { downloadMediaMessage } = require('@whiskeysockets/baileys');
-                const buf = await downloadMediaMessage(
-                    targetImg,
-                    'buffer',
-                    {},
-                    { reuploadRequest: sock.updateMediaMessage }
-                );
-                const webp = await imageBufferToWebp(buf);
+                const buf = await downloadMediaMessage({ key: msg.key, message: src }, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage });
+                if (buf.length > 16 * 1024 * 1024) { await reply('❌ Media too large (max 16MB light).'); return; }
+                if (cmd === 'toimg') {
+                    await sock.sendMessage(jid, { image: buf, caption: toSerifBoldItalic(settings.botName) }, { quoted: msg });
+                    return;
+                }
+                let webp = kind === 'sticker' && cmd === 'take' ? buf
+                    : await imageBufferToWebp(buf, { animated: kind === 'video', crop: cmd === 'crop' });
+                const [argPack, argAuthor] = String(rawArg || '').split('|').map((x) => x.trim().slice(0, 60));
+                const pack = argPack || settings.stickerPack || msg.pushName || settings.botName;
+                const author = argAuthor || settings.stickerAuthor || settings.botName;
+                webp = addStickerExif(webp, pack, author);
                 await sock.sendMessage(jid, { sticker: webp }, { quoted: msg });
+                react('✅');
                 return;
             }
 
@@ -2325,4 +2482,5 @@ module.exports = {
     fromSerifBoldItalic,
     COMMAND_CATALOG,
     ANTICALL_PRESETS,
+    addStickerExif,
 };

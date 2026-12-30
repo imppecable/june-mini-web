@@ -335,11 +335,59 @@ async function fetchProfilePicture(sock, targetJid, { groupMeta = null, jidMap =
     return null;
 }
 
+// ── Light Junex media (Mini): one API call, URL payloads, no RAM download ──
+const JUNEX_PATHS = {
+    video: '/download/mp4', tiktok: '/api/download/tiktok',
+    tiktokAudio: '/api/download/tiktok/audio', instagram: '/api/download/instagram',
+    facebook: '/api/download/facebook', twitter: '/api/download/twitter',
+};
+function junexBaseUrl() {
+    return isHttpUrl(process.env.JUNEX_API_BASE)
+        ? String(process.env.JUNEX_API_BASE).trim().replace(/\/+$/, '') : JUNEX_DEFAULT_BASE;
+}
+function absJunex(v) {
+    if (isHttpUrl(v)) return String(v).trim();
+    if (typeof v === 'string' && v.startsWith('/')) return junexBaseUrl() + v;
+    return null;
+}
+async function junexGet(pathname, params, fetchImpl) {
+    const key = String(process.env.JUNEX_API_KEY || process.env.JUNEX_APIS_KEY || '').trim();
+    if (!key) { const e = new Error('JUNEX_API_KEY not set'); e.userText = '❌ Junex API key not set on this node (JUNEX_API_KEY).'; throw e; }
+    const qs = new URLSearchParams(params).toString();
+    return fetchJson(`${junexBaseUrl()}${pathname}?${qs}`, {
+        headers: { Authorization: `Bearer ${key}` }, timeoutMs: 45000, fetchImpl,
+    });
+}
+async function resolveJunexMedia(kind, input, { fetchImpl = globalThis.fetch } = {}) {
+    const pathName = JUNEX_PATHS[kind];
+    if (!pathName) throw new Error('unknown media kind');
+    const params = { url: String(input).trim() };
+    if (kind === 'instagram') params.quality = '360';
+    if (kind === 'tiktok') params.quality = '360';
+    const data = await junexGet(pathName, params, fetchImpl);
+    const root = data?.result || data?.data || data || {};
+    const media = [];
+    const push = (url, type) => { const u = absJunex(url); if (u && !media.some((m) => m.url === u)) media.push({ url: u, type: type || (/\.(jpe?g|png|webp)([?#]|$)/i.test(u) ? 'image' : /\.(mp3|m4a)([?#]|$)/i.test(u) ? 'audio' : 'video') }); };
+    if (Array.isArray(root.media)) for (const m of root.media.slice(0, 5)) push(m?.downloadUrl || m?.url, m?.type);
+    push(root.downloadUrl || root.download_url || root.url || data?.downloadUrl, kind === 'tiktokAudio' ? 'audio' : undefined);
+    if (!media.length) throw new Error('Junex returned no media');
+    return { media, title: String(root.title || root.caption || '').slice(0, 300), caption: String(root.caption || '').slice(0, 800) };
+}
+async function resolveLyrics(query, { fetchImpl = globalThis.fetch } = {}) {
+    const data = await junexGet('/api/download/lyrics', { q: String(query).trim() }, fetchImpl);
+    const root = data?.result || data?.data || data || {};
+    const lyrics = String(root.lyrics || root.text || '').trim();
+    if (!lyrics) throw new Error('lyrics not found');
+    return { title: String(root.title || query), artist: String(root.artist || ''), lyrics: lyrics.slice(0, 3500) };
+}
+
 module.exports = {
     extractYouTubeId,
     safePlayTitle,
     searchYouTubeFirst,
     resolvePlayAudio,
+    resolveJunexMedia,
+    resolveLyrics,
     fetchProfilePicture,
     fetchBinary,
 };

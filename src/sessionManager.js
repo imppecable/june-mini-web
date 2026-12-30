@@ -555,15 +555,35 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                         const selfJid = rawSelf.includes('@') ? rawSelf : `${sess.phone}@s.whatsapp.net`;
                         const base = config.publicUrl || config.coordinatorUrl || '';
                         const loginUrl = base ? `${base}/login` : '/login';
-                        const prefix = authStore.getUser(sess.phone)?.botSettings?.prefix || config.botPrefix || '.';
-                        sock.sendMessage(selfJid, {
-                            text:
-                                `✅ *Connected to ${config.brandName}!*\n\n` +
-                                `• *June Web:* ${loginUrl}\n` +
-                                `• *Login Number:* ${sess.phone}\n` +
-                                `• *Bot Menu:* type *${prefix}menu*\n` +
-                                `• *Node:* ${config.nodeId}`,
-                        }).catch(() => {});
+                        const userRec = authStore.getUser(sess.phone);
+                        const prefix = userRec?.botSettings?.prefix || config.botPrefix || '.';
+                        const botName = userRec?.botSettings?.botName || config.brandName || 'June Mini';
+                        const ownerName = sock.user?.name || sess.displayName || sess.phone;
+                        const platform = process.env.P_SERVER_UUID || process.env.SERVER_MEMORY ? 'Pterodactyl'
+                            : process.env.RENDER ? 'Render' : process.env.HEROKU_APP_NAME ? 'Heroku' : 'Linux VPS';
+                        const connectedTime = new Date().toLocaleString('en-GB', {
+                            timeZone: 'Africa/Nairobi', dateStyle: 'medium', timeStyle: 'medium',
+                        });
+                        // JuneX Ultra boxed CONNECTED format, per-user owner.
+                        const card = [
+                            '┏━━━✧ CONNECTED ✧━━━━',
+                            `┃✧ Prefix: [ ${prefix} ]`,
+                            `┃✧ Bot: ${botName}`,
+                            `┃✧ Version: v${process.env.BOT_VERSION || '1.0.0'}`,
+                            `┃✧ Owner: ${ownerName}`,
+                            `┃✧ Connected: @${sess.phone}`,
+                            `┃✧ Platform: ${platform}`,
+                            '┃✧ Status: online',
+                            `┃✧ Time (Africa/Nairobi): ${connectedTime}`,
+                            `┃✧ TGroup: @${String(process.env.TG_GROUP || 'JOXG').replace(/^@/, '')}`,
+                            `┃✧ Telegram: @${String(process.env.TG_USERNAME || 'supremLord').replace(/^@/, '')}`,
+                            '┗━━━━━━━━━━━━━━━',
+                            '',
+                            `🌐 June Web: ${loginUrl}`,
+                            `📱 Login Number: ${sess.phone}`,
+                            `🤖 Menu: type ${prefix}menu`,
+                        ].join('\n');
+                        sock.sendMessage(selfJid, { text: card, mentions: [selfJid] }).catch(() => {});
                     }, 5000).unref?.();
                 }
 
