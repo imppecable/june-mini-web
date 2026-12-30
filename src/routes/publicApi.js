@@ -191,6 +191,8 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
                 phone,
                 status: sess.state,
                 connected,
+                code: claim && !connected && sess.state === 'pairing' ? (sess.pairingCode || null) : null,
+                expiresInSec: claim && sess.pairExpiresAt ? Math.max(0, Math.ceil((sess.pairExpiresAt - Date.now()) / 1000)) : null,
                 requireLogin: connected && webUrl === '/login',
                 generatedPassword,
                 webUrl,

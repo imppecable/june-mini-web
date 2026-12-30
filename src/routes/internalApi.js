@@ -41,6 +41,10 @@ function createInternalRouter({ config, sessionManager, workerAgent, updater }) 
             status: sess.state,
             connected: sess.state === 'connected',
             name: sess.displayName || '',
+            // Current live code: if the pairing socket died and a fresh
+            // code was reissued, the hub page must show the NEW code.
+            code: sess.state === 'pairing' ? (sess.pairingCode || null) : null,
+            expiresInSec: sess.pairExpiresAt ? Math.max(0, Math.ceil((sess.pairExpiresAt - Date.now()) / 1000)) : null,
         });
     });
 

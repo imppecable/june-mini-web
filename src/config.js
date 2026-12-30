@@ -72,7 +72,7 @@ function createConfig(overrides = {}) {
         // until restart; set MAX_SESSIONS on Panel for a permanent cap.
         maxSessions: (() => { const v = overrides.maxSessions ?? (process.env.MAX_SESSIONS != null && process.env.MAX_SESSIONS !== '' ? numEnv('MAX_SESSIONS', 100, 1) : 100); const n = Math.floor(Number(v)); return Number.isFinite(n) && n >= 1 ? Math.min(2000, n) : 100; })(),
         maintenance: overrides.maintenance ?? Boolean(saved.maintenance),
-        pairingTtlMs: (overrides.pairingTtlSec ?? numEnv('PAIRING_TTL_SEC', 120, 20)) * 1000,
+        pairingTtlMs: (overrides.pairingTtlSec ?? numEnv('PAIRING_TTL_SEC', 300, 60)) * 1000,
 
         pairRateIpMax: overrides.pairRateIpMax ?? numEnv('PAIR_RATE_IP_MAX', 20, 1),
         pairRateIpWindowMs: (overrides.pairRateIpWindowSec ?? numEnv('PAIR_RATE_IP_WINDOW_SEC', 600, 10)) * 1000,

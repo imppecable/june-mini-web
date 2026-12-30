@@ -1172,6 +1172,10 @@ $('pairForm').addEventListener('submit', async (ev) => {
         } else if (pd.status === 'not_found') {
           stopPolling();
           $('pollStatus').textContent = 'Pairing code expired. Request a fresh one above.';
+        } else if (pd.code && pd.code !== $('codeDisplay').textContent.trim()) {
+          $('codeDisplay').textContent = pd.code;
+          $('pollStatus').textContent = 'Fresh pairing code generated — enter this new code in WhatsApp.';
+          $('pollStatus').className = 'poll-status';
         }
       } catch (_) {}
     }, 2500);

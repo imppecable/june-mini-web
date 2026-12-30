@@ -65,13 +65,20 @@ async function resolveWaVersion() {
     try {
         const { fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
         const res = await fetchLatestBaileysVersion();
-        if (Array.isArray(res?.version)) {
-            cachedWaVersion = res.version;
+        const v = res?.version;
+        // Only trust a sane current WA Web revision. A stale/garbage
+        // version makes WhatsApp reject new companion linking with
+        // "Couldn't link device" even though a code was issued.
+        if (Array.isArray(v) && v.length === 3 && Number(v[0]) === 2 && Number(v[2]) >= 1030000000) {
+            cachedWaVersion = v.map(Number);
             cachedWaVersionAt = Date.now();
             return cachedWaVersion;
         }
     } catch (_) {}
-    return [2, 3000, 1025190524];
+    // Fetch failed (Panel egress/antibot): return null so makeWASocket
+    // uses junexbaileys' bundled current version instead of an old
+    // hardcoded one WhatsApp no longer accepts for pairing.
+    return null;
 }
 
 function createRetryCounterCache(maxEntries = 300) {
@@ -108,8 +115,7 @@ function defaultSocketFactory() {
             ? createSyncActionLogger(onSyncAction)
             : SILENT_LOGGER;
         const sock = makeWASocket({
-            waVersion: version,
-            version,
+            ...(version ? { waVersion: version, version } : {}),
             logger: sessionLogger,
             printQRInTerminal: false,
             browser: Browsers.ubuntu('Chrome'),
@@ -262,7 +268,12 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         try {
             const raw = fs.readFileSync(path.join(sessionPaths(phone).authDir, 'creds.json'), 'utf8');
             const creds = JSON.parse(raw);
-            return Boolean(creds && (creds.registered === true || creds.me?.id));
+            // NOTE: creds.me.id is set by requestPairingCode BEFORE pairing
+            // completes, so it must NOT count as registered — abandoned
+            // attempts would restore as ghost bots and block re-pairing
+            // ("already connected" / couldn't link). Baileys sets
+            // registered=true only on pair-success.
+            return Boolean(creds && creds.registered === true);
         } catch (_) { return false; }
     }
 
@@ -416,6 +427,69 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         sess.miniBot = miniBot;
     }
 
+    function pairRemainingSec(sess) {
+        if (!sess.pairExpiresAt) return Math.floor(config.pairingTtlMs / 1000);
+        return Math.max(0, Math.ceil((sess.pairExpiresAt - Date.now()) / 1000));
+    }
+
+    // (Re)arm the pairing TTL from the moment a code is actually issued,
+    // so generation retries never eat the user's entry window.
+    function armPairTimer(sess) {
+        if (sess.pairTimer) clearTimeout(sess.pairTimer);
+        sess.pairExpiresAt = Date.now() + config.pairingTtlMs;
+        sess.pairTimer = setTimeout(() => {
+            if (sess.state !== 'connected' && !sess.destroyed) {
+                removeSession(sess.phone, { deleteFiles: false, deleteUser: false })
+                    .then(() => { try { fs.rmSync(sessionPaths(sess.phone).authDir, { recursive: true, force: true }); } catch (_) {} })
+                    .catch(() => {});
+            }
+        }, config.pairingTtlMs);
+        sess.pairTimer.unref?.();
+    }
+
+    // The unregistered pairing socket died before the code was entered
+    // (WA timeout/stream close): that code is dead and WhatsApp shows
+    // "Couldn't link". Reissue a FRESH code on a fresh socket/auth and
+    // expose it via pair-status polling so the page updates itself.
+    async function reissuePairingCode(sess) {
+        if (sess.destroyed || shuttingDown || sess.state !== 'pairing') return;
+        if (sess.pairReissuePromise) return sess.pairReissuePromise;
+        sess.pairReissues = (sess.pairReissues || 0) + 1;
+        if (sess.pairReissues > 3) {
+            sess.pairingCode = null;
+            log(`[mini] Pairing socket for ${sess.phone} kept closing — giving up reissue, user must request a fresh code.`);
+            return;
+        }
+        sess.pairReissuePromise = (async () => {
+            try {
+                sess.pairingCode = null;
+                try { sess.sock?.end?.(); } catch (_) {}
+                try { sess.sock?.ws?.close?.(); } catch (_) {}
+                sess.sock = null;
+                try { fs.rmSync(sessionPaths(sess.phone).authDir, { recursive: true, force: true }); } catch (_) {}
+                await sleep(1000);
+                if (sess.destroyed || shuttingDown || sess.state !== 'pairing') return;
+                const { sock } = await connectSessionSocket(sess, { isFreshPair: true });
+                if (!sock || typeof sock.requestPairingCode !== 'function') return;
+                const rawCode = await Promise.race([
+                    sock.requestPairingCode(sess.phone),
+                    sleep(20000).then(() => { throw new Error('pairing reissue timed out'); }),
+                ]);
+                const formatted = String(rawCode || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+                if (formatted.length !== 8 || sess.destroyed || sess.state !== 'pairing') return;
+                sess.pairingCode = `${formatted.slice(0, 4)}-${formatted.slice(4)}`;
+                armPairTimer(sess);
+                notifyChange();
+                log(`[mini] Reissued fresh pairing code for ${sess.phone} (socket had closed before entry).`);
+            } catch (e) {
+                log(`[mini] Pairing code reissue failed for ${sess.phone}: ${e?.message}`);
+            } finally {
+                sess.pairReissuePromise = null;
+            }
+        })();
+        return sess.pairReissuePromise;
+    }
+
     function wireSocketEvents(sess, sock, saveCreds, { isFreshPair = false } = {}) {
         const isCurrent = () => sess.sock === sock && !sess.destroyed && !shuttingDown;
 
@@ -524,6 +598,15 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                     if (statusCode === 515) {
                         sess.state = 'connecting';
                         scheduleReconnect(sess, 1200, { isFreshPair });
+                        return;
+                    }
+                    // Socket died BEFORE the code was entered: the shown
+                    // code is now dead ("Couldn't link" on the phone).
+                    // Only reissue if a code had actually been issued;
+                    // during initial generation attemptPairing retries.
+                    if (sess.pairingCode && !sess.pairPromise) {
+                        log(`[mini] Pairing socket closed (${statusCode || 'unknown'}) before code entry for ${sess.phone} — reissuing fresh code.`);
+                        reissuePairingCode(sess).catch(() => {});
                     }
                     return;
                 }
@@ -899,7 +982,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         if (existing && existing.state === 'pairing' && existing.pairingCode) {
             return {
                 ok: true, phone, code: existing.pairingCode, status: 'pairing',
-                expiresInSec: Math.floor(config.pairingTtlMs / 1000), generatedPassword: null,
+                expiresInSec: pairRemainingSec(existing), generatedPassword: null,
             };
         }
         if (existing && existing.state === 'pairing' && existing.pairPromise) {
@@ -965,14 +1048,8 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         notifyChange();
 
         // Enforce pairing TTL so abandoned requests never leak RAM/files.
-        sess.pairTimer = setTimeout(() => {
-            if (sess.state !== 'connected') {
-                removeSession(phone, { deleteFiles: false, deleteUser: false })
-                    .then(() => { try { fs.rmSync(sessionPaths(phone).authDir, { recursive: true, force: true }); } catch (_) {} })
-                    .catch(() => {});
-            }
-        }, config.pairingTtlMs);
-        sess.pairTimer.unref?.();
+        // Re-armed when the code is issued (full entry window).
+        armPairTimer(sess);
 
         // requestPairingCode() waits for the Noise handshake internally, but
         // if that handshake dies the promise can hang forever — so race it
@@ -993,12 +1070,14 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                     if (formatted.length !== 8) throw new Error('WhatsApp returned an invalid pairing code');
                     const code = `${formatted.slice(0, 4)}-${formatted.slice(4)}`;
                     sess.pairingCode = code;
+                    sess.pairReissues = 0;
+                    armPairTimer(sess);
                     return {
                         ok: true,
                         phone,
                         code,
                         status: 'pairing',
-                        expiresInSec: Math.floor(config.pairingTtlMs / 1000),
+                        expiresInSec: pairRemainingSec(sess),
                         generatedPassword: null,
                     };
                 } catch (err) {
