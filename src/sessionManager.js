@@ -98,13 +98,15 @@ function createRetryCounterCache(maxEntries = 300) {
     };
 }
 
-function defaultSocketFactory() {
+function defaultSocketFactory(config = {}) {
     const {
         default: makeWASocket,
         useMultiFileAuthState,
         makeCacheableSignalKeyStore,
         Browsers,
     } = require('@whiskeysockets/baileys');
+
+    const syncFullHistory = config.syncFullHistory !== false;
 
     return async function createBaileysSocket({ authDir, store, onSyncAction }) {
         fs.mkdirSync(authDir, { recursive: true });
@@ -135,7 +137,7 @@ function defaultSocketFactory() {
             // config.syncFullHistory is false on small (<1.5 GB) boxes — the full replay
             // is what OOM-killed the worker at boot. Live messages + on-demand history
             // from the phone still work either way.
-            syncFullHistory: config.syncFullHistory !== false,
+            syncFullHistory: syncFullHistory !== false,
             shouldSyncHistoryMessage: (hist) => hist?.syncType !== 2,
             generateHighQualityLinkPreview: false,
             msgRetryCounterCache,
@@ -232,7 +234,7 @@ function extractHistorySyncExtras(sess, m, { isCurrent, log, historyDownloader }
 }
 
 function createSessionManager({ config, authStore, socketFactory, historyDownloader, metaAiClient, voipRuntimeOverride, onSessionChange, log = console.log }) {
-    const makeSocket = socketFactory || defaultSocketFactory();
+    const makeSocket = socketFactory || defaultSocketFactory(config);
     const notifyChange = () => { try { onSessionChange?.(); } catch (_) {} };
 
     const sessions = new Map();       // phone -> ActiveSession
@@ -1343,11 +1345,27 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         } catch (_) {}
 
         if (!entries.length) return 0;
-        const cap = Math.max(1, Number(config.maxSessions) || 100);
+        let cap = Math.max(1, Number(config.maxSessions) || 100);
+        // MAX_SESSIONS is a plan/panel number; the cgroup limit is what the kernel
+        // enforces. A connected session costs roughly 60-90 MB RSS, so restoring more
+        // than the box can hold gets the WHOLE worker SIGKILLed (exit 137) — taking
+        // every other session down with it. Restore only what fits; the rest stay
+        // saved and reconnect once RAM/MAX_SESSIONS allow.
+        const memMb = Number(config.memLimitMb) || 0;
+        if (memMb > 0) {
+            const ramCap = Math.max(1, Math.floor((memMb - 200) / 90));
+            if (ramCap < cap) {
+                log(`[mini] RAM-aware boot: ${memMb} MB fits ~${ramCap} session(s); MAX_SESSIONS=${cap}. Restoring ${ramCap} to avoid an OOM kill.`);
+                cap = ramCap;
+            }
+        }
         if (entries.length > cap) {
             const excess = entries.slice(cap);
             entries = entries.slice(0, cap);
-            log(`[mini] ${excess.length} saved session(s) over MAX_SESSIONS=${cap} — kept disconnected (slots/chat preserved), raise MAX_SESSIONS to connect them.`);
+            const why = memMb > 0 && cap < (Number(config.maxSessions) || 100)
+                ? `this box (${memMb} MB RAM) fits ~${cap}`
+                : `MAX_SESSIONS=${cap}`;
+            log(`[mini] ${excess.length} saved session(s) over ${why} — kept disconnected (slots/chat preserved). Raise MAX_SESSIONS or move them to another node to connect them.`);
             for (const phone of excess) {
                 if (!sessions.has(phone)) {
                     sessions.set(phone, {
