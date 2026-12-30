@@ -1274,5 +1274,16 @@ button:hover,.btn:hover,.submit-btn:hover,.pill-link:hover,.channel-link:hover{t
 <script id="june-mini-theme-toggle-script">
 (function(){var btn=document.querySelector('.theme-toggle');function paint(t){document.documentElement.dataset.theme=t;try{localStorage.setItem('june_web_theme',t)}catch(_){}var m=document.querySelector('meta[name="theme-color"]');if(m)m.content=t==='light'?'#eaf4ff':'#000000';if(btn){btn.textContent=t==='light'?'🌙 Black theme':'☀ Light theme';btn.setAttribute('aria-pressed',t==='light'?'true':'false');}}paint(document.documentElement.dataset.theme==='light'?'light':'dark');if(btn)btn.addEventListener('click',function(){paint(document.documentElement.dataset.theme==='light'?'dark':'light')});})();
 </script>
+<style id="floating-centre-plate">
+/* Floating centre plate: dashboard / login / admin main card */
+body{padding:30px 20px 42px!important;box-sizing:border-box}
+.official-strip{margin:6px auto 26px!important;border-radius:999px!important}
+main.card,form.card,.wrap{position:relative!important;z-index:2!important;margin:26px auto 38px!important;float:none!important;clear:both!important;border-radius:28px!important;border:1px solid var(--border)!important;background:var(--panel)!important;backdrop-filter:blur(20px) saturate(150%)!important;-webkit-backdrop-filter:blur(20px) saturate(150%)!important;box-shadow:0 38px 90px rgba(0,0,0,.55),0 14px 34px rgba(37,99,235,.22),0 0 0 1px rgba(56,189,248,.10) inset,0 1px 0 rgba(255,255,255,.14) inset!important;transform:translateY(-4px)}
+[data-theme="light"] main.card,[data-theme="light"] form.card,[data-theme="light"] .wrap{box-shadow:0 38px 84px rgba(37,99,235,.22),0 14px 32px rgba(2,132,199,.14),0 0 0 1px rgba(255,255,255,.65) inset!important}
+.wrap{padding:26px!important;max-width:1120px!important;width:min(1120px,100%)!important;box-sizing:border-box}
+main.card,form.card{box-sizing:border-box}
+.credit-footer{margin:22px auto 6px!important}
+@media(max-width:640px){body{padding:18px 12px 30px!important}.official-strip{margin-bottom:18px!important}main.card,form.card,.wrap{margin:16px auto 26px!important;border-radius:22px!important}.wrap{padding:16px!important}}
+</style>
 </body>
 </html>
