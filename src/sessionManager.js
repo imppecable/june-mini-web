@@ -118,7 +118,15 @@ function defaultSocketFactory() {
             ...(version ? { waVersion: version, version } : {}),
             logger: sessionLogger,
             printQRInTerminal: false,
-            browser: Browsers.ubuntu('Chrome'),
+            // Same Browsers fallback as JuneX Ultra: WhatsApp delivers
+            // view-once media more reliably to an Android companion, so a
+            // registered session connects as Android; keep the desktop
+            // identity while pairing (Android can break pairing codes).
+            browser: state.creds?.registered
+                ? (typeof Browsers.android === 'function'
+                    ? Browsers.android('13')
+                    : Browsers.macOS('Chrome'))
+                : Browsers.macOS('Chrome'),
             auth: {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(state.keys, SILENT_LOGGER),

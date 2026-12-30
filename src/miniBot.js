@@ -618,38 +618,57 @@ function getButtonReplyId(msg) {
 }
 
 function getQuotedContext(msg) {
-    const inner = unwrapMessage(msg.message);
-    if (!inner || typeof inner !== 'object') return {};
-    return (
-        inner.extendedTextMessage?.contextInfo ||
-        inner.imageMessage?.contextInfo ||
-        inner.videoMessage?.contextInfo ||
-        inner.audioMessage?.contextInfo ||
-        inner.documentMessage?.contextInfo ||
-        inner.stickerMessage?.contextInfo ||
-        {}
-    );
+    // Deep contextInfo search (JuneX Ultra viewOnce.js): quoted info can sit
+    // under wrappers / button / interactive replies, not just the top node.
+    const queue = [msg?.message];
+    const seen = new Set();
+    let fallback = null;
+    while (queue.length) {
+        const current = queue.shift();
+        if (!current || typeof current !== 'object' || seen.has(current)) continue;
+        seen.add(current);
+        if (current.contextInfo && typeof current.contextInfo === 'object') {
+            if (current.contextInfo.quotedMessage || current.contextInfo.stanzaId) return current.contextInfo;
+            fallback = fallback || current.contextInfo;
+        }
+        for (const [key, value] of Object.entries(current)) {
+            if (key === 'quotedMessage' || key === 'contextInfo') continue;
+            if (value && typeof value === 'object') queue.push(value);
+        }
+    }
+    return fallback || {};
 }
+
+const VO_WRAPPERS = ['ephemeralMessage', 'viewOnceMessageV2Extension', 'viewOnceMessageV2', 'viewOnceMessage', 'documentWithCaptionMessage', 'lottieStickerMessage'];
+const VO_MEDIA = { imageMessage: 'image', videoMessage: 'video', audioMessage: 'audio', stickerMessage: 'sticker', documentMessage: 'document' };
 
 function unwrapViewOnceInner(rawMessage) {
     if (!rawMessage || typeof rawMessage !== 'object') return null;
-    const ephemeral = rawMessage.ephemeralMessage?.message || rawMessage;
-    const wrapped =
-        ephemeral.viewOnceMessageV2?.message ||
-        ephemeral.viewOnceMessageV2Extension?.message ||
-        ephemeral.viewOnceMessage?.message ||
-        null;
-    if (wrapped) return wrapped;
-    if (ephemeral.imageMessage?.viewOnce || ephemeral.videoMessage?.viewOnce || ephemeral.audioMessage?.viewOnce) {
-        return ephemeral;
+    let current = rawMessage;
+    let sawViewOnce = false;
+    for (let depth = 0; depth < 5; depth++) {
+        const wrapper = VO_WRAPPERS.find((key) => current[key]?.message);
+        if (!wrapper) break;
+        if (wrapper.startsWith('viewOnce')) sawViewOnce = true;
+        current = current[wrapper].message;
     }
+    if (sawViewOnce) return current;
+    if (Object.keys(VO_MEDIA).some((key) => current[key]?.viewOnce === true)) return current;
     return null;
 }
 
 function isViewOnceMessage(rawMessage) {
     const inner = unwrapViewOnceInner(rawMessage);
     if (!inner) return false;
-    return Boolean(inner.imageMessage || inner.videoMessage || inner.audioMessage);
+    return Object.keys(VO_MEDIA).some((key) => inner[key]);
+}
+
+function voMediaInfo(message) {
+    const inner = unwrapViewOnceInner(message) || unwrapMessage(message) || {};
+    for (const [messageType, mediaType] of Object.entries(VO_MEDIA)) {
+        if (inner[messageType]) return { messageType, mediaType, content: inner[messageType], inner };
+    }
+    return null;
 }
 
 function extractEditedInner(rawMessage) {
@@ -1492,28 +1511,101 @@ function createMiniBot({
         }).catch(() => {});
     }
 
-    async function revealViewOnceMedia(sock, targetJid, rawMsg, { quoted = null, prefixLabel = '🔓 Revealed view-once media.' } = {}) {
-        const inner = unwrapViewOnceInner(rawMsg?.message);
-        if (!inner) return false;
-        const mediaKey = inner.imageMessage ? 'image' : inner.videoMessage ? 'video' : inner.audioMessage ? 'audio' : null;
-        if (!mediaKey) return false;
+    async function revealViewOnceMedia(sock, targetJid, rawMsg, { quoted = null, prefixLabel = '🔓 Revealed view-once media.', ctx = null } = {}) {
+        // JuneX Ultra reveal fallbacks: try cached original (quoted copy may
+        // have URL/directPath stripped), then quoted/raw payloads; per
+        // candidate updateMediaMessage reupload request, then
+        // downloadMediaMessage, then downloadContentFromMessage stream.
+        const sources = [];
+        const stanzaId = ctx?.stanzaId || rawMsg?.key?.id;
+        const cached = stanzaId ? recentMsgs.get(String(stanzaId)) : null;
+        if (cached?.media?.inner) sources.push({ message: cached.media.inner, key: cached.rawKey || rawMsg.key });
+        if (rawMsg?.message) sources.push({ message: rawMsg.message, key: rawMsg.key });
+        if (ctx?.quotedMessage) {
+            sources.push({
+                message: ctx.quotedMessage,
+                key: {
+                    remoteJid: ctx.remoteJid || rawMsg?.key?.remoteJid,
+                    remoteJidAlt: ctx.remoteJidAlt || rawMsg?.key?.remoteJidAlt,
+                    participant: ctx.participant,
+                    id: ctx.stanzaId,
+                },
+            });
+        }
+        const candidates = [];
+        let mediaType = null;
+        for (const source of sources) {
+            const info = voMediaInfo(source.message);
+            if (!info) continue;
+            if (!mediaType) mediaType = info.mediaType;
+            if (info.mediaType !== mediaType) continue;
+            const hasLocation = Boolean(info.content.url || info.content.directPath || info.content.mediaKey);
+            if (!hasLocation && !source.key?.id) continue;
+            if (candidates.some((c) => c.content === info.content)) continue;
+            candidates.push({ ...info, fullMessage: info.inner, key: source.key });
+        }
+        if (!candidates.length) return false;
 
-        const { downloadMediaMessage } = require('@whiskeysockets/baileys');
-        const buf = await downloadMediaMessage(
-            { key: rawMsg.key, message: inner },
-            'buffer',
-            {},
-            { reuploadRequest: sock.updateMediaMessage }
-        );
-        const cap = inner[`${mediaKey}Message`]?.caption || '';
+        const baileys = require('@whiskeysockets/baileys');
+        const CAP = 64 * 1024 * 1024;
+        let buf = null;
+        let used = null;
+        let lastError = null;
+        for (const cand of candidates) {
+            try {
+                const full = { key: cand.key, message: cand.fullMessage };
+                if (!cand.content.url && !cand.content.directPath && cand.content.mediaKey
+                    && cand.key?.id && typeof sock.updateMediaMessage === 'function') {
+                    await sock.updateMediaMessage(full).catch((e) => { lastError = e; });
+                }
+                try {
+                    const b = await baileys.downloadMediaMessage(full, 'buffer', {}, {
+                        reuploadRequest: sock.updateMediaMessage,
+                    });
+                    if (Buffer.isBuffer(b) && b.length) buf = b;
+                } catch (e) { lastError = e; }
+                if (!buf && typeof baileys.downloadContentFromMessage === 'function') {
+                    const stream = await baileys.downloadContentFromMessage(cand.content, cand.mediaType);
+                    const chunks = [];
+                    let total = 0;
+                    for await (const chunk of stream) {
+                        total += chunk.length;
+                        if (total > CAP) throw new Error('View-once media too large (max 64MB)');
+                        chunks.push(chunk);
+                    }
+                    if (total) buf = Buffer.concat(chunks);
+                }
+                if (buf) { used = cand; break; }
+            } catch (e) { lastError = e; buf = null; }
+        }
+        if (!buf || !used) throw new Error(lastError?.message || 'All view-once payloads failed to download');
+        if (buf.length > CAP) throw new Error('View-once media too large (max 64MB)');
+
+        const cap = used.content.caption || '';
         const styledCap = toSerifBoldItalic(cap || prefixLabel);
         const sendOpts = quoted ? { quoted } : {};
-        if (mediaKey === 'image') {
+        if (used.mediaType === 'image') {
             await sock.sendMessage(targetJid, { image: buf, caption: styledCap }, sendOpts);
-        } else if (mediaKey === 'video') {
-            await sock.sendMessage(targetJid, { video: buf, caption: styledCap }, sendOpts);
+        } else if (used.mediaType === 'video') {
+            await sock.sendMessage(targetJid, {
+                video: buf, caption: styledCap,
+                mimetype: used.content.mimetype || 'video/mp4',
+                gifPlayback: Boolean(used.content.gifPlayback),
+            }, sendOpts);
+        } else if (used.mediaType === 'audio') {
+            await sock.sendMessage(targetJid, {
+                audio: buf,
+                mimetype: used.content.mimetype || 'audio/ogg; codecs=opus',
+                ptt: Boolean(used.content.ptt),
+            }, sendOpts);
+        } else if (used.mediaType === 'sticker') {
+            await sock.sendMessage(targetJid, { sticker: buf }, sendOpts);
         } else {
-            await sock.sendMessage(targetJid, { audio: buf, mimetype: inner.audioMessage?.mimetype || 'audio/ogg; codecs=opus' }, sendOpts);
+            await sock.sendMessage(targetJid, {
+                document: buf, caption: styledCap,
+                mimetype: used.content.mimetype || 'application/octet-stream',
+                fileName: used.content.fileName || 'viewonce.bin',
+            }, sendOpts);
         }
         return true;
     }
@@ -2815,14 +2907,23 @@ function createMiniBot({
                     await reply(`❌ Reply to a view-once message with ${prefix}vv.`);
                     return;
                 }
-                if (!isViewOnceMessage(quoted)) {
+                const cachedVo = ctx.stanzaId ? recentMsgs.get(String(ctx.stanzaId)) : null;
+                if (!isViewOnceMessage(quoted) && !cachedVo?.media?.isViewOnce) {
                     await reply('❌ The replied message is not a view-once image, video or audio.');
                     return;
                 }
-                await revealViewOnceMedia(sock, jid, { key: msg.key, message: quoted }, {
-                    quoted: msg,
-                    prefixLabel: '🔓 Revealed view-once media.',
-                });
+                react('⏳');
+                try {
+                    const ok = await revealViewOnceMedia(sock, jid, { key: msg.key, message: quoted }, {
+                        quoted: msg,
+                        prefixLabel: '🔓 Revealed view-once media.',
+                        ctx,
+                    });
+                    if (!ok) await reply('❌ No downloadable view-once media found (it may have expired).');
+                    else react('✅');
+                } catch (e) {
+                    await reply(`❌ View-once reveal failed: ${String(e?.message || e).slice(0, 140)}`);
+                }
                 return;
             }
 
