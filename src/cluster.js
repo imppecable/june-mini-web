@@ -129,11 +129,20 @@ function createClusterManager({ config, sessionManager, fetchImpl }) {
         };
     }
 
-    async function pickNodeForPairing() {
-        const nodes = await getAllNodes({ force: false });
-        const eligible = nodes
-            .filter((n) => n.alive && !n.maintenance && n.freeSlots > 0)
+    // Fresh probe (no 10s cache) so a just-freed/just-filled node is never
+    // judged on stale slots. Full-looking alive nodes stay as last-resort
+    // candidates: the worker itself is the source of truth on capacity.
+    async function listPairingNodes() {
+        const nodes = await getAllNodes({ force: true });
+        const alive = nodes
+            .filter((n) => n.alive && !n.maintenance && (n.local || n.url))
             .sort((a, b) => b.freeSlots - a.freeSlots);
+        const free = alive.filter((n) => n.freeSlots > 0);
+        return free.length ? free : alive;
+    }
+
+    async function pickNodeForPairing() {
+        const eligible = await listPairingNodes();
         return eligible[0] || null;
     }
 
@@ -166,6 +175,7 @@ function createClusterManager({ config, sessionManager, fetchImpl }) {
         localStats,
         getAllNodes,
         getClusterSummary,
+        listPairingNodes,
         pickNodeForPairing,
         forwardPairCode,
         forwardPairStatus,

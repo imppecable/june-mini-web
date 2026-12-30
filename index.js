@@ -262,6 +262,7 @@ function createApp(overrides = {}) {
     // Public pages & hub routes:
     // - In Worker Mode (COORDINATOR_URL set): redirect public visitors to Render Hub and lock down raw /api/hub/*
     // - In Standalone Mode: serve full public pairing, login, and admin UIs directly.
+    app.get('/logo.jpg', (req, res) => { res.setHeader('Cache-Control', 'public, max-age=86400'); res.sendFile(path.join(PUBLIC_PAGES_DIR, 'logo.jpg')); });
     const publicRouter = createPublicRouter({ config, authStore, sessionManager, cluster });
     const adminRouter = createAdminRouter({ config, authStore, sessionManager, cluster, updater });
 

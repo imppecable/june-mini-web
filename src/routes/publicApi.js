@@ -108,35 +108,48 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
 
             // Existing local bot (even disconnected) already owns its slot:
             // re-pair locally instead of being told full / sent to another node.
-            const target = existingLocal ? { local: true, ...cluster.localStats() } : await cluster.pickNodeForPairing();
-            if (!target) {
+            // A NEW number tries every candidate node in turn — one full or
+            // unreachable node must never block pairing another number.
+            const candidates = existingLocal
+                ? [{ local: true, ...cluster.localStats() }]
+                : (typeof cluster.listPairingNodes === 'function'
+                    ? await cluster.listPairingNodes()
+                    : [await cluster.pickNodeForPairing()].filter(Boolean));
+            if (!candidates.length) {
                 return res.status(503).json({
                     ok: false,
                     error: 'All server nodes are currently full. Please try again later.',
                 });
             }
-
-            if (target.local) {
-                const result = await sessionManager.startPairingCode(phone, password || null);
-                if (!result.alreadyConnected && result.code) { pairIpLimiter.record(ip); pairPhoneLimiter.record(phone); }
-                if (result.alreadyConnected) {
-                    return res.json({ ...result, requireLogin: true, nodeId: config.nodeId, webUrl: '/login' });
+            let lastErr = null;
+            for (const target of candidates) {
+                try {
+                    if (target.local) {
+                        const result = await sessionManager.startPairingCode(phone, password || null);
+                        if (!result.alreadyConnected && result.code) { pairIpLimiter.record(ip); pairPhoneLimiter.record(phone); }
+                        if (result.alreadyConnected) {
+                            return res.json({ ...result, requireLogin: true, nodeId: config.nodeId, webUrl: '/login' });
+                        }
+                        return res.json({
+                            ...result,
+                            pairToken: newPairClaim(phone),
+                            generatedPassword: null,
+                            nodeId: config.nodeId,
+                            webUrl: '/login',
+                        });
+                    }
+                    const remote = await cluster.forwardPairCode(target, phone, password || null);
+                    if (remote && !remote.alreadyConnected && remote.code) { pairIpLimiter.record(ip); pairPhoneLimiter.record(phone); }
+                    return res.json({
+                        ...remote,
+                        webUrl: `${target.url}/login`,
+                    });
+                } catch (err) {
+                    lastErr = err;
+                    if (err?.status === 400 || err?.status === 429) break;
                 }
-                return res.json({
-                    ...result,
-                    pairToken: newPairClaim(phone),
-                    generatedPassword: null,
-                    nodeId: config.nodeId,
-                    webUrl: '/login',
-                });
             }
-
-            const remote = await cluster.forwardPairCode(target, phone, password || null);
-            if (remote && !remote.alreadyConnected && remote.code) { pairIpLimiter.record(ip); pairPhoneLimiter.record(phone); }
-            return res.json({
-                ...remote,
-                webUrl: `${target.url}/login`,
-            });
+            throw lastErr || new Error('All server nodes are currently full. Please try again later.');
         } catch (err) {
             res.status(err?.status || 500).json({ ok: false, error: err?.message || 'Pairing failed' });
         }

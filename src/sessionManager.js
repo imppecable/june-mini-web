@@ -251,9 +251,17 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
 
     // Total paired bots on this node: every saved session except unfinished
     // pairings. Disconnected/reconnecting bots still count as bots.
+    // An archived chat mount (disconnected, no socket, no saved creds) is
+    // not a paired bot and must not eat a slot / inflate totals.
+    function isRealBot(s) {
+        if (s.state !== 'disconnected') return true;
+        if (s.sock) return true;
+        try { return fs.existsSync(path.join(sessionPaths(s.phone).authDir, 'creds.json')); } catch (_) { return false; }
+    }
+
     function totalCount() {
         let count = 0;
-        for (const s of sessions.values()) if (s.state !== 'pairing') count++;
+        for (const s of sessions.values()) if (s.state !== 'pairing' && isRealBot(s)) count++;
         return count;
     }
 
@@ -263,7 +271,9 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
     // activeCount (connected-only counting over-admitted, then reported
     // full once bots reconnected).
     function occupiedCount() {
-        return sessions.size + qrPairings.size;
+        let count = qrPairings.size;
+        for (const s of sessions.values()) if (isRealBot(s)) count++;
+        return count;
     }
 
     function connectedCount() {
@@ -865,6 +875,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             reconnectTimer: null,
         };
         sessions.set(phone, sess);
+        notifyChange();
 
         // Enforce pairing TTL so abandoned requests never leak RAM/files.
         sess.pairTimer = setTimeout(() => {
