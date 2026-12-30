@@ -130,7 +130,7 @@ const COMMAND_CATALOG = [
     },
     {
         name: 'getpp',
-        aliases: ['gp', 'getpic', 'getdp', 'profilepic', 'pp', 'pfp', 'getprofile'],
+        aliases: ['gp', 'getpic', 'getdp', 'profilepic', 'pp', 'pfp'],
         category: 'general',
         usage: '{p}getpp [phone | @user | reply]',
         desc: 'Get profile picture of a user',
@@ -316,6 +316,10 @@ const COMMAND_CATALOG = [
     { name: 'delete', aliases: ['del', 'dlt'], category: 'owner', usage: '{p}delete (reply to bot message)', desc: 'Delete a bot message for everyone', ownerOnly: true },
     { name: 'react', aliases: ['reaction'], category: 'owner', usage: '{p}react <emoji> (reply)', desc: 'React to a message', ownerOnly: true },
     { name: 'leave', aliases: ['leavegroup', 'exitgroup'], category: 'owner', usage: '{p}leave', desc: 'Leave this group', ownerOnly: true, groupOnly: true },
+    { name: 'setmenustyle', aliases: ['menustyle'], category: 'owner', usage: '{p}setmenustyle <1|2|3>', desc: 'Menu style: 1 current, 2 plain text, 3 interactive', ownerOnly: true },
+    { name: 'setmenuimage', aliases: ['menuimage', 'setmenuimg'], category: 'owner', usage: '{p}setmenuimage (reply image | url | reset)', desc: 'Set menu banner image', ownerOnly: true },
+    { name: 'setprofile', aliases: ['setmyprofile', 'myprofilepic'], category: 'owner', usage: '{p}setprofile (reply to image)', desc: 'Set your profile picture', ownerOnly: true },
+    { name: 'getprofile', aliases: ['myprofile', 'getmyprofile'], category: 'owner', usage: '{p}getprofile', desc: 'Get your profile picture', ownerOnly: true },
 
     // APP-STATE-CMD (all 14 June-X Ultra app-state commands)
     {
@@ -482,6 +486,9 @@ const COMMAND_CATALOG = [
     { name: 'setgroupdesc', aliases: ['setdesc', 'groupdesc'], category: 'group', usage: '{p}setgroupdesc <text>', desc: 'Change group description (admin)', groupOnly: true },
     { name: 'groupopen', aliases: ['open', 'opengroup'], category: 'group', usage: '{p}groupopen', desc: 'Open group, everyone can send (admin)', groupOnly: true },
     { name: 'groupclose', aliases: ['close', 'closegroup'], category: 'group', usage: '{p}groupclose', desc: 'Close group, admins only send (admin)', groupOnly: true },
+    { name: 'getgprofile', aliases: ['getgroupprofile', 'gprofile', 'grouppp'], category: 'group', usage: '{p}getgprofile', desc: 'Get group profile picture', groupOnly: true },
+    { name: 'setgprofile', aliases: ['setgroupprofile', 'setgrouppp'], category: 'group', usage: '{p}setgprofile (reply to image)', desc: 'Set group profile picture (admin)', groupOnly: true },
+    { name: 'removegprofile', aliases: ['removegroupprofile', 'delgprofile', 'removegrouppp'], category: 'group', usage: '{p}removegprofile', desc: 'Remove group profile picture (admin)', groupOnly: true },
 
     // TOOLS-CMD (simple, JuneX Ultra style, light/local)
     { name: 'repo', aliases: ['repository', 'source'], category: 'tools', usage: '{p}repo', desc: 'Bot repo & official links' },
@@ -798,6 +805,9 @@ function createMiniBot({
             botName: typeof s.botName === 'string' && s.botName ? s.botName : (config.brandName || 'June Mini'),
             stickerPack: typeof s.stickerPack === 'string' ? s.stickerPack : '',
             stickerAuthor: typeof s.stickerAuthor === 'string' ? s.stickerAuthor : '',
+            menuStyle: ['1', '2', '3'].includes(String(s.menuStyle)) ? String(s.menuStyle) : '1',
+            menuImageFile: typeof s.menuImageFile === 'string' ? s.menuImageFile : '',
+            menuImageUrl: typeof s.menuImageUrl === 'string' ? s.menuImageUrl : '',
         };
     }
 
@@ -1824,8 +1834,63 @@ function createMiniBot({
             }
 
             // ── Important owner commands (per-user owner = paired number) ──
-            if (['setbotname','settings','block','unblock','delete','react','leave','setsticker'].includes(cmd)) {
+            if (['setbotname','settings','block','unblock','delete','react','leave','setsticker','setmenustyle','setmenuimage','setprofile','getprofile'].includes(cmd)) {
                 if (!isOwner) { await reply('❌ Owner only.'); return; }
+                if (cmd === 'setmenustyle') {
+                    const style = String(args[0] || '').trim();
+                    if (!['1', '2', '3'].includes(style)) {
+                        await reply(`📋 *Menu Style:* ${settings.menuStyle}\n\n*1* — Current (banner + boxed)\n*2* — Plain text\n*3* — Interactive menu\n\nUsage: ${prefix}setmenustyle <1|2|3>`);
+                        return;
+                    }
+                    setSettings({ menuStyle: style });
+                    await reply(`✅ Menu style set to *${style}*${style === '1' ? ' (current)' : style === '2' ? ' (plain text)' : ' (interactive)'}. Try ${prefix}menu`);
+                    return;
+                }
+                if (cmd === 'setmenuimage') {
+                    const arg = String(rawArg || '').trim();
+                    if (['reset', 'off', 'default', 'remove'].includes(arg.toLowerCase())) {
+                        setSettings({ menuImageFile: '', menuImageUrl: '' });
+                        await reply('✅ Menu image reset to default banner.'); return;
+                    }
+                    if (/^https?:\/\//i.test(arg)) {
+                        setSettings({ menuImageUrl: arg.slice(0, 500), menuImageFile: '' });
+                        await reply('✅ Menu image set from link. Try ' + prefix + 'menu'); return;
+                    }
+                    const ctx = getQuotedContext(msg);
+                    const src = ctx?.quotedMessage?.imageMessage ? { imageMessage: ctx.quotedMessage.imageMessage }
+                        : unwrapMessage(msg.message)?.imageMessage ? { imageMessage: unwrapMessage(msg.message).imageMessage } : null;
+                    if (!src) { await reply(`🖼️ Reply to an image with ${prefix}setmenuimage, or ${prefix}setmenuimage <image url>, or ${prefix}setmenuimage reset`); return; }
+                    const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+                    const buf = await downloadMediaMessage({ key: msg.key, message: src }, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage });
+                    if (!buf?.length || buf.length > 5 * 1024 * 1024) { await reply('❌ Image too large (max 5MB).'); return; }
+                    const dir = path.join(config.dataDir || process.cwd(), 'menu-images');
+                    fs.mkdirSync(dir, { recursive: true });
+                    const file = `${digits(phone)}.jpg`;
+                    fs.writeFileSync(path.join(dir, file), buf);
+                    setSettings({ menuImageFile: file, menuImageUrl: '' });
+                    await reply('✅ Menu image saved. Try ' + prefix + 'menu'); return;
+                }
+                if (cmd === 'getprofile') {
+                    try {
+                        const fetched = await fetchProfilePicture(sock, getSelfJid(sock), { fetchImpl });
+                        if (!fetched?.buffer) { await reply('❌ No profile picture set.'); return; }
+                        await sock.sendMessage(jid, { image: fetched.buffer, caption: toSerifBoldItalic(`👤 Your profile picture @${phone}`), mentions: [`${phone}@s.whatsapp.net`] }, { quoted: msg });
+                    } catch (_) { await reply('❌ No profile picture set / could not fetch.'); }
+                    return;
+                }
+                if (cmd === 'setprofile') {
+                    const ctx = getQuotedContext(msg);
+                    const q = ctx?.quotedMessage;
+                    const src = q?.imageMessage ? { imageMessage: q.imageMessage }
+                        : q?.stickerMessage ? { stickerMessage: q.stickerMessage }
+                        : unwrapMessage(msg.message)?.imageMessage ? { imageMessage: unwrapMessage(msg.message).imageMessage } : null;
+                    if (!src) { await reply(`⚠️ Reply to an image or sticker with ${prefix}setprofile`); return; }
+                    const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+                    const buf = await downloadMediaMessage({ key: msg.key, message: src }, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage });
+                    if (!buf?.length || buf.length > 10 * 1024 * 1024) { await reply('❌ File too large (max 10MB).'); return; }
+                    await sock.updateProfilePicture(getSelfJid(sock), buf);
+                    await reply('✅ Profile picture updated!'); return;
+                }
                 if (cmd === 'setbotname') {
                     const name = String(rawArg || '').trim().slice(0, 40);
                     if (!name) { await reply(`🤖 Bot name: *${settings.botName}*\nUsage: ${prefix}setbotname <name>`); return; }
@@ -1843,6 +1908,7 @@ function createMiniBot({
                         `┃ Prefix: [ ${prefix || 'none'} ]`, `┃ Mode: ${settings.mode}`,
                         `┃ Owner: @${phone}`, `┃ Platform: ${detectPlatform()}`,
                         `┃ Sticker: ${settings.stickerPack || settings.botName} | ${settings.stickerAuthor || settings.botName}`,
+                        `┃ Menu style: ${settings.menuStyle} · Menu image: ${settings.menuImageFile || settings.menuImageUrl ? 'custom' : 'default'}`,
                         `┃ Antidelete: ${settings.antiDeleteMode} · Antiedit: ${settings.antiEditMode}`,
                         `┃ Anticall: ${settings.antiCall ? settings.antiCallAction : 'off'} · Autoread: ${settings.autoReadMode}`,
                         `┃ Uptime: ${fmtUptime(Date.now() - (getConnectedAt() || Date.now()))}`,
@@ -1908,7 +1974,43 @@ function createMiniBot({
                 }
                 out += `> ${config.brandName}`;
                 const styledMenu = toSerifBoldItalic(out);
-                const banner = getMenuBannerBuffer();
+                if (settings.menuStyle === '2') {
+                    // Plain text menu: no banner, no fancy font, no read-more
+                    let plain = `${settings.botName}\nPrefix: [ ${prefix || 'none'} ] | Owner: ${ownerName} | Mode: ${settings.mode} | Commands: ${COMMAND_CATALOG.length}\n`;
+                    for (const cat of CATEGORY_ORDER) {
+                        const cmds = COMMAND_CATALOG.filter((c) => c.category === cat.key);
+                        if (!cmds.length) continue;
+                        plain += `\n${cat.title}:\n` + cmds.map((c) => `${prefix}${c.name}`).join(', ') + '\n';
+                    }
+                    await sock.sendMessage(jid, { text: plain.trimEnd() }, { quoted: msg });
+                    return;
+                }
+                if (settings.menuStyle === '3') {
+                    // Interactive menu (JuneX Ultra menu style 5): viewOnce interactiveMessage, menu in footer
+                    try {
+                        const { generateWAMessageFromContent } = require('@whiskeysockets/baileys');
+                        const massage = generateWAMessageFromContent(jid, {
+                            viewOnceMessage: { message: { interactiveMessage: {
+                                body: { text: null },
+                                footer: { text: styledMenu },
+                                nativeFlowMessage: { buttons: [{ text: null }] },
+                                contextInfo: { stanzaId: msg.key.id, participant: msg.key.participant || msg.key.remoteJid, remoteJid: msg.key.remoteJid, quotedMessage: msg.message, mentionedJid: [sender] },
+                            } } },
+                        }, { quoted: msg, userJid: sock.user?.id });
+                        await sock.relayMessage(jid, massage.message, { messageId: massage.key.id });
+                        return;
+                    } catch (_) {
+                        await sock.sendMessage(jid, { text: styledMenu }, { quoted: msg });
+                        return;
+                    }
+                }
+                // Style 1 (current): banner image (custom via .setmenuimage) + boxed caption
+                let banner = null;
+                if (settings.menuImageUrl) banner = { url: settings.menuImageUrl };
+                else if (settings.menuImageFile) {
+                    try { banner = fs.readFileSync(path.join(config.dataDir || process.cwd(), 'menu-images', path.basename(settings.menuImageFile))); } catch (_) { banner = null; }
+                }
+                if (!banner) banner = getMenuBannerBuffer();
                 if (banner) {
                     try {
                         await sock.sendMessage(jid, { image: banner, caption: styledMenu }, { quoted: msg });
@@ -2520,7 +2622,7 @@ function createMiniBot({
             if (handledAppState) return;
 
             // ── Group commands (June-X Ultra exact styles) ───────────────────
-            if (['groupinfo', 'tagall', 'hidetag', 'antilink', 'kick', 'promote', 'demote', 'grouplink', 'setgroupname', 'setgroupdesc', 'groupopen', 'groupclose'].includes(cmd)) {
+            if (['groupinfo', 'tagall', 'hidetag', 'antilink', 'kick', 'promote', 'demote', 'grouplink', 'setgroupname', 'setgroupdesc', 'groupopen', 'groupclose', 'getgprofile', 'setgprofile', 'removegprofile'].includes(cmd)) {
                 if (!isGroup) { await reply('❌ This command only works in groups.'); return; }
                 const meta = await sock.groupMetadata(jid);
                 const participants = meta?.participants || [];
@@ -2554,7 +2656,33 @@ function createMiniBot({
                     await reply(`🔗 *${meta.subject || 'Group'} invite link*\nhttps://chat.whatsapp.com/${code}`);
                     return;
                 }
+                if (cmd === 'getgprofile') {
+                    try {
+                        const fetched = await fetchProfilePicture(sock, jid, { fetchImpl });
+                        if (!fetched?.buffer) { await reply('❌ No group profile picture set.'); return; }
+                        await sock.sendMessage(jid, { image: fetched.buffer, caption: toSerifBoldItalic(`👥 ${meta.subject || 'Group'} profile picture`) }, { quoted: msg });
+                    } catch (_) { await reply('❌ No group profile picture set / could not fetch.'); }
+                    return;
+                }
                 if (!senderIsAdmin) { await reply('❌ Admins or owner only.'); return; }
+                if (cmd === 'setgprofile') {
+                    const ctx = getQuotedContext(msg);
+                    const q = ctx?.quotedMessage;
+                    const src = q?.imageMessage ? { imageMessage: q.imageMessage }
+                        : q?.stickerMessage ? { stickerMessage: q.stickerMessage }
+                        : unwrapMessage(msg.message)?.imageMessage ? { imageMessage: unwrapMessage(msg.message).imageMessage } : null;
+                    if (!src) { await reply(`⚠️ Reply to an image or sticker with ${prefix}setgprofile`); return; }
+                    const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+                    const buf = await downloadMediaMessage({ key: msg.key, message: src }, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage });
+                    if (!buf?.length || buf.length > 10 * 1024 * 1024) { await reply('❌ File too large (max 10MB).'); return; }
+                    await sock.updateProfilePicture(jid, buf);
+                    await reply('✅ Group profile picture updated!'); return;
+                }
+                if (cmd === 'removegprofile') {
+                    if (typeof sock.removeProfilePicture !== 'function') { await reply('❌ Remove profile picture not supported by this Baileys build.'); return; }
+                    await sock.removeProfilePicture(jid);
+                    await reply('✅ Group profile picture removed!'); return;
+                }
                 if (cmd === 'setgroupname') {
                     if (!rawArg) { await reply(`❌ Usage: ${prefix}setgroupname <name>`); return; }
                     await sock.groupUpdateSubject(jid, rawArg.slice(0, 100));
