@@ -321,6 +321,10 @@ const COMMAND_CATALOG = [
     { name: 'setmenuimage', aliases: ['menuimage', 'setmenuimg'], category: 'owner', usage: '{p}setmenuimage (reply image | url | reset)', desc: 'Set menu banner image', ownerOnly: true },
     { name: 'setprofile', aliases: ['setmyprofile', 'myprofilepic'], category: 'owner', usage: '{p}setprofile (reply to image)', desc: 'Set your profile picture', ownerOnly: true },
     { name: 'getprofile', aliases: ['myprofile', 'getmyprofile'], category: 'owner', usage: '{p}getprofile', desc: 'Get your profile picture', ownerOnly: true },
+    { name: 'addsudo', aliases: ['sudoadd', 'setsudo'], category: 'owner', usage: '{p}addsudo @user|reply|number', desc: 'Add sudo user (can use owner cmds)', ownerOnly: true },
+    { name: 'delsudo', aliases: ['removesudo', 'unsudo', 'sudo del'], category: 'owner', usage: '{p}delsudo @user|reply|number', desc: 'Remove sudo user', ownerOnly: true },
+    { name: 'sudolist', aliases: ['listsudo', 'sudo', 'sudos'], category: 'owner', usage: '{p}sudolist', desc: 'List sudo users', ownerOnly: true },
+    { name: 'setowner', aliases: ['setownername', 'ownername'], category: 'owner', usage: '{p}setowner <name|reset>', desc: 'Set owner display name (menu + CONNECTED)', ownerOnly: true },
 
     // APP-STATE-CMD (all 14 June-X Ultra app-state commands)
     {
@@ -947,6 +951,10 @@ function createMiniBot({
             menuStyle: ['1', '2', '3'].includes(String(s.menuStyle)) ? String(s.menuStyle) : '1',
             menuImageFile: typeof s.menuImageFile === 'string' ? s.menuImageFile : '',
             menuImageUrl: typeof s.menuImageUrl === 'string' ? s.menuImageUrl : '',
+            ownerName: typeof s.ownerName === 'string' ? s.ownerName.slice(0, 40) : '',
+            sudoUsers: Array.isArray(s.sudoUsers)
+                ? [...new Set(s.sudoUsers.map((x) => digits(x)).filter((x) => x.length >= 7 && x.length <= 15))].slice(0, 20)
+                : [],
         };
     }
 
@@ -1841,7 +1849,7 @@ function createMiniBot({
         const selfDigits = getSelfDigits(sock);
         learnJidPairs(msg.key.participant, msg.key.participantAlt);
         if (!isGroup) learnJidPairs(jid, msg.key.remoteJidAlt);
-        const isOwner = fromMe
+        const isRealOwner = fromMe
             || sameUser(sender, `${selfDigits}@s.whatsapp.net`)
             || sameUser(msg.key.participantAlt, `${selfDigits}@s.whatsapp.net`);
         let senderMentionPromise = null;
@@ -1849,6 +1857,18 @@ function createMiniBot({
             if (!senderMentionPromise) senderMentionPromise = senderMention(sock, msg, sender, jid, isGroup);
             return senderMentionPromise;
         };
+        // Sudo users (per-user, set by real owner via .addsudo) can use owner
+        // commands + private mode, except .addsudo/.delsudo/.sudolist/.setowner.
+        let isSudo = false;
+        if (!isRealOwner && settings.sudoUsers.length) {
+            const senderPn = resolvePhoneJid(msg.key.participantAlt, !isGroup ? msg.key.remoteJidAlt : '', sender, !isGroup ? jid : '');
+            if (senderPn) isSudo = settings.sudoUsers.includes(digits(senderPn));
+            else if (isLidJid(sender)) {
+                const mention = await getSenderMention().catch(() => null);
+                if (mention?.isPhone) isSudo = settings.sudoUsers.includes(digits(mention.jid));
+            }
+        }
+        const isOwner = isRealOwner || isSudo;
 
         // 2. Auto-read incoming messages
         if (!fromMe && !isNewsletter && settings.autoReadMode !== 'off') {
@@ -1955,7 +1975,7 @@ function createMiniBot({
         if (!cmd) return;
 
         // Private mode: only owner can run commands
-        if (settings.mode === 'private' && !isOwner) return;
+        if (settings.mode === 'private' && !isOwner) return; // owner + sudo only
 
         const reply = (text, extra = {}) =>
             sock.sendMessage(jid, { text: toSerifBoldItalic(text), ...extra }, { quoted: msg });
@@ -2190,7 +2210,7 @@ function createMiniBot({
                 const rawReply = (text) => sock.sendMessage(jid, { text }, { quoted: msg });
                 const needText = async () => { if (!input) { await reply(`❌ Usage: ${prefix}${cmd} <text>`); return true; } return false; };
                 if (cmd === 'repo') { await reply(`🤖 *${settings.botName}*\n🌐 https://minibot.junex.space\n📡 APIs: https://apisite.junex.space\n👑 By Supreme | JuneX`); return; }
-                if (cmd === 'ownerinfo') { await reply(`👑 *Owner:* @${phone}\n🤖 *Bot:* ${settings.botName}\n🌐 https://minibot.junex.space`, { mentions: [`${phone}@s.whatsapp.net`] }); return; }
+                if (cmd === 'ownerinfo') { await reply(`👑 *Owner:* ${settings.ownerName || sock?.user?.name || `@${phone}`}\n📱 @${phone}\n🤖 *Bot:* ${settings.botName}\n🌐 https://minibot.junex.space`, { mentions: [`${phone}@s.whatsapp.net`] }); return; }
                 if (cmd === 'time') { await reply(`🕐 ${new Date().toLocaleTimeString('en-GB', { timeZone: 'Africa/Nairobi' })} (Africa/Nairobi)`); return; }
                 if (cmd === 'date') { await reply(`📅 ${new Date().toLocaleDateString('en-GB', { timeZone: 'Africa/Nairobi', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}`); return; }
                 if (cmd === 'myid') {
@@ -2282,8 +2302,46 @@ function createMiniBot({
             }
 
             // ── Important owner commands (per-user owner = paired number) ──
-            if (['setbotname','settings','block','unblock','delete','react','leave','setsticker','setmenustyle','setmenuimage','setprofile','getprofile'].includes(cmd)) {
+            if (['setbotname','settings','block','unblock','delete','react','leave','setsticker','setmenustyle','setmenuimage','setprofile','getprofile','addsudo','delsudo','sudolist','setowner'].includes(cmd)) {
                 if (!isOwner) { await reply('❌ Owner only.'); return; }
+                if (['addsudo','delsudo','sudolist','setowner'].includes(cmd) && !isRealOwner) {
+                    await reply('❌ Real owner only. Sudo cannot manage sudo/owner name.'); return;
+                }
+                if (cmd === 'setowner') {
+                    const name = String(rawArg || '').trim().slice(0, 40);
+                    if (!name) { await reply(`👑 Owner name: *${settings.ownerName || sock?.user?.name || phone}*\nUsage: ${prefix}setowner <name>\n${prefix}setowner reset`); return; }
+                    if (['reset', 'off', 'default', 'remove'].includes(name.toLowerCase())) {
+                        setSettings({ ownerName: '' }); await reply('✅ Owner name reset to WhatsApp name.'); return;
+                    }
+                    setSettings({ ownerName: name }); await reply(`✅ Owner name set: *${name}*`); return;
+                }
+                if (cmd === 'sudolist') {
+                    if (!settings.sudoUsers.length) { await reply(`👑 *Sudo users:* none\nAdd: ${prefix}addsudo @user|reply|number`); return; }
+                    await reply(`👑 *Sudo users (${settings.sudoUsers.length}):*\n` + settings.sudoUsers.map((n, i) => `${i + 1}. @${n}`).join('\n'),
+                        { mentions: settings.sudoUsers.map((n) => `${n}@s.whatsapp.net`) });
+                    return;
+                }
+                if (cmd === 'addsudo' || cmd === 'delsudo') {
+                    const ctx = getQuotedContext(msg);
+                    let target = ctx?.mentionedJid?.[0] || ctx?.participant || null;
+                    if (!target && args[0]) { const n = String(args[0]).replace(/\D/g, ''); if (n.length >= 7) target = `${n}@s.whatsapp.net`; }
+                    if (!target && !isGroup && !sameUser(jid, `${phone}@s.whatsapp.net`)) target = jid;
+                    if (!target) { await reply(`❌ Usage: ${prefix}${cmd} @user | reply | number`); return; }
+                    const mention = await resolveMentionTarget(sock, target, isGroup ? { groupJid: jid } : null);
+                    if (!mention.isPhone) { await reply(`❌ Could not resolve real number. Use ${prefix}${cmd} <number with country code>`); return; }
+                    const num = digits(mention.jid);
+                    if (num === digits(phone)) { await reply('❌ Owner is already owner, no sudo needed.'); return; }
+                    const list = [...settings.sudoUsers];
+                    if (cmd === 'addsudo') {
+                        if (list.includes(num)) { await reply(`ℹ️ @${num} is already sudo.`, { mentions: [mention.jid] }); return; }
+                        if (list.length >= 20) { await reply('❌ Sudo limit reached (20). Remove one first.'); return; }
+                        list.push(num); setSettings({ sudoUsers: list });
+                        await reply(`✅ @${num} added as sudo.\nThey can use owner commands (except addsudo/delsudo/setowner).`, { mentions: [mention.jid] }); return;
+                    }
+                    if (!list.includes(num)) { await reply(`ℹ️ @${num} is not sudo.`, { mentions: [mention.jid] }); return; }
+                    setSettings({ sudoUsers: list.filter((n) => n !== num) });
+                    await reply(`✅ @${num} removed from sudo.`, { mentions: [mention.jid] }); return;
+                }
                 if (cmd === 'setmenustyle') {
                     const style = String(args[0] || '').trim();
                     if (!['1', '2', '3'].includes(style)) {
@@ -2354,13 +2412,14 @@ function createMiniBot({
                     await reply([
                         `⚙️ *${settings.botName} Settings*`,
                         `┃ Prefix: [ ${prefix || 'none'} ]`, `┃ Mode: ${settings.mode}`,
-                        `┃ Owner: @${phone}`, `┃ Platform: ${detectPlatform()}`,
+                        `┃ Owner: ${settings.ownerName || sock?.user?.name || phone} (@${phone})`, `┃ Platform: ${detectPlatform()}`,
+                        `┃ Sudo: ${settings.sudoUsers.length ? settings.sudoUsers.map((n) => '@' + n).join(', ') : 'none'}`, 
                         `┃ Sticker: ${settings.stickerPack || settings.botName} | ${settings.stickerAuthor || settings.botName}`,
                         `┃ Menu style: ${settings.menuStyle} · Menu image: ${settings.menuImageFile || settings.menuImageUrl ? 'custom' : 'default'}`,
                         `┃ Antidelete: ${settings.antiDeleteMode} · Antiedit: ${settings.antiEditMode}`,
                         `┃ Anticall: ${settings.antiCall ? settings.antiCallAction : 'off'} · Autoread: ${settings.autoReadMode}`,
                         `┃ Uptime: ${fmtUptime(Date.now() - (getConnectedAt() || Date.now()))}`,
-                    ].join('\n'), { mentions: [`${phone}@s.whatsapp.net`] });
+                    ].join('\n'), { mentions: [`${phone}@s.whatsapp.net`, ...settings.sudoUsers.map((n) => `${n}@s.whatsapp.net`)] });
                     return;
                 }
                 if (cmd === 'leave') {
@@ -2397,7 +2456,7 @@ function createMiniBot({
                 const msgTsMs = msg.messageTimestamp ? Number(msg.messageTimestamp) * 1000 : Date.now();
                 const diff = Date.now() - msgTsMs;
                 const speed = (diff > 0 && diff < 60000) ? diff : 1;
-                const ownerName = sock?.user?.name || phone;
+                const ownerName = settings.ownerName || sock?.user?.name || phone;
                 const totalMem = os.totalmem();
                 const botMem = process.memoryUsage().rss;
                 const sysUsed = totalMem - os.freemem();

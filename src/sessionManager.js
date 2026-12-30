@@ -571,7 +571,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                         const userRec = authStore.getUser(sess.phone);
                         const prefix = userRec?.botSettings?.prefix || config.botPrefix || '.';
                         const botName = userRec?.botSettings?.botName || config.brandName || 'June Mini';
-                        const ownerName = sock.user?.name || sess.displayName || sess.phone;
+                        const ownerName = userRec?.botSettings?.ownerName || sock.user?.name || sess.displayName || sess.phone;
                         const platform = process.env.P_SERVER_UUID || process.env.SERVER_MEMORY ? 'Pterodactyl'
                             : process.env.RENDER ? 'Render' : process.env.HEROKU_APP_NAME ? 'Heroku' : 'Linux VPS';
                         const connectedTime = new Date().toLocaleString('en-GB', {
