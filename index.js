@@ -22,8 +22,37 @@ if (
     let child = null;
     let shuttingDown = false;
 
+    // V8 sizes its default heap from the HOST's RAM, not our cgroup. On a 512MB-1GB
+    // panel container that means it grows past the cap and the kernel SIGKILLs the
+    // worker (exit 137 "Out of memory: true") instead of collecting garbage. Pin the
+    // heap just under the container limit so V8 GCs — or, at worst, aborts with a
+    // readable "heap out of memory" instead of vanishing.
+    const heapCapArg = (() => {
+        try {
+            if (/--max-old-space-size/.test(String(process.env.NODE_OPTIONS || ''))) return null;
+            const fsMod = require('fs');
+            const read = (f) => {
+                try {
+                    const raw = fsMod.readFileSync(f, 'utf8').trim();
+                    if (!raw || raw === 'max') return 0;
+                    const n = Number(raw);
+                    return Number.isFinite(n) && n > 0 && n < 1e15 ? n : 0;
+                } catch (_) { return 0; }
+            };
+            const limit = read('/sys/fs/cgroup/memory.max') ||
+                read('/sys/fs/cgroup/memory/memory.limit_in_bytes') ||
+                (Number(process.env.MEMORY_LIMIT || 0) * 1024 * 1024) || 0;
+            if (!limit) return null;
+            const heapMb = Math.max(128, Math.min(4096, Math.floor((limit / 1024 / 1024) * 0.6)));
+            return `--max-old-space-size=${heapMb}`;
+        } catch (_) {
+            return null;
+        }
+    })();
+    const childArgs = [...(heapCapArg ? [heapCapArg] : []), __filename, ...process.argv.slice(2)];
+
     const launch = () => {
-        child = spawn(process.execPath, [__filename, ...process.argv.slice(2)], {
+        child = spawn(process.execPath, childArgs, {
             stdio: 'inherit',
             env: { ...process.env, JUNE_CHILD_WORKER: '1' },
         });
