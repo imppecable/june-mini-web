@@ -181,7 +181,7 @@ function extractDownloadUrl(data) {
 
 /**
  * June-X Ultra sequential audio download chain:
- *   1. Junex API (when JUNEX_API_KEY env is configured)
+ *   1. Junex API (in-file default key, JUNEX_API_KEY env overrides)
  *   2. ApiSupreme (/media/ytmp3)
  *   3. CypherX (/download?type=audio)
  */
@@ -224,7 +224,7 @@ async function resolvePlayAudio(searchQuery, { fetchImpl = globalThis.fetch } = 
     const errors = [];
 
     // Leg 1: Junex (if configured)
-    const junexKey = String(process.env.JUNEX_API_KEY || process.env.JUNEX_APIS_KEY || '').trim();
+    const junexKey = String(process.env.JUNEX_API_KEY || process.env.JUNEX_APIS_KEY || 'live_t1prDZ').trim(); // in-file default (Supreme), env overrides
     if (junexKey) {
         try {
             const base = isHttpUrl(process.env.JUNEX_API_BASE)
