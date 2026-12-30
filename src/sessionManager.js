@@ -804,6 +804,18 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         }
 
         const existing = sessions.get(phone);
+        // Idempotent retry: a pairing already in flight for this number
+        // returns the same code instead of destroying the live socket
+        // (double-tap / refresh used to invalidate the code just shown).
+        if (existing && existing.state === 'pairing' && existing.pairingCode) {
+            return {
+                ok: true, phone, code: existing.pairingCode, status: 'pairing',
+                expiresInSec: Math.floor(config.pairingTtlMs / 1000), generatedPassword: null,
+            };
+        }
+        if (existing && existing.state === 'pairing' && existing.pairPromise) {
+            return existing.pairPromise;
+        }
         if (existing && existing.state === 'connected') {
             // Already paired: never change the password or grant chat from
             // a pairing request — the account password login is required.
@@ -853,30 +865,57 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         }, config.pairingTtlMs);
         sess.pairTimer.unref?.();
 
-        try {
-            const { sock } = await connectSessionSocket(sess, { isFreshPair: true });
-            // Wait briefly for Noise handshake before requesting pairing code (real Baileys needs ~1.2s).
-            if (typeof sock.requestPairingCode !== 'function') {
-                throw new Error('Pairing code not supported by socket');
+        // requestPairingCode() waits for the Noise handshake internally, but
+        // if that handshake dies the promise can hang forever — so race it
+        // with a timeout and retry once on a fresh socket + fresh auth.
+        const attemptPairing = async () => {
+            let lastErr = null;
+            for (let attempt = 1; attempt <= 2; attempt++) {
+                try {
+                    const { sock } = await connectSessionSocket(sess, { isFreshPair: true });
+                    if (!sock || typeof sock.requestPairingCode !== 'function') {
+                        throw new Error('Pairing code not supported by socket');
+                    }
+                    const rawCode = await Promise.race([
+                        sock.requestPairingCode(phone),
+                        sleep(20000).then(() => { throw new Error('WhatsApp pairing timed out, please try again'); }),
+                    ]);
+                    const formatted = String(rawCode || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+                    if (formatted.length !== 8) throw new Error('WhatsApp returned an invalid pairing code');
+                    const code = `${formatted.slice(0, 4)}-${formatted.slice(4)}`;
+                    sess.pairingCode = code;
+                    return {
+                        ok: true,
+                        phone,
+                        code,
+                        status: 'pairing',
+                        expiresInSec: Math.floor(config.pairingTtlMs / 1000),
+                        generatedPassword: null,
+                    };
+                } catch (err) {
+                    lastErr = err;
+                    if (attempt >= 2 || sess.destroyed) break;
+                    // Fresh auth for the retry: a half-registered creds.me
+                    // would make the next socket try to log in, not pair.
+                    try { sess.sock?.end?.(); } catch (_) {}
+                    try { sess.sock?.ws?.close?.(); } catch (_) {}
+                    sess.sock = null;
+                    try { fs.rmSync(sessionPaths(phone).authDir, { recursive: true, force: true }); } catch (_) {}
+                    await sleep(1000);
+                }
             }
-            if (!socketFactory) await sleep(1500);
-            const rawCode = await sock.requestPairingCode(phone);
-            const formatted = String(rawCode || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
-            const code = formatted.length === 8 ? `${formatted.slice(0, 4)}-${formatted.slice(4)}` : formatted;
-            sess.pairingCode = code;
-            return {
-                ok: true,
-                phone,
-                code,
-                status: 'pairing',
-                expiresInSec: Math.floor(config.pairingTtlMs / 1000),
-                generatedPassword: null,
-            };
+            throw lastErr || new Error('Failed to generate WhatsApp pairing code');
+        };
+        sess.pairPromise = attemptPairing();
+        try {
+            return await sess.pairPromise;
         } catch (err) {
             await removeSession(phone, { deleteFiles: true, deleteUser: false });
             const e = new Error(err?.message || 'Failed to generate WhatsApp pairing code');
             e.status = 500;
             throw e;
+        } finally {
+            sess.pairPromise = null;
         }
     }
 

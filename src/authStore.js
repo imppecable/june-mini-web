@@ -12,7 +12,8 @@ const ADMIN_TTL_MS = 2 * 60 * 60 * 1000;        // 2 hours
 const MAX_SAVED_ACCOUNTS = 5;
 
 function normalizePhone(input) {
-    return String(input || '').replace(/[^0-9]/g, '');
+    const digits = String(input || '').replace(/[^0-9]/g, '');
+    return digits.startsWith('00') ? digits.slice(2) : digits;
 }
 
 function isValidPhone(phone) {

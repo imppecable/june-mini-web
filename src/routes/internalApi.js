@@ -9,12 +9,12 @@ function createInternalRouter({ config, sessionManager, workerAgent, updater }) 
     const json = express.json({ limit: '64kb' });
 
     function requireClusterSecret(req, res, next) {
-        if (!config.clusterSecret) return res.status(403).json({ ok: false, error: 'forbidden' });
+        if (!config.clusterSecret) return res.status(403).json({ ok: false, error: 'CLUSTER_SECRET is not set on this worker' });
         const provided = req.headers['x-cluster-secret'];
         if (typeof provided === 'string' && safeEqual(provided, config.clusterSecret)) {
             return next();
         }
-        return res.status(403).json({ ok: false, error: 'forbidden' });
+        return res.status(403).json({ ok: false, error: 'CLUSTER_SECRET mismatch between hub and worker' });
     }
 
     router.get('/internal/health', requireClusterSecret, (req, res) => {

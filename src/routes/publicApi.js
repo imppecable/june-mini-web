@@ -60,7 +60,7 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
                 return res.status(503).json({ ok: false, error: 'Server is in maintenance mode. Please check back soon.' });
             }
             const ip = getClientIp(req);
-            const ipHit = pairIpLimiter.check(ip);
+            const ipHit = pairIpLimiter.peek(ip);
             if (!ipHit.allowed) {
                 res.setHeader('Retry-After', String(ipHit.retryAfterSec));
                 return res.status(429).json({
@@ -82,7 +82,7 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
             const pwdErr = password ? authStore.validatePasswordStrength(password, phone) : null;
             if (pwdErr) return res.status(400).json({ ok: false, error: pwdErr });
 
-            const phoneHit = pairPhoneLimiter.check(phone);
+            const phoneHit = pairPhoneLimiter.peek(phone);
             if (!phoneHit.allowed) {
                 res.setHeader('Retry-After', String(phoneHit.retryAfterSec));
                 return res.status(429).json({
@@ -116,6 +116,7 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
 
             if (target.local) {
                 const result = await sessionManager.startPairingCode(phone, password || null);
+                if (!result.alreadyConnected && result.code) { pairIpLimiter.record(ip); pairPhoneLimiter.record(phone); }
                 if (result.alreadyConnected) {
                     return res.json({ ...result, requireLogin: true, nodeId: config.nodeId, webUrl: '/login' });
                 }
@@ -129,6 +130,7 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
             }
 
             const remote = await cluster.forwardPairCode(target, phone, password || null);
+            if (remote && !remote.alreadyConnected && remote.code) { pairIpLimiter.record(ip); pairPhoneLimiter.record(phone); }
             return res.json({
                 ...remote,
                 webUrl: `${target.url}/login`,
