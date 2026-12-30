@@ -6491,64 +6491,102 @@ html.kb-open .rec-bar {
   gap: 8px;
 }
 
-/* Chat Wallpapers selected from Settings -> Chats */
+/* ── Chat Wallpapers (Settings -> Chats) ───────────────────────────────────
+   Each wallpaper is described by two custom properties on <html> so the tint
+   can be painted on more than one surface. That's what lets the composer sit
+   on the same continuous wallpaper as the message list on phones (see the
+   max-width block at the end of this section), exactly like WhatsApp Android,
+   while the pill and the mic/send circles keep their own colours. */
+[data-wallpaper="solid"] {
+  --wall-image: none;
+}
+
+[data-wallpaper="ocean"] {
+  --wall-color: #0b1e2d;
+}
+
+[data-wallpaper="emerald"] {
+  --wall-color: #0a221c;
+}
+
+[data-wallpaper="plum"] {
+  --wall-color: #1b1226;
+}
+
+[data-theme="light"][data-wallpaper="ocean"] {
+  --wall-color: #dcebf5;
+}
+
+[data-theme="light"][data-wallpaper="emerald"] {
+  --wall-color: #dcf2ea;
+}
+
+[data-theme="light"][data-wallpaper="plum"] {
+  --wall-color: #ebe2f5;
+}
+
 [data-wallpaper="solid"] .messages-wrap::before {
   opacity: 0 !important;
 }
 
-[data-wallpaper="ocean"] .messages-wrap {
-  background-color: #0b1e2d;
-}
-
-[data-wallpaper="emerald"] .messages-wrap {
-  background-color: #0a221c;
-}
-
-[data-wallpaper="plum"] .messages-wrap {
-  background-color: #1b1226;
-}
-
-[data-theme="light"][data-wallpaper="ocean"] .messages-wrap {
-  background-color: #dcebf5;
-}
-
-[data-theme="light"][data-wallpaper="emerald"] .messages-wrap {
-  background-color: #dcf2ea;
-}
-
-[data-theme="light"][data-wallpaper="plum"] .messages-wrap {
-  background-color: #ebe2f5;
-}
-
 /* ── Christmas / Winter Chat Wallpapers ─────────────────────────────────── */
-[data-wallpaper="festive_pine"] .messages-wrap {
-  background-color: #071e17;
-  background-image:
+[data-wallpaper="festive_pine"] {
+  --wall-color: #071e17;
+  --wall-image:
     radial-gradient(620px 380px at 18% 12%, rgba(0, 168, 132, 0.09), transparent 62%),
     radial-gradient(480px 340px at 88% 88%, rgba(214, 48, 76, 0.06), transparent 62%),
     radial-gradient(360px 260px at 78% 14%, rgba(56, 189, 248, 0.05), transparent 60%);
 }
 
-[data-theme="light"][data-wallpaper="festive_pine"] .messages-wrap {
-  background-color: #e3f2ec;
-  background-image:
+[data-theme="light"][data-wallpaper="festive_pine"] {
+  --wall-color: #e3f2ec;
+  --wall-image:
     radial-gradient(600px 360px at 18% 12%, rgba(0, 168, 132, 0.07), transparent 62%),
     radial-gradient(440px 320px at 88% 88%, rgba(37, 99, 235, 0.05), transparent 62%),
     radial-gradient(360px 240px at 78% 14%, rgba(0, 168, 132, 0.06), transparent 60%);
 }
 
-[data-wallpaper="winter_frost"] .messages-wrap {
-  background-color: #0c1926;
-  background-image:
+[data-wallpaper="winter_frost"] {
+  --wall-color: #0c1926;
+  --wall-image:
     radial-gradient(640px 400px at 50% 0%, rgba(125, 211, 252, 0.07), transparent 60%),
     radial-gradient(480px 340px at 90% 92%, rgba(56, 189, 248, 0.06), transparent 62%);
 }
 
-[data-theme="light"][data-wallpaper="winter_frost"] .messages-wrap {
-  background-color: #e8f1f8;
-  background-image:
+[data-theme="light"][data-wallpaper="winter_frost"] {
+  --wall-color: #e8f1f8;
+  --wall-image:
     radial-gradient(640px 380px at 50% 0%, rgba(56, 189, 248, 0.07), transparent 60%),
     radial-gradient(480px 320px at 90% 92%, rgba(0, 168, 132, 0.06), transparent 62%);
+}
+
+.messages-wrap {
+  background-color: var(--wall-color);
+  background-image: var(--wall-image);
+}
+
+/* Phones: the wallpaper runs behind the composer too. WhatsApp Android keeps
+   the input bar transparent over the chat background — the floating pill and
+   the mic/send circles stay solid, so the "Type a message" field and the voice
+   button keep their contrast while the band itself matches the wallpaper.
+   Desktop (WhatsApp Web) keeps the flat composer panel, so this is mobile-only. */
+@media (max-width: 768px) {
+  #chat-view {
+    background-color: var(--wall-color);
+    background-image: var(--wall-image);
+  }
+
+  .messages-wrap {
+    background-color: transparent;
+    background-image: none;
+  }
+
+  .composer,
+  .rec-bar,
+  .reply-bar {
+    background: transparent;
+    border-top-color: transparent;
+  }
 }
 
 /* ── Opt-in Christmas Festive Mode inside June Chat ─────────────────────── */

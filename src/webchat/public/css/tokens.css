@@ -47,6 +47,10 @@
   --doodle-color: #8696a0;
   --scrollbar: rgba(233,237,239,.25);
   --bg-chat: #0b141a;
+  /* Chat wallpaper tint/image — consumed by .messages-wrap AND, on phones, by
+     #chat-view so the composer bar can share the same continuous wallpaper. */
+  --wall-color: #0b141a;
+  --wall-image: none;
 }
 
 [data-theme="light"] {
@@ -95,6 +99,8 @@
   --doodle-color: #7d7264;
   --scrollbar: rgba(17,27,33,.22);
   --bg-chat: #efeae2;
+  --wall-color: #efeae2;
+  --wall-image: none;
 }
 
 :root {
