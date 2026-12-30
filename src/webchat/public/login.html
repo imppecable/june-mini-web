@@ -1,6 +1,8 @@
 <!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
+<script>/* June Mini theme init */try{var __jt=localStorage.getItem('june_web_theme');document.documentElement.dataset.theme=(__jt==='light'||__jt==='dark')?__jt:'dark';}catch(_){document.documentElement.dataset.theme='dark';}</script>
+
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>June-X · Web Chat Login</title>
@@ -262,7 +264,7 @@ button:focus-visible, .btn:focus-visible, a[class*="btn"]:focus-visible {
 </style>
 </head>
 <body>
-<div class="official-strip" aria-label="June Mini Official"><span>June Mini</span><strong>Official</strong><span>Secure WhatsApp Platform</span></div>
+<div class="official-strip" aria-label="June Mini Official"><span>June Mini</span><strong>Official</strong><span>Secure WhatsApp Platform</span><button class="theme-toggle" type="button" aria-label="Toggle light or black theme">☀ Light theme</button></div>
 
   <form class="card" id="form" novalidate>
     <div class="brand">
@@ -340,5 +342,29 @@ document.getElementById('form').addEventListener('submit', async (e) => {
 });
 </script>
 <div class="credit-footer">© By Odofin Black & SL(supreme Lord)</div>
+
+<style id="june-mini-theme-fix">
+/* June Mini official light + black themes, padded rectangular buttons */
+:root,[data-theme="dark"]{color-scheme:dark;--bg:#000;--bg-2:#020617;--card:rgba(8,12,24,.90);--card-solid:#050505;--surface:#050505;--input:rgba(2,6,23,.86);--border:rgba(56,189,248,.30);--border-soft:rgba(147,197,253,.16);--text:#f8fafc;--sub:#a9bed8;--muted:#a9bed8;--accent:#2563eb;--accent-bright:#38bdf8;--accent-hover:#38bdf8;--sky:#38bdf8;--gold:#38bdf8;--page-bg:radial-gradient(900px 520px at 15% -10%,rgba(37,99,235,.34),transparent 60%),radial-gradient(760px 460px at 100% 0,rgba(14,165,233,.20),transparent 55%),linear-gradient(180deg,#020617,#000 55%);--panel:linear-gradient(145deg,rgba(23,37,84,.72),rgba(0,0,0,.92) 62%);--strip:linear-gradient(90deg,rgba(23,37,84,.94),rgba(0,0,0,.90) 58%,rgba(12,74,110,.62));--strip-text:#bae6fd;--shadow:0 22px 56px rgba(0,0,0,.48)}
+[data-theme="light"]{color-scheme:light;--bg:#eaf4ff;--bg-2:#dbeafe;--card:rgba(255,255,255,.94);--card-solid:#fff;--surface:#fff;--input:#fff;--border:rgba(37,99,235,.28);--border-soft:rgba(37,99,235,.16);--text:#0b1b33;--sub:#526b8a;--muted:#526b8a;--accent:#2563eb;--accent-bright:#0284c7;--accent-hover:#1d4ed8;--sky:#0284c7;--gold:#0284c7;--page-bg:radial-gradient(900px 520px at 12% -10%,rgba(56,189,248,.34),transparent 60%),radial-gradient(760px 460px at 100% 0,rgba(37,99,235,.20),transparent 55%),linear-gradient(180deg,#f8fcff,#eaf4ff 58%,#dbeafe);--panel:linear-gradient(145deg,rgba(255,255,255,.98),rgba(219,234,254,.88));--strip:linear-gradient(90deg,#dbeafe,#fff 58%,#bae6fd);--strip-text:#075985;--shadow:0 22px 50px rgba(37,99,235,.16)}
+html{background:var(--bg)!important}body{background:var(--page-bg)!important;color:var(--text)!important;transition:background .25s ease,color .25s ease}
+.official-strip{background:var(--strip)!important;color:var(--strip-text)!important;border-color:var(--border)!important;box-shadow:var(--shadow)!important;flex-wrap:wrap}
+.card,.panel,.login-card,.box,.kpi,.stat,.step,.head,.topbar,.table-wrap{background:var(--panel)!important;color:var(--text)!important;border-color:var(--border)!important;box-shadow:var(--shadow)!important}
+h1,h2,h3,h4,label,strong{color:var(--text)}p,.sub,.muted,.kpi-lbl,.stat-lbl,small{color:var(--sub)}
+input,select,textarea{background:var(--input)!important;color:var(--text)!important;border:1px solid var(--border)!important;border-radius:0!important;padding:14px 16px!important}
+input::placeholder,textarea::placeholder{color:var(--muted)!important;opacity:.85}
+th{background:rgba(37,99,235,.16)!important;color:var(--sky)!important}td{color:var(--text);border-bottom-color:var(--border-soft)!important}tr:hover td{background:rgba(37,99,235,.08)!important}
+.credit-footer{color:var(--sky)!important;text-shadow:none!important}
+button,.btn,.button,.submit-btn,.pill-link,.channel-link,input[type="button"],input[type="submit"],a[class*="btn"]{border-radius:0!important;padding:14px 26px!important;min-height:50px!important;display:inline-flex!important;align-items:center!important;justify-content:center!important;gap:9px!important;line-height:1.2!important;font-weight:800!important;box-sizing:border-box!important}
+.btn.primary,.primary,button[type="submit"],.submit-btn{background:linear-gradient(135deg,#2563eb,#0284c7)!important;color:#fff!important;border-color:rgba(56,189,248,.55)!important}
+[data-theme="light"] button:not(.primary):not([type="submit"]),[data-theme="light"] .btn:not(.primary),[data-theme="light"] .pill-link,[data-theme="light"] .channel-link{background:rgba(255,255,255,.92)!important;color:#075985!important;border-color:rgba(37,99,235,.35)!important;box-shadow:0 10px 24px rgba(37,99,235,.12)!important}
+[data-theme="dark"] button:not(.primary):not([type="submit"]),[data-theme="dark"] .btn:not(.primary),[data-theme="dark"] .pill-link,[data-theme="dark"] .channel-link{background:linear-gradient(180deg,rgba(15,23,42,.96),rgba(2,6,23,.96))!important;color:#e0f2fe!important}
+button:hover,.btn:hover,.submit-btn:hover,.pill-link:hover,.channel-link:hover{transform:translateY(-1px);border-color:#38bdf8!important}
+.theme-toggle{margin-left:auto;padding:12px 20px!important;min-height:46px!important;letter-spacing:.08em;text-transform:uppercase;font-size:.72rem!important;cursor:pointer}
+@media(max-width:640px){button,.btn,.submit-btn,.pill-link,.channel-link{padding:13px 20px!important}.theme-toggle{margin-left:0;width:100%}}
+</style>
+<script id="june-mini-theme-toggle-script">
+(function(){var btn=document.querySelector('.theme-toggle');function paint(t){document.documentElement.dataset.theme=t;try{localStorage.setItem('june_web_theme',t)}catch(_){}var m=document.querySelector('meta[name="theme-color"]');if(m)m.content=t==='light'?'#eaf4ff':'#000000';if(btn){btn.textContent=t==='light'?'🌙 Black theme':'☀ Light theme';btn.setAttribute('aria-pressed',t==='light'?'true':'false');}}paint(document.documentElement.dataset.theme==='light'?'light':'dark');if(btn)btn.addEventListener('click',function(){paint(document.documentElement.dataset.theme==='light'?'dark':'light')});})();
+</script>
 </body>
 </html>
