@@ -7292,6 +7292,180 @@ test('34. Security headers, auto-dismiss read notifications, live edited-text no
     }
 });
 
+test('35. Channel avatar sanitization/fallback/no-store 404, non-blocking channel feed render & crisp channel action buttons', async () => {
+    const { proto: waProto } = require('@whiskeysockets/baileys');
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-35-'));
+    const mock = createMockSocketFactory();
+    const phone = '2348088899935';
+    const dualPicChan = '120363410755199140@newsletter';
+    const expiredPicChan = '120363413231189335@newsletter';
+    const missingPicChan = '120363430738394030@newsletter';
+    const slowCounterChan = '120363404082008434@newsletter';
+
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+    const cleanFullUrl = 'https://pps.whatsapp.net/m1/v/t24/AQPsZEMBQ79JfDNnu8Bs5H1D?stp=dst-jpg_tt6&ccb=10-5&oh=01_Q5Aa6QFRCgitbu3yR5BH&oe=6B394FD8&_nc_sid=5e03e0&_nc_cat=109';
+    const corruptedDualUrl = `${cleanFullUrl}/m1/v/t24/AQPsZEMBQ79JfDNnu8Bs5H1D?stp=dst-jpg_s192x192_tt6&ccb=10-5&oh=01_`;
+    const expiredSignedUrl = 'https://pps.whatsapp.net/m1/v/t24/AQExpiredSig1234567890?stp=dst-jpg_tt6&ccb=10-5&oh=01_ExpiredSig9999999999&oe=60000000&_nc_sid=5e03e0&_nc_cat=106';
+    const freshSignedUrl = 'https://pps.whatsapp.net/m1/v/t24/AQFreshSig123456789012?stp=dst-jpg_tt6&ccb=10-5&oh=01_FreshSig111111111111&oe=6B395100&_nc_sid=5e03e0&_nc_cat=106';
+
+    const origFetch = global.fetch;
+    const fetchedAvatarUrls = [];
+    global.fetch = async (url, opts) => {
+        const s = String(url);
+        if (s.startsWith('https://pps.whatsapp.net/')) {
+            fetchedAvatarUrls.push(s);
+            if (s === cleanFullUrl || s === freshSignedUrl) {
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: { get: (h) => (String(h).toLowerCase() === 'content-type' ? 'image/jpeg' : null) },
+                    arrayBuffer: async () => fakeJpeg,
+                };
+            }
+            return {
+                ok: false,
+                status: 403,
+                headers: { get: () => 'text/plain' },
+                arrayBuffer: async () => Buffer.from('URL signature expired'),
+            };
+        }
+        return origFetch(url, opts);
+    };
+
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        nodeId: 'Node-N35',
+        socketFactory: mock.factory,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        const pairRes = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'chan-test-password' },
+        });
+        assert.equal(pairRes.status, 200);
+        const sock = mock.sockets.get(phone);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
+        sock.ev.emit('connection.update', { connection: 'open' });
+        const claim = await reqJson(base, `/api/hub/pair/${phone}`, {
+            headers: { 'x-pair-token': pairRes.json.pairToken },
+        });
+        const cookie = claim.cookie;
+        await new Promise((r) => setTimeout(r, 60));
+
+        let expiredMetaCalls = 0;
+        sock.newsletterMetadata = async (_type, jid) => {
+            const target = jid || _type;
+            if (target === dualPicChan) {
+                return {
+                    id: dualPicChan,
+                    name: 'VELVORA',
+                    subscribers: 1163,
+                    role: 'SUBSCRIBER',
+                    picture: { url: corruptedDualUrl },
+                };
+            }
+            if (target === expiredPicChan) {
+                expiredMetaCalls++;
+                return {
+                    id: expiredPicChan,
+                    name: 'FEI LAB',
+                    subscribers: 1692,
+                    role: 'SUBSCRIBER',
+                    // 1st call returns expired URL (403); forced refresh returns fresh signed URL (200)!
+                    picture: { url: expiredMetaCalls === 1 ? expiredSignedUrl : freshSignedUrl },
+                };
+            }
+            if (target === missingPicChan) {
+                return { id: missingPicChan, name: 'Test 400', subscribers: 1, role: 'OWNER' };
+            }
+            if (target === slowCounterChan) {
+                return { id: slowCounterChan, name: 'Slow Counters', subscribers: 500, role: 'SUBSCRIBER' };
+            }
+            return null;
+        };
+        sock.profilePictureUrl = async () => {
+            const err = new Error('item-not-found');
+            err.data = 404;
+            throw err;
+        };
+
+        // 1. Corrupted back-to-back binary picture URL heals automatically & serves JPEG 200!
+        const avDualResp = await origFetch(`${base}/api/avatar?jid=${encodeURIComponent(dualPicChan)}`, { headers: { Cookie: cookie } });
+        assert.equal(avDualResp.status, 200, 'corrupted back-to-back channel picture URL is sanitized and served as 200');
+        assert.ok(String(avDualResp.headers.get('content-type') || '').includes('image/jpeg'));
+        assert.deepEqual(Buffer.from(await avDualResp.arrayBuffer()), fakeJpeg);
+        assert.ok(fetchedAvatarUrls.includes(cleanFullUrl), 'fetched clean sanitized single URL');
+        assert.ok(!fetchedAvatarUrls.includes(corruptedDualUrl), 'never fetched concatenated Franken-URL');
+
+        // 2. Expired signed picture URL (403) automatically triggers forced metadata refresh & succeeds!
+        const avExpResp = await origFetch(`${base}/api/avatar?jid=${encodeURIComponent(expiredPicChan)}`, { headers: { Cookie: cookie } });
+        assert.equal(avExpResp.status, 200, 'expired 403 channel avatar refreshes metadata and succeeds');
+        assert.ok(expiredMetaCalls >= 2, 'forced a fresh newsletterMetadata lookup after 403');
+        assert.deepEqual(Buffer.from(await avExpResp.arrayBuffer()), fakeJpeg);
+
+        // 3. Channel without picture returns 404 with Cache-Control: private, no-store (never max-age=3600!)
+        const avMissResp = await origFetch(`${base}/api/avatar?jid=${encodeURIComponent(missingPicChan)}`, { headers: { Cookie: cookie } });
+        assert.equal(avMissResp.status, 404);
+        assert.equal(avMissResp.headers.get('cache-control'), 'private, no-store', 'channel 404 is never cached for 1 hour');
+
+        // 4. Non-blocking channel feed: Step 1 returns posts fast, Step 2 stalls 2.5s -> GET /api/messages still returns posts fast!
+        const nowSec = Math.floor(Date.now() / 1000);
+        const fastPostPt = waProto.Message.encode({ conversation: 'Fast Phase-1 Channel Post!' }).finish();
+        sock.query = async (node) => {
+            const child = Array.isArray(node?.content) ? node.content[0] : null;
+            if (node?.attrs?.to === 's.whatsapp.net' && child?.tag === 'messages' && child?.attrs?.jid === slowCounterChan) {
+                return {
+                    tag: 'iq',
+                    attrs: { type: 'result' },
+                    content: [{
+                        tag: 'messages',
+                        attrs: { jid: slowCounterChan },
+                        content: [{
+                            tag: 'message',
+                            attrs: { id: 'FAST_POST_1', server_id: '201', t: String(nowSec - 30) },
+                            content: [{ tag: 'plaintext', attrs: {}, content: Buffer.from(fastPostPt) }],
+                        }],
+                    }],
+                };
+            }
+            if (node?.attrs?.to === slowCounterChan && child?.tag === 'message_updates') {
+                // Simulate a sluggish 2.5s WhatsApp <message_updates> counter IQ
+                await new Promise((r) => setTimeout(r, 2500));
+                return { tag: 'iq', attrs: { type: 'result' }, content: [] };
+            }
+            return { tag: 'iq', attrs: { type: 'result' }, content: [] };
+        };
+
+        const t0 = Date.now();
+        const chanRes = await reqJson(base, `/api/messages?jid=${encodeURIComponent(slowCounterChan)}`, { cookie });
+        const elapsed1 = Date.now() - t0;
+        assert.equal(chanRes.status, 200);
+        assert.ok(chanRes.json.messages.some((m) => m.text === 'Fast Phase-1 Channel Post!'), 'Phase-1 posts delivered immediately');
+        assert.ok(elapsed1 < 900, `cold channel open did not stall on 2.5s <message_updates> (took ${elapsed1}ms)`);
+
+        // 5. Subsequent open of the now-warm channel takes < 80ms (0ms upstream wait)!
+        const t1 = Date.now();
+        const warmRes = await reqJson(base, `/api/messages?jid=${encodeURIComponent(slowCounterChan)}`, { cookie });
+        const elapsed2 = Date.now() - t1;
+        assert.equal(warmRes.status, 200);
+        assert.ok(warmRes.json.messages.some((m) => m.text === 'Fast Phase-1 Channel Post!'));
+        assert.ok(elapsed2 < 100, `warm channel open returned immediately (took ${elapsed2}ms)`);
+
+        // 6. Verify .channel-icon-btn CSS is not crushed by global pill-button padding rule
+        const css = fs.readFileSync(path.join(__dirname, '..', 'src', 'webchat', 'public', 'css', 'components.css'), 'utf8');
+        assert.ok(/\.channel-icon-btn\s*\{[^}]*padding:\s*0;/.test(css), '.channel-icon-btn sets padding: 0');
+        assert.ok(css.includes(':not(.channel-icon-btn)'), 'global button[class*="-btn"] rule excludes .channel-icon-btn');
+    } finally {
+        global.fetch = origFetch;
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

@@ -779,7 +779,8 @@ export async function loadMessages(force = false) {
   queuedReload = false;
   queuedReloadForce = false;
   try {
-    const r = await api(`/api/messages?jid=${encodeURIComponent(jid)}&limit=200`);
+    const reqLimit = String(jid).endsWith('@newsletter') ? 60 : 200;
+    const r = await api(`/api/messages?jid=${encodeURIComponent(jid)}&limit=${reqLimit}`);
     if (jid !== state.currentJid) return;
 
     const msgs = r.messages || [];
@@ -2370,11 +2371,17 @@ function renderMedia(m) {
 
   if (kind === 'image' || kind === 'sticker') {
     const img = el('img', 'media-img' + (kind === 'sticker' ? ' sticker' : ''));
+    if (kind === 'image' && m.media.thumbnail) {
+      img.style.backgroundImage = `url(${JSON.stringify(m.media.thumbnail)})`;
+      img.style.backgroundSize = 'cover';
+      img.style.backgroundPosition = 'center';
+    }
     img.src = src;
     img.alt = m.text || kind;
     img.loading = 'lazy';
     img.decoding = 'async';
     img.addEventListener('load', () => {
+      if (img.style.backgroundImage) img.style.backgroundImage = '';
       const box = $('messages');
       if (box && (box.scrollHeight - box.scrollTop - box.clientHeight) < 240) {
         box.scrollTop = box.scrollHeight;
@@ -2392,6 +2399,7 @@ function renderMedia(m) {
     wrap.appendChild(img);
   } else if (kind === 'video') {
     const v = el('video', 'media-video');
+    if (m.media.thumbnail) v.poster = m.media.thumbnail;
     v.src = src;
     v.controls = true;
     v.playsInline = true;

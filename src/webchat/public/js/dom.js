@@ -135,15 +135,17 @@ export function avatarInitial(name) {
 
 // Track known-missing avatars so we never repeatedly hit 404 or flash placeholders.
 // Failures EXPIRE: a channel may publish its picture after we first asked, or the
-// worker simply had no metadata yet. Without an expiry the coloured initials
-// stayed forever, until a full reload.
+// worker simply had no metadata yet. Channels use a short 15s retry window so
+// warming channel avatars replace coloured initials quickly without a full reload.
 const AVATAR_RETRY_MS = 10 * 60 * 1000;
+const CHANNEL_AVATAR_RETRY_MS = 15 * 1000;
 const failedAvatars = new Map(); // key -> first-failure timestamp
 
 function avatarFailed(key) {
   const ts = failedAvatars.get(key);
   if (!ts) return false;
-  if (Date.now() - ts < AVATAR_RETRY_MS) return true;
+  const ttl = String(key || '').endsWith('@newsletter') ? CHANNEL_AVATAR_RETRY_MS : AVATAR_RETRY_MS;
+  if (Date.now() - ts < ttl) return true;
   failedAvatars.delete(key);
   return false;
 }

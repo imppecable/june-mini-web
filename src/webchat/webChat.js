@@ -3929,6 +3929,34 @@ function attachChatUI(app, deps) {
         }
     }
 
+    // Heal WhatsApp Channel picture URLs in case a binary w:mex metadata payload
+    // packed full-res and 192x192 preview paths back-to-back (or glued trailing
+    // description / 16-digit timestamp bytes onto `_nc_cat`).
+    function sanitizeChannelPictureUrl(raw) {
+        if (typeof raw !== 'string') return '';
+        let s = raw.trim();
+        if (!s) return '';
+        if (s.startsWith('http://')) s = 'https://' + s.slice(7);
+        else if (s.startsWith('/')) s = 'https://pps.whatsapp.net' + s;
+        if (!s.startsWith('https://')) return '';
+
+        const qIdx = s.indexOf('?');
+        if (qIdx !== -1) {
+            const queryPart = s.slice(qIdx + 1);
+            const secondPath = queryPart.search(/\/(?:m1\/)?v\/t\d+/);
+            if (secondPath !== -1) {
+                s = s.slice(0, qIdx + 1 + secondPath);
+            }
+            s = s.replace(/([?&]_nc_cat=\d{1,3})(?:[^\d&].*|\d{4,}.*)$/, '$1');
+            s = s.replace(/([?&]oe=[0-9A-Fa-f]{8})(?:[^&].*)$/, '$1');
+        }
+        if (/\/(?:m1\/)?v\/t\d+/.test(s)) {
+            if (/[?&]oh=[^&]{0,12}$/.test(s)) return '';
+            if (qIdx !== -1 && /[?&]oe=/.test(s) && !/[?&]oe=[0-9A-Fa-f]{8}(?:&|$)/.test(s)) return '';
+        }
+        return s;
+    }
+
     async function fetchAndStoreAvatar(rawJid, { size = 'preview', emitOnChange = false, prevEtag = '', hadBuf = false } = {}) {
         const canon = canonicalChat(rawJid) || String(rawJid || '').trim();
         if (!canon || !JID_RE.test(canon)) return null;
@@ -3939,32 +3967,77 @@ function attachChatUI(app, deps) {
 
         const task = (async () => {
             const sock = getSock();
-            if (!sock || typeof sock.profilePictureUrl !== 'function') return null;
+            if (!sock) return null;
+            const isNewsletter = canon.endsWith('@newsletter');
+            if (!isNewsletter && typeof sock.profilePictureUrl !== 'function') return null;
 
-            let url = null;
+            const triedUrls = new Set();
+            const tryDownloadUrl = async (candidateUrl) => {
+                const clean = isNewsletter ? sanitizeChannelPictureUrl(candidateUrl) : String(candidateUrl || '').trim();
+                if (!clean || triedUrls.has(clean)) return null;
+                triedUrls.add(clean);
+                try {
+                    const resp = await withTimeout(fetch(clean), 7000);
+                    if (!resp || !resp.ok) return null;
+                    const ct = String(resp.headers.get('content-type') || '');
+                    if (ct && !ct.toLowerCase().startsWith('image/') && !ct.toLowerCase().includes('octet-stream')) {
+                        return null;
+                    }
+                    const buf = Buffer.from(await resp.arrayBuffer());
+                    if (!buf.length) return null;
+                    return { buf, mime: ct || 'image/jpeg' };
+                } catch (_) {
+                    return null;
+                }
+            };
+
+            let fetched = null;
             let definitiveMissing = false;
             let sawTransientError = false;
 
-            if (canon.endsWith('@newsletter')) {
+            if (isNewsletter) {
+                const tryMetaUrls = async (metaObj) => {
+                    if (!metaObj) return null;
+                    const ordered = isFull
+                        ? [metaObj.pictureUrl, metaObj.previewUrl]
+                        : [metaObj.previewUrl, metaObj.pictureUrl];
+                    for (const u of ordered) {
+                        if (!u) continue;
+                        const got = await tryDownloadUrl(u);
+                        if (got) return got;
+                    }
+                    return null;
+                };
+
                 try {
                     const chanMeta = await loadChannelMeta(canon);
-                    if (chanMeta?.pictureUrl) url = chanMeta.pictureUrl;
-                } catch (_) {}
+                    fetched = await tryMetaUrls(chanMeta);
+                    // Cached signed URL expired (403) or picture was missing: force one fresh
+                    // newsletterMetadata lookup to obtain a fresh signed URL before falling back.
+                    if (!fetched) {
+                        const freshMeta = await loadChannelMeta(canon, { force: true });
+                        fetched = await tryMetaUrls(freshMeta);
+                    }
+                } catch (_) {
+                    sawTransientError = true;
+                }
             }
 
-            if (!url) {
+            if (!fetched && typeof sock.profilePictureUrl === 'function') {
                 const candidates = avatarCandidates(rawJid, canon);
                 const types = isFull ? ['image', 'preview'] : ['preview', 'image'];
                 for (const cand of candidates) {
-                    if (url) break;
+                    if (fetched) break;
                     for (const t of types) {
                         try {
-                            const got = await withTimeout(sock.profilePictureUrl(cand, t), 8000);
-                            if (got && typeof got === 'string') {
-                                url = got;
-                                break;
+                            const gotUrl = await withTimeout(sock.profilePictureUrl(cand, t), 8000);
+                            if (gotUrl && typeof gotUrl === 'string') {
+                                fetched = await tryDownloadUrl(gotUrl);
+                                if (fetched) break;
+                                sawTransientError = true;
+                            } else {
+                                definitiveMissing = true;
                             }
-                            definitiveMissing = true;
                         } catch (err) {
                             if (isDefinitiveMissingAvatarErr(err)) {
                                 definitiveMissing = true;
@@ -3977,11 +4050,11 @@ function attachChatUI(app, deps) {
             }
 
             const now = Date.now();
-            if (!url) {
+            if (!fetched) {
                 // A channel picture can be added at any time and the metadata is
                 // often not warm yet, so never write a long-lived "no avatar" row
                 // for @newsletter — that is what froze channel PPs to initials.
-                if (definitiveMissing && !sawTransientError && !isFull && !canon.endsWith('@newsletter')) {
+                if (definitiveMissing && !sawTransientError && !isFull && !isNewsletter) {
                     const miss = { buf: null, mime: '', etag: '', missing: true, ts: now };
                     putAvatarMem(memKey, miss);
                     chatStore.setAvatar?.(canon, { missing: true, ts: now });
@@ -3992,17 +4065,7 @@ function attachChatUI(app, deps) {
                 return null;
             }
 
-            let resp;
-            try {
-                resp = await withTimeout(fetch(url), 8000);
-            } catch (_) {
-                return null;
-            }
-            if (!resp || !resp.ok) return null;
-            const buf = Buffer.from(await resp.arrayBuffer());
-            if (!buf.length) return null;
-
-            const mime = resp.headers.get('content-type') || 'image/jpeg';
+            const { buf, mime } = fetched;
             const etag = avatarEtag(buf);
             const entry = { buf, mime, etag, missing: false, ts: now };
             putAvatarMem(memKey, entry);
@@ -5555,7 +5618,8 @@ function attachChatUI(app, deps) {
             if (!cm?.jid) continue;
             channelMeta.set(cm.jid, {
                 name: cm.name || '',
-                pictureUrl: cm.pictureUrl || '',
+                pictureUrl: sanitizeChannelPictureUrl(cm.pictureUrl || ''),
+                previewUrl: '',
                 description: cm.description || '',
                 subscribers: Number(cm.subscribers) || 0,
                 role: cm.role || '',
@@ -5573,6 +5637,8 @@ function attachChatUI(app, deps) {
         if (mem) return mem;
         const dbRow = chatStore.getChannelMeta?.(jid);
         if (dbRow) {
+            dbRow.pictureUrl = sanitizeChannelPictureUrl(dbRow.pictureUrl || '');
+            dbRow.previewUrl = dbRow.previewUrl ? sanitizeChannelPictureUrl(dbRow.previewUrl) : '';
             channelMeta.set(jid, dbRow);
             if (dbRow.name) channelNames.set(jid, dbRow.name);
             return dbRow;
@@ -5580,6 +5646,7 @@ function attachChatUI(app, deps) {
         return {
             name: channelNames.get(jid) || '',
             pictureUrl: '',
+            previewUrl: '',
             description: '',
             subscribers: 0,
             role: '',
@@ -5603,9 +5670,12 @@ function attachChatUI(app, deps) {
             ? info.role.trim().toUpperCase()
             : (prev.role || '');
         const hasUnread = typeof info.unreadCount === 'number' && Number.isFinite(info.unreadCount) && info.unreadCount >= 0;
+        const cleanPic = sanitizeChannelPictureUrl(info.pictureUrl || '') || sanitizeChannelPictureUrl(prev.pictureUrl || '');
+        const cleanPrev = sanitizeChannelPictureUrl(info.previewUrl || '') || sanitizeChannelPictureUrl(prev.previewUrl || '');
         const entry = {
             name: cleanName,
-            pictureUrl: info.pictureUrl || prev.pictureUrl || '',
+            pictureUrl: cleanPic,
+            previewUrl: cleanPrev,
             description: (typeof info.description === 'string' && info.description.trim())
                 ? info.description.trim()
                 : (prev.description || ''),
@@ -5683,17 +5753,15 @@ function attachChatUI(app, deps) {
                     const rawCreated = Number(tm?.creation_time ?? item?.creation_time ?? 0);
                     const createdTs = rawCreated > 1e12 ? rawCreated : (rawCreated > 0 ? rawCreated * 1000 : 0);
                     const roleRaw = vm?.role ?? item?.viewer_role ?? item?.role ?? '';
-                    const dp = tm?.picture?.direct_path ?? tm?.preview?.direct_path ?? item?.picture?.directPath ?? '';
-                    let pictureUrl = '';
-                    if (typeof dp === 'string' && dp) {
-                        pictureUrl = dp.startsWith('/') ? ('https://pps.whatsapp.net' + dp) : (dp.startsWith('https://') ? dp : '');
-                    }
+                    const pictureUrl = sanitizeChannelPictureUrl(tm?.picture?.direct_path ?? tm?.picture?.url ?? item?.picture?.directPath ?? item?.picture?.url ?? '');
+                    const previewUrl = sanitizeChannelPictureUrl(tm?.preview?.direct_path ?? tm?.preview?.url ?? item?.preview?.directPath ?? item?.preview?.url ?? '');
                     recordDiscoveredChannel(jid, {
                         name,
                         description,
                         subscribers: Number.isFinite(subs) ? subs : 0,
                         role: String(roleRaw || ''),
-                        pictureUrl,
+                        pictureUrl: pictureUrl || previewUrl,
+                        previewUrl: previewUrl || pictureUrl,
                         createdTs,
                         ts: Date.now(),
                     });
@@ -6154,35 +6222,51 @@ function attachChatUI(app, deps) {
 
     // Newsletter pictures come back in a few different shapes depending on the
     // server/Baileys version: `picture.url`, `picture.directPath|direct_path`,
-    // or `preview.url`. Reading only one of them left every channel avatar empty.
-    function pickChannelPictureUrl(meta, tm) {
-        const pics = [meta?.picture, tm?.picture, meta?.thread_metadata?.picture, meta?.preview, tm?.preview, meta?.thread_metadata?.preview];
-        for (const pic of pics) {
-            if (!pic) continue;
-            for (const raw of [pic.url, pic.directPath, pic.direct_path, pic.href]) {
-                if (typeof raw !== 'string' || !raw) continue;
-                if (raw.startsWith('https://')) return raw;
-                if (raw.startsWith('http://')) return 'https://' + raw.slice(7);
-                if (raw.startsWith('/')) return 'https://pps.whatsapp.net' + raw;
+    // or `preview.url`. Sanitize every candidate so back-to-back binary paths
+    // (full + preview) never produce a broken 403 URL.
+    function pickChannelPictureUrls(meta, tm) {
+        const fromList = (objs) => {
+            for (const pic of objs) {
+                if (!pic) continue;
+                for (const raw of [pic.url, pic.directPath, pic.direct_path, pic.href]) {
+                    const clean = sanitizeChannelPictureUrl(raw);
+                    if (clean) return clean;
+                }
             }
+            return '';
+        };
+        const pictureUrl = fromList([meta?.picture, tm?.picture, meta?.thread_metadata?.picture]);
+        const previewUrl = fromList([meta?.preview, tm?.preview, meta?.thread_metadata?.preview]);
+        return {
+            pictureUrl: pictureUrl || previewUrl,
+            previewUrl: previewUrl || pictureUrl,
+        };
+    }
+
+    function pickChannelPictureUrl(meta, tm) {
+        return pickChannelPictureUrls(meta, tm).pictureUrl;
+    }
+
+    function channelMetaTtlMs(meta) {
+        if (!meta) return 15000;
+        if (meta.name && meta.pictureUrl) {
+            return meta.role ? (60 * 60 * 1000) : (30 * 60 * 1000);
         }
-        return '';
+        if (meta.name && meta.role) return 10 * 60 * 1000;
+        return 15000;
     }
 
     async function loadChannelMeta(jid, { force = false } = {}) {
         const cached = getCachedChannelMeta(jid);
-        // Cache a full hour only when we have the picture too; otherwise re-ask
-        // soon, so a channel that publishes/updates its photo stops showing
-        // coloured initials forever.
-        const fullyCached = cached?.name && cached?.role && cached?.pictureUrl;
-        const ttl = fullyCached ? (60 * 60 * 1000) : ((cached?.name && cached?.role) ? (10 * 60 * 1000) : 15000);
+        const ttl = channelMetaTtlMs(cached);
         if (!force && cached && cached.ts > 0 && Date.now() - cached.ts < ttl) return cached;
         if (channelMetaInFlight.has(jid)) return channelMetaInFlight.get(jid);
 
         const task = (async () => {
             const entry = {
                 name: channelNames.get(jid) || cached?.name || '',
-                pictureUrl: cached?.pictureUrl || '',
+                pictureUrl: sanitizeChannelPictureUrl(cached?.pictureUrl || ''),
+                previewUrl: sanitizeChannelPictureUrl(cached?.previewUrl || ''),
                 description: cached?.description || '',
                 subscribers: cached?.subscribers || 0,
                 role: cached?.role || '',
@@ -6217,7 +6301,9 @@ function attachChatUI(app, deps) {
                     entry.role = roleRaw.trim().toUpperCase();
                     entry.canPost = entry.role === 'OWNER' || entry.role === 'ADMIN';
                 }
-                entry.pictureUrl = pickChannelPictureUrl(meta, tm) || entry.pictureUrl;
+                const pics = pickChannelPictureUrls(meta, tm);
+                if (pics.pictureUrl) entry.pictureUrl = pics.pictureUrl;
+                if (pics.previewUrl) entry.previewUrl = pics.previewUrl;
             }
             const changed =
                 entry.canPost !== Boolean(cached?.canPost) ||
@@ -6233,12 +6319,19 @@ function attachChatUI(app, deps) {
                 emitEvent('message', { jid });
                 emitEvent('updates', { jid });
             }
-            // The picture is usually absent on the first metadata answer and shows up
-            // later: flush any cached "no avatar" bytes + notify the UI, and warm the
-            // bytes now so the bubble paints on first paint instead of after a retry.
-            if (entry.pictureUrl && entry.pictureUrl !== prevPicture) {
-                invalidateAvatar(jid);
-                fetchAndStoreAvatar(jid, { emitOnChange: true }).catch(() => {});
+            // Warm avatar bytes whenever a picture URL arrives or we do not yet have
+            // the JPEG cached on disk/RAM — pushing SSE `avatar` immediately so open
+            // Updates lists and Channel headers replace coloured initials live.
+            if (entry.pictureUrl) {
+                const memAv = avatarCache.get(jid);
+                const hasCachedBlob = Boolean(
+                    (memAv && !memAv.missing && memAv.buf && memAv.buf.length) ||
+                    chatStore.getAvatar?.(jid)?.buf?.length
+                );
+                if (entry.pictureUrl !== prevPicture || !hasCachedBlob) {
+                    if (entry.pictureUrl !== prevPicture) invalidateAvatar(jid);
+                    fetchAndStoreAvatar(jid, { emitOnChange: true }).catch(() => {});
+                }
             }
             return entry;
         })().finally(() => {
@@ -6433,7 +6526,10 @@ function attachChatUI(app, deps) {
     // link previews, and question metadata using WhatsApp Web's exact 2-step newsletter IQ:
     //   1) <iq to="s.whatsapp.net" xmlns="newsletter" type="get"><messages type="jid" jid="..." count="50"/></iq>
     //   2) <iq to="<jid>" xmlns="newsletter" type="get"><message_updates count="50" after="<minServerId-1>"/></iq>
-    // (Baileys' built-in newsletterFetchMessages omits the cursor on <message_updates>, which WhatsApp ignores!)
+    // Phase 1 commits ALL posts immediately to RAM + SQLite so channels render as soon as
+    // <messages> arrives; Phase 2 refreshes live view/reaction counters without stalling render.
+    const channelCounterSyncInFlight = new Map();
+
     async function syncChannelFeed(jid, { count = 50, force = false } = {}) {
         if (!jid || !String(jid).endsWith('@newsletter')) return false;
         const now = Date.now();
@@ -6476,66 +6572,18 @@ function attachChatUI(app, deps) {
                                 count: String(count),
                             },
                         }],
-                    }), 5500);
+                    }), 4000);
                     msgNodes = extractNewsletterMsgNodes(iq);
                 } catch (_) {}
             }
             // Fallback for mock sockets / older wrappers without sock.query
             if (!msgNodes.length && typeof sock.newsletterFetchMessages === 'function') {
                 try {
-                    const iq = await withTimeout(sock.newsletterFetchMessages(jid, count), 4000);
+                    const iq = await withTimeout(sock.newsletterFetchMessages(jid, count), 3500);
                     msgNodes = extractNewsletterMsgNodes(iq);
                 } catch (_) {}
             }
             if (!msgNodes.length) return false;
-
-            // Step 2: WhatsApp Web's <message_updates> counter refresh WITH `after` cursor
-            // (returns latest admin <views_count> and live <reactions> tallies).
-            const counterOverrides = new Map(); // serverId -> { viewsCount, channelReactions }
-            if (typeof sock.query === 'function') {
-                let minSrvNum = Infinity;
-                for (const mn of msgNodes) {
-                    const sn = Number(mn?.attrs?.server_id);
-                    if (Number.isFinite(sn) && sn > 0 && sn < minSrvNum) minSrvNum = sn;
-                }
-                if (Number.isFinite(minSrvNum) && minSrvNum > 0) {
-                    try {
-                        const updIq = await withTimeout(sock.query({
-                            tag: 'iq',
-                            attrs: {
-                                type: 'get',
-                                xmlns: 'newsletter',
-                                to: jid,
-                            },
-                            content: [{
-                                tag: 'message_updates',
-                                attrs: {
-                                    count: String(count),
-                                    after: String(Math.max(0, minSrvNum - 1)),
-                                },
-                            }],
-                        }), 4000);
-                        for (const un of extractNewsletterMsgNodes(updIq)) {
-                            const sid = String(un?.attrs?.server_id || '').trim();
-                            if (!sid) continue;
-                            const vc = parseNewsletterViews(un);
-                            const rc = parseNewsletterResponses(un);
-                            const fc = parseNewsletterForwards(un);
-                            const pv = parseNewsletterPollVotes(un);
-                            const rx = parseNewsletterReactions(un);
-                            if (vc > 0 || rc > 0 || fc !== null || pv !== null || rx !== null) {
-                                counterOverrides.set(sid, {
-                                    viewsCount: vc,
-                                    responsesCount: rc,
-                                    forwardsCount: fc,
-                                    pollHashes: pv,
-                                    channelReactions: rx,
-                                });
-                            }
-                        }
-                    } catch (_) {}
-                }
-            }
 
             channelSyncAt.set(jid, Date.now());
 
@@ -6573,35 +6621,30 @@ function attachChatUI(app, deps) {
                 }
             } catch (_) {}
 
+            // Commit Phase 1 posts IMMEDIATELY to RAM + SQLite so the channel renders without
+            // waiting for Step 2's <message_updates> counter round-trip!
             const chanCanPost = !!channelMeta.get(jid)?.canPost;
             let changed = false;
             let withRx = 0;
             let withViews = 0;
+            let minSrvNum = Infinity;
 
             for (const node of msgNodes) {
                 try {
                     const attrs = node?.attrs || {};
                     const serverId = String(attrs.server_id || '').trim();
+                    const sn = Number(serverId);
+                    if (Number.isFinite(sn) && sn > 0 && sn < minSrvNum) minSrvNum = sn;
                     const rawId = String(attrs.id || attrs.message_id || serverId || '').trim();
                     if (!rawId && !serverId) continue;
                     const tNum = Number(attrs.t || 0);
                     const tsMs = tNum > 1e12 ? tNum : (tNum > 0 ? tNum * 1000 : 0);
 
-                    const ov = serverId ? counterOverrides.get(serverId) : null;
-                    const viewsCount = Math.max(parseNewsletterViews(node), ov?.viewsCount || 0);
-                    const responsesCount = Math.max(parseNewsletterResponses(node), ov?.responsesCount || 0);
-                    const fwdPrimary = parseNewsletterForwards(node);
-                    const forwardsCount = ov?.forwardsCount != null
-                        ? Math.max(ov.forwardsCount, fwdPrimary ?? 0)
-                        : fwdPrimary;
-                    const pollPrimary = parseNewsletterPollVotes(node);
-                    const pollHashes = (pollPrimary !== null || (ov && ov.pollHashes != null))
-                        ? { ...(pollPrimary || {}), ...(ov?.pollHashes || {}) }
-                        : null;
-                    const rxPrimary = parseNewsletterReactions(node);
-                    const channelReactions = (ov?.channelReactions && ov.channelReactions.length)
-                        ? ov.channelReactions
-                        : (rxPrimary !== null ? rxPrimary : (ov?.channelReactions ?? null));
+                    const viewsCount = parseNewsletterViews(node);
+                    const responsesCount = parseNewsletterResponses(node);
+                    const forwardsCount = parseNewsletterForwards(node);
+                    const pollHashes = parseNewsletterPollVotes(node);
+                    const channelReactions = parseNewsletterReactions(node);
 
                     if (viewsCount > 0) withViews++;
                     if (channelReactions && channelReactions.length) withRx++;
@@ -6733,8 +6776,82 @@ function attachChatUI(app, deps) {
                 } catch (_) {}
             }
 
-            log(`[webchat] channel sync ${jid}: ${msgNodes.length} msgs (${withRx} w/ reactions, ${withViews} w/ views)`);
             if (changed) emitEvent('message', { jid });
+
+            // Step 2: WhatsApp Web's <message_updates> counter refresh WITH `after` cursor
+            // (returns latest admin <views_count> and live <reactions>/<forwards>/<poll> tallies).
+            // Give fast responses up to 150ms to land in the initial open; slow counter IQs finish
+            // cleanly in the background and push incremental SSE updates without stalling render!
+            if (typeof sock.query === 'function' && Number.isFinite(minSrvNum) && minSrvNum > 0 && !channelCounterSyncInFlight.has(jid)) {
+                const counterTask = (async () => {
+                    let counterChanged = false;
+                    try {
+                        const updIq = await withTimeout(sock.query({
+                            tag: 'iq',
+                            attrs: {
+                                type: 'get',
+                                xmlns: 'newsletter',
+                                to: jid,
+                            },
+                            content: [{
+                                tag: 'message_updates',
+                                attrs: {
+                                    count: String(count),
+                                    after: String(Math.max(0, minSrvNum - 1)),
+                                },
+                            }],
+                        }), 3500);
+                        for (const un of extractNewsletterMsgNodes(updIq)) {
+                            const sid = String(un?.attrs?.server_id || '').trim();
+                            if (!sid) continue;
+                            const targetId = existingByServerId.get(sid) || resolveChannelMsgIdByServerId(jid, sid) || sid;
+                            const curMeta = chatStore.getMsgMeta(jid, targetId) || {};
+                            const patch = {};
+                            if (curMeta.serverId !== sid) patch.serverId = sid;
+                            const vc = parseNewsletterViews(un);
+                            if (vc > 0 && vc > (curMeta.channelViews || 0)) {
+                                patch.channelViews = vc;
+                                withViews++;
+                            }
+                            const rc = parseNewsletterResponses(un);
+                            if (rc > 0 && rc > (curMeta.channelResponses || 0)) patch.channelResponses = rc;
+                            const fc = parseNewsletterForwards(un);
+                            if (fc !== null && fc > (curMeta.channelForwards || 0)) patch.channelForwards = fc;
+                            const pv = parseNewsletterPollVotes(un);
+                            if (pv !== null) {
+                                patch.channelPollHashes = { ...(curMeta.channelPollHashes || {}), ...pv };
+                                const opts = curMeta.poll?.options || [];
+                                if (opts.length) patch.channelPollCounts = mapPollHashesToCounts(opts, patch.channelPollHashes);
+                            }
+                            const rx = parseNewsletterReactions(un);
+                            if (rx && rx.length) {
+                                const myEmoji = normalizeReactionEmoji(typeof curMeta.myChannelReaction === 'string' ? curMeta.myChannelReaction : '');
+                                patch.channelReactions = rx.map((r) => ({
+                                    ...r,
+                                    ...(myEmoji && myEmoji === r.emoji ? { byMe: true } : {}),
+                                }));
+                                withRx++;
+                            }
+                            if (Object.keys(patch).length) {
+                                chatStore.setMsgMeta(jid, targetId, patch);
+                                counterChanged = true;
+                            }
+                        }
+                    } catch (_) {}
+                    if (counterChanged) emitEvent('message', { jid });
+                    return counterChanged;
+                })().finally(() => {
+                    channelCounterSyncInFlight.delete(jid);
+                });
+                channelCounterSyncInFlight.set(jid, counterTask);
+                const fastCounter = await Promise.race([
+                    counterTask,
+                    new Promise((resolve) => setTimeout(() => resolve(false), 150)),
+                ]);
+                if (fastCounter) changed = true;
+            }
+
+            log(`[webchat] channel sync ${jid}: ${msgNodes.length} msgs (${withRx} w/ reactions, ${withViews} w/ views)`);
             return changed;
         })().finally(() => {
             channelSyncInFlight.delete(jid);
@@ -7126,12 +7243,12 @@ function attachChatUI(app, deps) {
                     return { jid: c.jid, unread, lastTs: c.lastTs || 0 };
                 })
                 .sort((a, b) => (b.unread - a.unread) || (b.lastTs - a.lastTs))
-                .slice(0, 4);
+                .slice(0, 6);
             warm.forEach((c, idx) => {
                 const t = setTimeout(() => {
                     loadChannelMeta(c.jid).catch(() => {});
-                    syncChannelFeed(c.jid).catch(() => {});
-                }, 400 + idx * 700);
+                    syncChannelFeed(c.jid, { count: 35 }).catch(() => {});
+                }, 300 + idx * 550);
                 t.unref?.();
             });
         } catch (_) {}
@@ -7143,7 +7260,7 @@ function attachChatUI(app, deps) {
             // Refresh stale/missing channel metadata asynchronously without ever stalling
             // /api/updates. Capped + staggered: refreshing all 40 channels at once flooded
             // the socket and made everything (including opening a channel) feel slow.
-            const ttl = (meta.name && meta.role && meta.pictureUrl) ? (60 * 60 * 1000) : ((meta.name && meta.role) ? (10 * 60 * 1000) : 15000);
+            const ttl = channelMetaTtlMs(meta);
             if ((!meta.ts || Date.now() - meta.ts >= ttl) && metaRefreshesScheduled < 12) {
                 const idx = metaRefreshesScheduled++;
                 const t = setTimeout(() => { loadChannelMeta(c.jid).catch(() => {}); }, 120 + idx * 180);
@@ -9110,8 +9227,10 @@ function attachChatUI(app, deps) {
                 (store?.messages?.get(jid)?.size || 0) > 0 ||
                 chatStore.pageBefore([jid], Number.MAX_SAFE_INTEGER, 1).length > 0
             );
-            const metaTask = loadChannelMeta(jid).catch(() => cachedCm);
-            const feedTask = syncChannelFeed(jid).catch(() => false);
+            const metaFresh = Boolean(cachedCm?.ts && (Date.now() - cachedCm.ts) < channelMetaTtlMs(cachedCm));
+            const feedFresh = (Date.now() - (channelSyncAt.get(jid) || 0)) < 20000;
+            const metaTask = metaFresh ? Promise.resolve(cachedCm) : loadChannelMeta(jid).catch(() => cachedCm);
+            const feedTask = feedFresh ? Promise.resolve(false) : syncChannelFeed(jid).catch(() => false);
             // If feedTask finishes after our fast-path timeout and pulls newer posts for the
             // currently opened channel, immediately mark them read + viewed too.
             feedTask.then((changed) => {
@@ -9120,19 +9239,23 @@ function attachChatUI(app, deps) {
                 const latestMetas = chatStore.getMsgMetas(jid, latest.map((r) => r.id));
                 markChatRead(jid, [], { dbRows: latest, metas: latestMetas });
             }).catch(() => {});
-            if (cachedCm?.name && cachedCm?.role && hasLocalChan) {
-                // Already cached + local posts exist: allow a tiny fast-path race (200ms) for
-                // instant updates, never blocking chat render on slow upstream network IQs!
+            if (hasLocalChan && feedFresh) {
+                // Already prefetched/synced locally: 0ms wait — render immediately!
                 preloadedChanMeta = cachedCm;
-                await Promise.race([
-                    feedTask,
-                    new Promise((resolve) => setTimeout(resolve, 200)),
-                ]);
-            } else {
-                const waitBudget = hasLocalChan ? 300 : 900;
+            } else if (hasLocalChan) {
+                // Local posts exist: cap refresh wait to 120ms so cached channels open
+                // almost instantaneously while still picking up fast local/network updates.
                 const [cm] = await Promise.all([
-                    Promise.race([metaTask, new Promise((resolve) => setTimeout(() => resolve(cachedCm), waitBudget))]),
-                    Promise.race([feedTask, new Promise((resolve) => setTimeout(resolve, waitBudget))]),
+                    metaFresh ? Promise.resolve(cachedCm) : Promise.race([metaTask, new Promise((resolve) => setTimeout(() => resolve(cachedCm), 120))]),
+                    Promise.race([feedTask, new Promise((resolve) => setTimeout(resolve, 120))]),
+                ]);
+                preloadedChanMeta = cm || cachedCm;
+            } else {
+                // Cold channel with zero local posts: wait up to 850ms for Phase 1 posts
+                // (never letting slow metadata stall initial posts beyond 300ms).
+                const [cm] = await Promise.all([
+                    metaFresh ? Promise.resolve(cachedCm) : Promise.race([metaTask, new Promise((resolve) => setTimeout(() => resolve(cachedCm), 300))]),
+                    Promise.race([feedTask, new Promise((resolve) => setTimeout(resolve, 850))]),
                 ]);
                 preloadedChanMeta = cm || cachedCm;
             }
@@ -9172,7 +9295,10 @@ function attachChatUI(app, deps) {
             }
             applyDmStatusInference(oldDtos, canonJid);
             enrichQuotedNames(oldDtos, jids, canonJid, mineOld, oldChanMeta);
-            await hydrateGroupInvites(oldDtos);
+            await Promise.race([
+                hydrateGroupInvites(oldDtos).catch(() => {}),
+                new Promise((resolve) => setTimeout(resolve, jid.endsWith('@newsletter') ? 150 : 500)),
+            ]);
             return res.json({
                 ok: true, jid, history: true, hasMore,
                 messages: oldDtos,
@@ -9253,8 +9379,9 @@ function attachChatUI(app, deps) {
         const chanMeta = jid.endsWith('@newsletter') ? (preloadedChanMeta || getCachedChannelMeta(jid)) : null;
         applyDmStatusInference(dtos, canonJid);
         enrichQuotedNames(dtos, jids, canonJid, mine, chanMeta);
-        // Fast-path budget (350ms): cached previews attach in 0ms; slow external sites finish
+        // Fast-path budget: cached previews attach in 0ms; slow external sites finish
         // asynchronously in the background and push an SSE refresh without ever stalling chat open!
+        const isNewsletterThread = jid.endsWith('@newsletter');
         let hydratedBeforeReply = false;
         const hydrateTask = Promise.all([
             hydrateGroupInvites(dtos).catch(() => {}),
@@ -9264,7 +9391,7 @@ function attachChatUI(app, deps) {
         });
         await Promise.race([
             hydrateTask,
-            new Promise((resolve) => setTimeout(resolve, 350)),
+            new Promise((resolve) => setTimeout(resolve, isNewsletterThread ? 150 : 280)),
         ]);
         hydratedBeforeReply = true;
         // Cursor = oldest message on screen. With nothing in memory, ask the
@@ -9416,10 +9543,13 @@ function attachChatUI(app, deps) {
         if (!JID_RE.test(jid)) return res.status(400).json({ ok: false, error: 'invalid jid' });
         const size = req.query.size === 'full' ? 'full' : 'preview';
         const force = req.query.refresh === '1' || req.query.refresh === 'true';
+        const isNewsletter = jid.endsWith('@newsletter');
         try {
             const avatar = await resolveAvatar(jid, { size, force });
             if (!avatar || !avatar.buf) {
-                res.setHeader('Cache-Control', 'private, max-age=3600');
+                // Never cache a channel 404 for 1 hour in browser HTTP cache — channel
+                // metadata/pictures may still be warming asynchronously.
+                res.setHeader('Cache-Control', isNewsletter ? 'private, no-store' : 'private, max-age=300');
                 return res.status(404).send('no avatar');
             }
             const etag = avatar.etag || avatarEtag(avatar.buf);
@@ -9433,7 +9563,7 @@ function attachChatUI(app, deps) {
             res.setHeader('Content-Type', avatar.mime);
             res.send(avatar.buf);
         } catch (e) {
-            res.setHeader('Cache-Control', 'private, max-age=300');
+            res.setHeader('Cache-Control', 'private, no-store');
             res.status(404).send('no avatar');
         }
     });
