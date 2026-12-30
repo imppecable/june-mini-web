@@ -109,16 +109,49 @@ export function senderColor(key) {
   return SENDER_COLORS[hashString(key) % SENDER_COLORS.length];
 }
 
+/**
+ * Compute the avatar initial(s) shown while (or instead of) a profile picture.
+ *
+ * Channel names are routinely emoji-prefixed (`⚡VELƟRA`, `🇰🇪.X.O²`), and taking
+ * `name[0]` handed back an emoji, which the avatar bubble painted as a tofu box
+ * ("❓❓"). Strip symbols/emoji/combining marks first, keep only real letters and
+ * digits, then use the first letter of up to two words.
+ */
 export function avatarInitial(name) {
-  const clean = String(name || '').replace(/^[^\p{L}\p{N}]+/u, '').trim();
-  if (!clean || /^\d+$/.test(clean)) return '';
-  const parts = clean.split(/\s+/).filter(Boolean);
+  let raw = String(name || '');
+  try {
+    raw = raw.normalize('NFKD');
+  } catch (_) {}
+  const clean = raw
+    .replace(/[\u0300-\u036f\u200b-\u200f\u202a-\u202e\ufe0e\ufe0f\u20e3]/g, '') // diacritics, zero-widths, VS16, keycap
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ') // emoji, symbols, flags, punctuation
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean || /^[\d ]+$/.test(clean)) return '';
+  const parts = clean.split(' ').filter(Boolean);
   if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
-  return clean.slice(0, 1).toUpperCase();
+  return parts[0].slice(0, 1).toUpperCase();
 }
 
-// Track known-missing avatars so we never repeatedly hit 404 or flash placeholders
-const failedAvatars = new Set();
+// Track known-missing avatars so we never repeatedly hit 404 or flash placeholders.
+// Failures EXPIRE: a channel may publish its picture after we first asked, or the
+// worker simply had no metadata yet. Without an expiry the coloured initials
+// stayed forever, until a full reload.
+const AVATAR_RETRY_MS = 10 * 60 * 1000;
+const failedAvatars = new Map(); // key -> first-failure timestamp
+
+function avatarFailed(key) {
+  const ts = failedAvatars.get(key);
+  if (!ts) return false;
+  if (Date.now() - ts < AVATAR_RETRY_MS) return true;
+  failedAvatars.delete(key);
+  return false;
+}
+
+function markAvatarFailed(key) {
+  if (!key) return;
+  failedAvatars.set(key, Date.now());
+}
 const loadedAvatars = new Set();
 const preloadingAvatars = new Set();
 const avatarVersions = new Map(); // jid -> cache-buster timestamp when changed live
@@ -133,7 +166,7 @@ export function avatarUrl(jid) {
 // Quietly pre-warm avatar images in browser + Service Worker cache (returns Promise).
 export function preloadAvatar(jid) {
   const key = String(jid || '');
-  if (!key || loadedAvatars.has(key) || failedAvatars.has(key) || preloadingAvatars.has(key)) {
+  if (!key || loadedAvatars.has(key) || avatarFailed(key) || preloadingAvatars.has(key)) {
     return Promise.resolve();
   }
   preloadingAvatars.add(key);
@@ -147,7 +180,7 @@ export function preloadAvatar(jid) {
     };
     img.onerror = () => {
       preloadingAvatars.delete(key);
-      failedAvatars.add(key);
+      markAvatarFailed(key);
       resolve();
     };
     img.src = avatarUrl(key);
@@ -164,7 +197,7 @@ export function preloadAvatarsBatch(jids, { concurrency = 6 } = {}) {
   const list = Array.isArray(jids) ? jids : [];
   for (const raw of list) {
     const key = String(raw || '');
-    if (!key || loadedAvatars.has(key) || failedAvatars.has(key) || preloadingAvatars.has(key) || batchSeen.has(key)) {
+    if (!key || loadedAvatars.has(key) || avatarFailed(key) || preloadingAvatars.has(key) || batchSeen.has(key)) {
       continue;
     }
     batchSeen.add(key);
@@ -204,7 +237,7 @@ export function invalidateAvatar(jid, { version = Date.now(), removed = false } 
   batchSeen.delete(key);
 
   if (removed) {
-    failedAvatars.add(key);
+    markAvatarFailed(key);
     avatarVersions.delete(key);
     try {
       navigator.serviceWorker?.controller?.postMessage({ type: 'INVALIDATE_AVATAR', jid: key });
@@ -230,7 +263,7 @@ export function invalidateAvatar(jid, { version = Date.now(), removed = false } 
       if (oldImg && oldImg.parentNode === box) oldImg.remove();
     };
     img.onerror = () => {
-      failedAvatars.add(key);
+      markAvatarFailed(key);
       img.remove();
       if (oldImg && oldImg.parentNode === box) oldImg.remove();
     };
@@ -242,7 +275,7 @@ export function invalidateAvatar(jid, { version = Date.now(), removed = false } 
 // Return an avatar URL for OS notifications only when known valid, else fallback to app icon (avoids 404 delays).
 export function getNotifIconUrl(jid) {
   const key = String(jid || '');
-  if (key && loadedAvatars.has(key) && !failedAvatars.has(key)) {
+  if (key && loadedAvatars.has(key) && !avatarFailed(key)) {
     return avatarUrl(key);
   }
   return '/icon-192.png';
@@ -277,7 +310,7 @@ export function updateAvatar(box, jid, name) {
     box.appendChild(ic);
   }
 
-  if (!key || failedAvatars.has(key)) return;
+  if (!key || avatarFailed(key)) return;
 
   const img = document.createElement('img');
   img.alt = '';
@@ -288,7 +321,7 @@ export function updateAvatar(box, jid, name) {
     img.classList.add('loaded');
   };
   img.onerror = () => {
-    failedAvatars.add(key);
+    markAvatarFailed(key);
     img.remove();
   };
   img.src = avatarUrl(key);

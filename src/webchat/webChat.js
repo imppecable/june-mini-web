@@ -3978,7 +3978,10 @@ function attachChatUI(app, deps) {
 
             const now = Date.now();
             if (!url) {
-                if (definitiveMissing && !sawTransientError && !isFull) {
+                // A channel picture can be added at any time and the metadata is
+                // often not warm yet, so never write a long-lived "no avatar" row
+                // for @newsletter — that is what froze channel PPs to initials.
+                if (definitiveMissing && !sawTransientError && !isFull && !canon.endsWith('@newsletter')) {
                     const miss = { buf: null, mime: '', etag: '', missing: true, ts: now };
                     putAvatarMem(memKey, miss);
                     chatStore.setAvatar?.(canon, { missing: true, ts: now });
@@ -6142,9 +6145,30 @@ function attachChatUI(app, deps) {
         } catch (_) {}
     }
 
+    // Newsletter pictures come back in a few different shapes depending on the
+    // server/Baileys version: `picture.url`, `picture.directPath|direct_path`,
+    // or `preview.url`. Reading only one of them left every channel avatar empty.
+    function pickChannelPictureUrl(meta, tm) {
+        const pics = [meta?.picture, tm?.picture, meta?.thread_metadata?.picture, meta?.preview, tm?.preview, meta?.thread_metadata?.preview];
+        for (const pic of pics) {
+            if (!pic) continue;
+            for (const raw of [pic.url, pic.directPath, pic.direct_path, pic.href]) {
+                if (typeof raw !== 'string' || !raw) continue;
+                if (raw.startsWith('https://')) return raw;
+                if (raw.startsWith('http://')) return 'https://' + raw.slice(7);
+                if (raw.startsWith('/')) return 'https://pps.whatsapp.net' + raw;
+            }
+        }
+        return '';
+    }
+
     async function loadChannelMeta(jid, { force = false } = {}) {
         const cached = getCachedChannelMeta(jid);
-        const ttl = (cached?.name && cached?.role) ? (60 * 60 * 1000) : 15000;
+        // Cache a full hour only when we have the picture too; otherwise re-ask
+        // soon, so a channel that publishes/updates its photo stops showing
+        // coloured initials forever.
+        const fullyCached = cached?.name && cached?.role && cached?.pictureUrl;
+        const ttl = fullyCached ? (60 * 60 * 1000) : ((cached?.name && cached?.role) ? (2 * 60 * 1000) : 15000);
         if (!force && cached && cached.ts > 0 && Date.now() - cached.ts < ttl) return cached;
         if (channelMetaInFlight.has(jid)) return channelMetaInFlight.get(jid);
 
@@ -6186,11 +6210,7 @@ function attachChatUI(app, deps) {
                     entry.role = roleRaw.trim().toUpperCase();
                     entry.canPost = entry.role === 'OWNER' || entry.role === 'ADMIN';
                 }
-                const dp = meta?.picture?.directPath ?? tm?.picture?.direct_path ?? meta?.picture?.url ?? tm?.picture?.url;
-                if (typeof dp === 'string') {
-                    if (dp.startsWith('/')) entry.pictureUrl = 'https://pps.whatsapp.net' + dp;
-                    else if (dp.startsWith('https://')) entry.pictureUrl = dp;
-                }
+                entry.pictureUrl = pickChannelPictureUrl(meta, tm) || entry.pictureUrl;
             }
             const changed =
                 entry.canPost !== Boolean(cached?.canPost) ||
@@ -9098,7 +9118,14 @@ function attachChatUI(app, deps) {
             const oldDtos = page.map((r) => dbRowToDto(r, oldMetas.get(r.id) || {}, mineOld))
                 .filter((d) => !d.hidden);
             if (jid.endsWith('@g.us')) await groupAccess(jid);
-            const oldChanMeta = jid.endsWith('@newsletter') ? await loadChannelMeta(jid) : null;
+            // Never await the newsletter IQ here: it can take seconds and it is only
+            // used for the header/name. Serve the cached copy and refresh behind.
+            const oldChanMeta = jid.endsWith('@newsletter')
+                ? (getCachedChannelMeta(jid) || null)
+                : null;
+            if (jid.endsWith('@newsletter') && !oldChanMeta) {
+                loadChannelMeta(jid).catch(() => {});
+            }
             applyDmStatusInference(oldDtos, canonJid);
             enrichQuotedNames(oldDtos, jids, canonJid, mineOld, oldChanMeta);
             await hydrateGroupInvites(oldDtos);

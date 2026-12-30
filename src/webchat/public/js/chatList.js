@@ -1048,6 +1048,32 @@ function formatCallTabDuration(secs) {
   return `${rem} sec`;
 }
 
+/**
+ * WhatsApp collapses consecutive calls to the same person that share direction,
+ * media type and state (e.g. five unanswered video calls) into one row with the
+ * count in parentheses — "Hope (5)". Our list used to print every single call,
+ * so the same contact could fill the whole tab.
+ */
+function groupConsecutiveCalls(calls) {
+  const isMissed = (c) => c.outcome === 'missed' || c.outcome === 'no answer' || c.outcome === 'declined' || c.outcome === 'busy';
+  const out = [];
+  for (const c of calls || []) {
+    const last = out[out.length - 1];
+    if (
+      last &&
+      last.jid === c.jid &&
+      last.direction === c.direction &&
+      Boolean(last.isVideo) === Boolean(c.isVideo) &&
+      isMissed(last) === isMissed(c)
+    ) {
+      last.calls.push(c);
+      continue;
+    }
+    out.push({ ...c, calls: [c] });
+  }
+  return out;
+}
+
 export function renderCalls() {
   const box = $('calls-list');
   if (!box) return;
@@ -1057,23 +1083,18 @@ export function renderCalls() {
     return;
   }
   box.appendChild(el('div', 'list-section-head', 'Recent'));
-  for (const c of state.calls) {
+  for (const c of groupConsecutiveCalls(state.calls)) {
+    const count = c.calls.length;
     const row = el('div', 'call-row');
+    // WhatsApp never draws the status ring in the Calls tab — a call row is a
+    // call row. Tap targets for status live in the Updates tab only.
     const av = createAvatar(c.jid, c.name || c.number);
-    if (c.hasStatus && !c.isGroup) {
-      av.classList.add('has-status');
-      if (c.statusViewed) av.classList.add('status-viewed');
-      av.title = `View ${c.name || c.number}'s status`;
-      av.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        callbacks.onOpenStatus({ sender: c.jid, name: c.name || c.number });
-      });
-    }
     row.appendChild(av);
     const meta = el('div', 'call-meta');
     const missed = c.outcome === 'missed' || c.outcome === 'no answer' || c.outcome === 'declined';
     const incomingMissed = missed && c.direction !== 'outgoing';
-    meta.appendChild(el('div', 'call-name' + (incomingMissed ? ' missed' : ''), c.name || c.number));
+    const nameText = (c.name || c.number) + (count > 1 ? ` (${count})` : '');
+    meta.appendChild(el('div', 'call-name' + (incomingMissed ? ' missed' : ''), nameText));
     const dirLabel = c.direction === 'outgoing' ? '↗ Outgoing' : '↙ Incoming';
     const kindLabel = c.isVideo ? 'video' : 'voice';
     const durLabel = formatCallTabDuration(c.durationSecs);
