@@ -684,6 +684,45 @@ body.light .pwd-note code { background: rgba(13, 38, 32, 0.08); }
   #snowCanvas { display: none; }
 }
 .credit-footer{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;text-align:center;color:var(--sub,var(--muted,var(--text-secondary,#94a3b8)));font-size:.78rem;margin-top:18px;letter-spacing:.02em}
+
+/* ===== JUNE MINI OFFICIAL ===== */
+:root,[data-theme="light"],[data-theme="dark"]{--bg:#000;--bg-2:#020617;--card:rgba(8,12,24,.88);--card-solid:#050505;--surface:#050505;--input:rgba(2,6,23,.82);--border:rgba(56,189,248,.28);--border-soft:rgba(147,197,253,.16);--text:#f8fafc;--sub:#9db4d0;--muted:#9db4d0;--accent:#2563eb;--accent-bright:#38bdf8;--accent-hover:#38bdf8;--sky:#38bdf8;--gold:#38bdf8;--radius:8px}
+*{box-sizing:border-box}
+html{scrollbar-color:#1d4ed8 #000}
+body{font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif!important;color:#f8fafc!important;background:radial-gradient(900px 520px at 50% -10%,rgba(37,99,235,.34),transparent 62%),radial-gradient(640px 420px at 0% 22%,rgba(56,189,248,.14),transparent 60%),radial-gradient(700px 460px at 100% 92%,rgba(29,78,216,.20),transparent 62%),linear-gradient(rgba(56,189,248,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(56,189,248,.035) 1px,transparent 1px),linear-gradient(180deg,#000,#020617 58%,#000)!important;background-size:auto,auto,auto,44px 44px,44px 44px,auto!important}
+.garland,#snowCanvas,.santa-hat,#snowBtn{display:none!important}
+.official-strip{position:relative;z-index:3;width:100%;max-width:1120px;margin:0 auto 18px;padding:13px 18px;display:flex;align-items:center;justify-content:space-between;gap:14px;border:1px solid rgba(56,189,248,.34);border-left:4px solid #38bdf8;background:linear-gradient(90deg,rgba(23,37,84,.92),rgba(0,0,0,.88) 58%,rgba(12,74,110,.55));box-shadow:0 18px 50px rgba(0,0,0,.48),0 0 34px rgba(37,99,235,.16);letter-spacing:.14em;text-transform:uppercase;font-size:.72rem;color:#bae6fd}
+.official-strip strong{font-size:.92rem;letter-spacing:.28em;color:#fff;text-shadow:0 0 18px rgba(56,189,248,.75)}
+.official-strip span:last-child{color:#93c5fd;letter-spacing:.08em;text-transform:none}
+@media(max-width:640px){.official-strip{justify-content:center;text-align:center}.official-strip span{display:none}.official-strip strong{display:block}}
+.topbar,.wrap{max-width:1120px!important}
+.topbar{padding:14px 16px;border:1px solid rgba(56,189,248,.26);background:rgba(2,6,23,.78);backdrop-filter:blur(18px);box-shadow:0 18px 50px rgba(0,0,0,.42)}
+.brand-pill,.season-tag,.badge{border-radius:0!important;letter-spacing:.12em;text-transform:uppercase}
+.card,.maint-card{border-radius:8px!important;border:1px solid rgba(56,189,248,.30)!important;background:linear-gradient(180deg,rgba(15,23,42,.92),rgba(3,7,18,.94))!important;box-shadow:0 30px 80px rgba(0,0,0,.62),0 0 0 1px rgba(56,189,248,.06) inset,0 0 44px rgba(37,99,235,.10)!important}
+.card::before{content:"";position:absolute;inset:0 0 auto;height:3px;background:linear-gradient(90deg,transparent,#38bdf8,#2563eb,transparent)}
+h1,.hero h1,.head h1{letter-spacing:-.035em!important;line-height:1.05!important;background:linear-gradient(92deg,#fff 18%,#bae6fd 52%,#38bdf8);-webkit-background-clip:text;background-clip:text;color:transparent!important}
+.hero p,.head p,.sub{color:#a8bdd6!important;line-height:1.65}
+button,.btn,.submit-btn,.pill-link,.channel-link,.icon-btn,input,select,textarea,.input-wrap,.code-pill,.tab,.tabs button{border-radius:0!important}
+button,.btn,.submit-btn,.pill-link,.channel-link{min-height:44px;display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:11px 20px!important;font-weight:800!important;letter-spacing:.035em;border:1px solid rgba(56,189,248,.42)!important;background:linear-gradient(180deg,rgba(15,23,42,.96),rgba(2,6,23,.96))!important;color:#e0f2fe!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.08),0 10px 26px rgba(0,0,0,.34);transition:transform .16s ease,border-color .16s ease,box-shadow .16s ease,background .16s ease}
+button:hover,.btn:hover,.submit-btn:hover,.pill-link:hover{transform:translateY(-1px);border-color:#38bdf8!important;box-shadow:0 14px 34px rgba(37,99,235,.28),0 0 22px rgba(56,189,248,.16)}
+.btn.primary,.primary,button[type="submit"],.submit-btn,#pairBtn,#qrBtn,#loginBtn{background:linear-gradient(92deg,#1d4ed8,#0284c7 58%,#38bdf8)!important;color:#fff!important;border-color:rgba(186,230,253,.65)!important;text-transform:uppercase;letter-spacing:.09em}
+.btn.danger{background:linear-gradient(180deg,rgba(127,29,29,.72),rgba(69,10,10,.82))!important;color:#fecaca!important;border-color:rgba(248,113,113,.5)!important}
+input,select,textarea{background:rgba(0,0,0,.72)!important;border:1px solid rgba(56,189,248,.28)!important;color:#fff!important;outline:none}
+input:focus,select:focus,textarea:focus{border-color:#38bdf8!important;box-shadow:0 0 0 3px rgba(56,189,248,.16),0 0 24px rgba(37,99,235,.18)!important}
+label,.field-head,.kpi-lbl,.stat-lbl{letter-spacing:.11em!important;text-transform:uppercase;font-size:.72rem!important;color:#93c5fd!important;font-weight:800}
+.grid{gap:16px!important}
+.kpi,.stat,.step{position:relative;overflow:hidden;border-radius:6px!important;border:1px solid rgba(56,189,248,.30)!important;background:linear-gradient(145deg,rgba(23,37,84,.78),rgba(0,0,0,.92) 62%)!important;padding:20px!important;box-shadow:0 20px 48px rgba(0,0,0,.46),inset 0 1px 0 rgba(255,255,255,.06)}
+.kpi::after,.stat::after,.step::after{content:"";position:absolute;left:0;right:0;top:0;height:3px;background:linear-gradient(90deg,#2563eb,#38bdf8,transparent)}
+.kpi-val,.stat-val{font-size:1.9rem!important;font-weight:900!important;letter-spacing:-.04em;color:#fff;text-shadow:0 0 24px rgba(56,189,248,.34)}
+.head{padding:22px;border:1px solid rgba(56,189,248,.28);background:linear-gradient(100deg,rgba(23,37,84,.88),rgba(0,0,0,.9));box-shadow:0 22px 56px rgba(0,0,0,.48);margin-bottom:18px}
+.table-wrap{border:1px solid rgba(56,189,248,.22);background:rgba(0,0,0,.55)}
+th{background:rgba(23,37,84,.72);color:#bae6fd!important;letter-spacing:.1em}
+td{border-bottom-color:rgba(56,189,248,.13)!important}
+tr:hover td{background:rgba(37,99,235,.08)}
+.logo-wrap .logo,.logo{border-radius:0!important;box-shadow:0 0 34px rgba(56,189,248,.34)}
+.credit-footer{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace!important;text-align:center;color:#7dd3fc!important;font-size:.78rem;letter-spacing:.035em;margin-top:20px;text-shadow:0 0 16px rgba(56,189,248,.28)}
+::selection{background:#2563eb;color:#fff}
+@media(max-width:640px){body{padding-left:12px!important;padding-right:12px!important}.card{padding:24px 18px!important}.head{padding:18px}.kpi-val,.stat-val{font-size:1.55rem!important}}
 </style>
 <style>
 /* June Mini square buttons: no circle edges, organised layout */
@@ -717,6 +756,8 @@ button:focus-visible, .btn:focus-visible, a[class*="btn"]:focus-visible {
 </style>
 </head>
 <body>
+<div class="official-strip" aria-label="June Mini Official"><span>June Mini</span><strong>Official</strong><span>Secure WhatsApp Platform</span></div>
+
 <canvas id="snowCanvas" aria-hidden="true"></canvas>
 
 <!-- Subtle Twinkling Christmas Fairy-Lights Garland -->
