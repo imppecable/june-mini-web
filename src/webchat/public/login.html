@@ -191,6 +191,36 @@
   }
 .credit-footer{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;text-align:center;color:var(--sub,var(--muted,var(--text-secondary,#94a3b8)));font-size:.78rem;margin-top:18px;letter-spacing:.02em}
 </style>
+<style>
+/* June Mini square buttons: no circle edges, organised layout */
+button, .btn, .button, [class*="-btn"], [class*="btn-"], input[type="button"], input[type="submit"], a[class*="btn"] {
+  border-radius: 0 !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  text-align: center;
+  line-height: 1.2;
+  box-sizing: border-box;
+  vertical-align: middle;
+}
+.actions, .btn-row, .button-row, .toolbar, .controls, .btn-group, .button-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+button:not([class*="icon"]), .btn, .button, input[type="button"], input[type="submit"] {
+  width: auto;
+  min-width: 96px;
+  padding-left: 18px;
+  padding-right: 18px;
+}
+button:focus-visible, .btn:focus-visible, a[class*="btn"]:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
+}
+</style>
 </head>
 <body>
   <form class="card" id="form" novalidate>

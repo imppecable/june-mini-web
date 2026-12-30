@@ -9083,9 +9083,25 @@ html.kb-open .rec-bar {
   }
 }
 
-
-
-
-
-
-
+/* June Mini square buttons: no circle edges, organised layout */
+button, .btn, .button, [class*="-btn"], [class*="btn-"], input[type="button"], input[type="submit"], a[class*="btn"] {
+  border-radius: 0 !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  text-align: center;
+  line-height: 1.2;
+  box-sizing: border-box;
+  vertical-align: middle;
+}
+.actions, .btn-row, .button-row, .toolbar, .controls, .btn-group, .button-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+button:focus-visible, .btn:focus-visible, a[class*="btn"]:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
+}
