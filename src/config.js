@@ -16,6 +16,33 @@ function numEnv(name, fallback, min = 0) {
     return Math.floor(n);
 }
 
+// How much memory this process is really allowed to use. A container's cgroup
+// limit (KataBump / Pterodactyl / Docker) is what the kernel OOM-killer enforces,
+// and it is usually far below the host's total RAM — reading os.totalmem() there
+// reports the node's RAM, not the container's, and hides the real ceiling.
+function readMemoryLimitBytes() {
+    const parse = (raw, divisor) => {
+        const n = Number(String(raw || '').trim());
+        if (!Number.isFinite(n) || n <= 0) return 0;
+        // v1 reports a huge sentinel when unlimited
+        if (n > 1e15) return 0;
+        return Math.floor(n / divisor);
+    };
+    try {
+        const v2 = parse(fs.readFileSync('/sys/fs/cgroup/memory.max', 'utf8'), 1);
+        if (v2) return v2;
+    } catch (_) {}
+    try {
+        const v1 = parse(fs.readFileSync('/sys/fs/cgroup/memory/memory.limit_in_bytes', 'utf8'), 1);
+        if (v1) return v1;
+    } catch (_) {}
+    try {
+        return Math.floor(require('os').totalmem());
+    } catch (_) {
+        return 0;
+    }
+}
+
 function createConfig(overrides = {}) {
     const dataDir = path.resolve(overrides.dataDir || process.env.DATA_DIR || path.join(process.cwd(), 'data'));
     fs.mkdirSync(dataDir, { recursive: true });
@@ -54,6 +81,13 @@ function createConfig(overrides = {}) {
         ? clusterNodesRaw.map((u) => String(u).trim().replace(/\/+$/, '')).filter(Boolean)
         : String(clusterNodesRaw).split(',').map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean);
 
+    // Boxes under 1.5 GB (the usual Pterodactyl/KataBump plan) cannot replay a full
+    // WhatsApp history for several sessions at boot — that is what got the worker
+    // SIGKILLed (exit 137) while "Restoring 4 saved session(s) in batches of 2".
+    const memLimitBytes = overrides.memLimitBytes ?? readMemoryLimitBytes();
+    const memLimitMb = Math.round(memLimitBytes / 1024 / 1024);
+    const smallBox = overrides.smallBox ?? (memLimitMb > 0 && memLimitMb < 1536);
+
     const cfg = {
         port: numEnv('PORT', overrides.port ?? (numEnv('SERVER_PORT', 3000, 1)), 0),
         host: overrides.host || process.env.HOST || '0.0.0.0',
@@ -87,12 +121,20 @@ function createConfig(overrides = {}) {
         cookieSecret,
         trustProxy: overrides.trustProxy ?? boolEnv('TRUST_PROXY', true),
 
-        maxRamChatsPerUser: overrides.maxRamChatsPerUser ?? numEnv('MAX_RAM_CHATS_PER_USER', 120, 10),
-        maxRamMsgsPerChat: overrides.maxRamMsgsPerChat ?? numEnv('MAX_RAM_MSGS_PER_CHAT', 150, 20),
-        mediaCacheBytesPerUser: (overrides.mediaCacheMbPerUser ?? numEnv('MEDIA_CACHE_MB_PER_USER', 6, 1)) * 1024 * 1024,
-        bootBatchSize: overrides.bootBatchSize ?? numEnv('BOOT_BATCH_SIZE', 2, 1),
-        bootBatchDelayMs: overrides.bootBatchDelayMs ?? numEnv('BOOT_BATCH_DELAY_MS', 1500, 100),
+        memLimitMb,
+        smallBox,
+        maxRamChatsPerUser: overrides.maxRamChatsPerUser ?? numEnv('MAX_RAM_CHATS_PER_USER', smallBox ? 60 : 120, 10),
+        maxRamMsgsPerChat: overrides.maxRamMsgsPerChat ?? numEnv('MAX_RAM_MSGS_PER_CHAT', smallBox ? 80 : 150, 20),
+        mediaCacheBytesPerUser: (overrides.mediaCacheMbPerUser ?? numEnv('MEDIA_CACHE_MB_PER_USER', smallBox ? 3 : 6, 1)) * 1024 * 1024,
+        // One session at a time on a small box, with a longer breath between them.
+        bootBatchSize: overrides.bootBatchSize ?? numEnv('BOOT_BATCH_SIZE', smallBox ? 1 : 2, 1),
+        bootBatchDelayMs: overrides.bootBatchDelayMs ?? numEnv('BOOT_BATCH_DELAY_MS', smallBox ? 4000 : 1500, 100),
         dbPruneDays: overrides.dbPruneDays ?? numEnv('DB_PRUNE_DAYS', 14, 1),
+        // Replaying WhatsApp's FULL history at every boot is the single biggest memory
+        // spike (thousands of messages + app-state blobs held while indexing). On a small
+        // box we skip it: new messages always arrive live, and the chat still pulls older
+        // history from the phone on demand (/api/chat/fetch-history) and from SQLite.
+        syncFullHistory: overrides.syncFullHistory ?? boolEnv('SYNC_FULL_HISTORY', !smallBox),
 
         botPrefix: overrides.botPrefix || process.env.BOT_PREFIX || '.',
         defaultBotMode: (overrides.defaultBotMode || process.env.DEFAULT_BOT_MODE || 'private').toLowerCase() === 'public' ? 'public' : 'private',

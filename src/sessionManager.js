@@ -132,7 +132,10 @@ function defaultSocketFactory() {
                 keys: makeCacheableSignalKeyStore(state.keys, SILENT_LOGGER),
             },
             markOnlineOnConnect: false,
-            syncFullHistory: true,
+            // config.syncFullHistory is false on small (<1.5 GB) boxes — the full replay
+            // is what OOM-killed the worker at boot. Live messages + on-demand history
+            // from the phone still work either way.
+            syncFullHistory: config.syncFullHistory !== false,
             shouldSyncHistoryMessage: (hist) => hist?.syncType !== 2,
             generateHighQualityLinkPreview: false,
             msgRetryCounterCache,

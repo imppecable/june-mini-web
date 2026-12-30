@@ -457,6 +457,12 @@ async function startServer(overrides = {}) {
                 console.log('   • ADMIN_PASSWORD not set in env — admin login is locked until you set ADMIN_PASSWORD (value not printed for security).');
             }
         }
+        const memMb = ctx.config.memLimitMb || 0;
+        const memLabel = memMb ? `${memMb} MB${ctx.config.smallBox ? ' (small box profile)' : ''}` : 'unknown';
+        console.log(`   • Memory limit:     ${memLabel}`);
+        if (ctx.config.smallBox) {
+            console.log(`   • Boot profile:     1 session at a time, full-history replay OFF`);
+        }
         console.log(`   • Capacity:         ${ctx.config.maxSessions} max sessions\n`);
     }
 
