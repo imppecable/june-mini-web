@@ -463,14 +463,41 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
     // The unregistered pairing socket died before the code was entered
     // (WA timeout/stream close): that code is dead and WhatsApp shows
     // "Couldn't link". Reissue a FRESH code on a fresh socket/auth and
-    // expose it via pair-status polling so the page updates itself.
+    // expose it via pair-status polling so the page updates itself —
+    // without extending the original pairing TTL so abandoned attempts
+    // never loop or hold slots indefinitely.
     async function reissuePairingCode(sess) {
         if (sess.destroyed || shuttingDown || sess.state !== 'pairing') return;
         if (sess.pairReissuePromise) return sess.pairReissuePromise;
+        if (sess.pairExpiresAt && Date.now() >= sess.pairExpiresAt) {
+            sess.pairingCode = null;
+            log(`[mini] Pairing window expired for ${sess.phone} — stopping reissue and releasing slot.`);
+            removeSession(sess.phone, { deleteFiles: false, deleteUser: false })
+                .then(() => { try { fs.rmSync(sessionPaths(sess.phone).authDir, { recursive: true, force: true }); } catch (_) {} })
+                .catch(() => {});
+            return;
+        }
         sess.pairReissues = (sess.pairReissues || 0) + 1;
         if (sess.pairReissues > 3) {
             sess.pairingCode = null;
+            try { sess.sock?.end?.(); } catch (_) {}
+            try { sess.sock?.ws?.close?.(); } catch (_) {}
+            sess.sock = null;
+            try { fs.rmSync(sessionPaths(sess.phone).authDir, { recursive: true, force: true }); } catch (_) {}
             log(`[mini] Pairing socket for ${sess.phone} kept closing — giving up reissue, user must request a fresh code.`);
+            // Release the abandoned pairing slot promptly after a brief grace window for polling clients.
+            const graceMs = Math.min(30000, Math.max(2000, (sess.pairExpiresAt || Date.now()) - Date.now()));
+            if (sess.pairTimer) clearTimeout(sess.pairTimer);
+            sess.pairExpiresAt = Date.now() + graceMs;
+            sess.pairTimer = setTimeout(() => {
+                if (sess.state !== 'connected' && !sess.destroyed) {
+                    removeSession(sess.phone, { deleteFiles: false, deleteUser: false })
+                        .then(() => { try { fs.rmSync(sessionPaths(sess.phone).authDir, { recursive: true, force: true }); } catch (_) {} })
+                        .catch(() => {});
+                }
+            }, graceMs);
+            sess.pairTimer.unref?.();
+            notifyChange();
             return;
         }
         sess.pairReissuePromise = (async () => {
@@ -482,6 +509,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                 try { fs.rmSync(sessionPaths(sess.phone).authDir, { recursive: true, force: true }); } catch (_) {}
                 await sleep(1000);
                 if (sess.destroyed || shuttingDown || sess.state !== 'pairing') return;
+                if (sess.pairExpiresAt && Date.now() >= sess.pairExpiresAt) return;
                 const { sock } = await connectSessionSocket(sess, { isFreshPair: true });
                 if (!sock || typeof sock.requestPairingCode !== 'function') return;
                 const rawCode = await Promise.race([
@@ -491,7 +519,8 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                 const formatted = String(rawCode || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
                 if (formatted.length !== 8 || sess.destroyed || sess.state !== 'pairing') return;
                 sess.pairingCode = `${formatted.slice(0, 4)}-${formatted.slice(4)}`;
-                armPairTimer(sess);
+                // Preserve the original pairExpiresAt deadline so 408 reissues never loop forever.
+                if (!sess.pairTimer) armPairTimer(sess);
                 notifyChange();
                 log(`[mini] Reissued fresh pairing code for ${sess.phone} (socket had closed before entry).`);
             } catch (e) {

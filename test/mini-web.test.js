@@ -7466,6 +7466,173 @@ test('35. Channel avatar sanitization/fallback/no-store 404, non-blocking channe
     }
 });
 
+test('36. Event-loop responsiveness: WAL/NORMAL + chunked transactional HistorySync, one-time migrations, async jidMap & bounded pairing reissue TTL', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-perf36-'));
+    const { openWebChatDb } = require('../src/webchat/sqliteDriver');
+    const { createWebChatStore } = require('../src/webchat/webChatStore');
+    const { createJidMap } = require('../src/jidMap');
+
+    // 1. SQLite driver: WAL + synchronous=NORMAL (on native) + re-entrant runInTransaction + rollback
+    const unitDbPath = path.join(dataDir, 'unit.db');
+    const rawDb = openWebChatDb(unitDbPath);
+    await rawDb.ready;
+    if (rawDb.driver === 'better-sqlite3' || rawDb.driver === 'node:sqlite') {
+        const syncRes = rawDb.pragma('synchronous');
+        const syncVal = Array.isArray(syncRes) ? syncRes[0]?.synchronous : syncRes;
+        assert.equal(Number(syncVal), 1, 'native SQLite sets PRAGMA synchronous = NORMAL (1)');
+    }
+    rawDb.exec('CREATE TABLE IF NOT EXISTS _tx_test (id INTEGER PRIMARY KEY, val TEXT)');
+    rawDb.runInTransaction(() => {
+        rawDb.prepare('INSERT INTO _tx_test (id, val) VALUES (?, ?)').run(1, 'outer');
+        // Nested runInTransaction must be re-entrant and never throw
+        rawDb.runInTransaction(() => {
+            rawDb.prepare('INSERT INTO _tx_test (id, val) VALUES (?, ?)').run(2, 'inner');
+        });
+    });
+    assert.equal(rawDb.prepare('SELECT COUNT(*) AS c FROM _tx_test').get().c, 2, 'committed nested transaction');
+    assert.throws(() => {
+        rawDb.runInTransaction(() => {
+            rawDb.prepare('INSERT INTO _tx_test (id, val) VALUES (?, ?)').run(3, 'rolled-back');
+            throw new Error('boom');
+        });
+    }, /boom/);
+    assert.equal(rawDb.prepare('SELECT COUNT(*) AS c FROM _tx_test').get().c, 2, 'rolled back failed transaction');
+    rawDb.close();
+
+    // 2. One-time boot migration guard (webchat_kv persists schema_migrated_v2 across restarts)
+    const storePath = path.join(dataDir, 'mig.db');
+    const pbPath = path.join(dataDir, 'mig-pb.json');
+    const st1 = createWebChatStore({ dbPath: storePath, phonebookPath: pbPath });
+    await st1.ready;
+    assert.equal(st1.getKv('schema_migrated_v2'), '1', 'schema_migrated_v2 marked on first open');
+    st1.setKv('pins_backfilled_v1', '1');
+    st1.close();
+    const st2 = createWebChatStore({ dbPath: storePath, phonebookPath: pbPath });
+    await st2.ready;
+    assert.equal(st2.getKv('schema_migrated_v2'), '1', 'schema_migrated_v2 persists across reopen');
+    assert.equal(st2.getKv('pins_backfilled_v1'), '1', 'pins_backfilled_v1 persists across reopen');
+    st2.close();
+
+    // 3. jidMap: populated lid_map.json boots without blocking on authDir & backfills missing mappings asynchronously
+    const jmDir = path.join(dataDir, 'jm');
+    const jmAuth = path.join(jmDir, 'auth');
+    const jmFile = path.join(jmDir, 'lid_map.json');
+    fs.mkdirSync(jmAuth, { recursive: true });
+    fs.writeFileSync(jmFile, JSON.stringify({ '10000000000001@lid': '2348011111111@s.whatsapp.net' }));
+    fs.writeFileSync(path.join(jmAuth, 'lid-mapping-2348022222222.json'), JSON.stringify('20000000000002@lid'));
+    const jm = createJidMap({ filePath: jmFile, authDir: jmAuth });
+    assert.equal(jm.pnForLid('10000000000001@lid'), '2348011111111@s.whatsapp.net', 'loaded existing lid_map immediately');
+    assert.equal(jm.lidForPn('2348022222222@s.whatsapp.net'), null, 'did not synchronously scan authDir when lid_map already populated');
+    jm.clear();
+
+    // 4. Live server: 1,200-message chunked HistorySync yields to event loop (/health stays fast!)
+    //    AND pairing reissue on 408 preserves original pairExpiresAt and stops after 3 reissues.
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir: path.join(dataDir, 'srv'),
+        nodeId: 'Node-N36',
+        socketFactory: mock.factory,
+        pairingTtlMs: 30000,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+        const phone = '2348099363636';
+        const pairRes = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'TestPassword36!' },
+        });
+        assert.equal(pairRes.status, 200);
+        const sock = mock.sockets.get(phone);
+        sock.ev.emit('connection.update', { connection: 'open' });
+        const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pairRes.json.pairToken } });
+        const cookie = claim.cookie;
+        await new Promise((r) => setTimeout(r, 60));
+
+        // Emit a 1,200-message HistorySync dump across 10 chats
+        const nowSec = Math.floor(Date.now() / 1000);
+        const chats = [];
+        const messages = [];
+        for (let c = 0; c < 10; c++) {
+            const jid = `23480100000${c}@s.whatsapp.net`;
+            chats.push({ id: jid, name: `Contact ${c}`, conversationTimestamp: nowSec - c, unreadCount: 0 });
+            for (let k = 0; k < 120; k++) {
+                messages.push({
+                    key: { remoteJid: jid, id: `HS36_${c}_${k}`, fromMe: k % 2 === 0 },
+                    message: { conversation: `History message ${c}-${k}` },
+                    messageTimestamp: nowSec - 10000 + k * 5,
+                });
+            }
+        }
+
+        const tSyncStart = Date.now();
+        sock.ev.emit('messaging-history.set', { chats, contacts: [], messages, syncType: 2, progress: 100 });
+        const syncReturnMs = Date.now() - tSyncStart;
+        assert.ok(syncReturnMs < 250, `handleHistorySync returned promptly without blocking event loop (${syncReturnMs}ms)`);
+
+        // Immediately hit /health while chunks are pumping — must NOT stall!
+        const tHealth = Date.now();
+        const healthRes = await reqJson(base, '/health');
+        const healthMs = Date.now() - tHealth;
+        assert.equal(healthRes.status, 200);
+        assert.ok(healthMs < 400, `/health stayed fast during 1,200-message HistorySync (${healthMs}ms)`);
+
+        // Wait for chunked queue to finish (poll /api/chats + /api/messages up to 4s)
+        let lastChatCount = 0;
+        let oldestMsgFound = false;
+        const deadline = Date.now() + 4000;
+        while (Date.now() < deadline) {
+            const cr = await reqJson(base, '/api/chats', { cookie });
+            lastChatCount = (cr.json.chats || []).length;
+            const mr = await reqJson(base, `/api/messages?jid=${encodeURIComponent('234801000009@s.whatsapp.net')}&limit=120`, { cookie });
+            if ((mr.json.messages || []).some((m) => m.id === 'HS36_9_119')) {
+                oldestMsgFound = true;
+                break;
+            }
+            await new Promise((r) => setTimeout(r, 40));
+        }
+        assert.ok(lastChatCount >= 10, `all 10 history-synced chats persisted (got ${lastChatCount})`);
+        assert.ok(oldestMsgFound, 'final chunk message HS36_9_119 persisted via chunked HistorySync');
+
+        // 5. Pairing reissue on 408 must NOT extend pairExpiresAt & must stop after 3 reissues
+        const stalePhone = '930745270931';
+        const p2 = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone: stalePhone, password: 'TestPassword36!' },
+        });
+        assert.equal(p2.status, 200);
+        const sess = srv.sessionManager.getSession(stalePhone);
+        assert.ok(sess && sess.pairExpiresAt, 'pairing session has pairExpiresAt');
+        const origExpiresAt = sess.pairExpiresAt;
+
+        // Simulate 408 close before code entry -> reissue #1
+        mock.sockets.get(stalePhone).ev.emit('connection.update', {
+            connection: 'close',
+            lastDisconnect: { error: { output: { statusCode: 408 } } },
+        });
+        await new Promise((r) => setTimeout(r, 1250));
+        assert.equal(sess.pairReissues, 1, 'reissue #1 ran');
+        assert.equal(sess.pairExpiresAt, origExpiresAt, 'reissue #1 did NOT extend original pairExpiresAt');
+
+        // Simulate 3 more 408 closes (reissue #2, #3, then #4 gives up & clears sock)
+        for (let attempt = 2; attempt <= 4; attempt++) {
+            const curSock = mock.sockets.get(stalePhone);
+            curSock?.ev?.emit?.('connection.update', {
+                connection: 'close',
+                lastDisconnect: { error: { output: { statusCode: 408 } } },
+            });
+            await new Promise((r) => setTimeout(r, attempt <= 3 ? 1250 : 120));
+        }
+        assert.equal(sess.pairingCode, null, 'pairingCode cleared after exceeding 3 reissues');
+        assert.equal(sess.sock, null, 'dead pairing socket torn down after giving up reissue');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

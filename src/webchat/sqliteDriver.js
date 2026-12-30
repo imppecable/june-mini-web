@@ -81,6 +81,7 @@ class SqlJsAsyncProxyDb {
         this._dirty = false;
         this._saveTimer = null;
         this._closed = false;
+        this._txDepth = 0;
         this._log = log || (() => {});
 
         this.ready = this._init(onReady).catch((err) => {
@@ -156,6 +157,28 @@ class SqlJsAsyncProxyDb {
         return [];
     }
 
+    runInTransaction(fn) {
+        if (!this._sqlDb || this._txDepth > 0) return fn();
+        this._txDepth++;
+        let begun = false;
+        try {
+            this._sqlDb.exec('BEGIN');
+            begun = true;
+        } catch (_) {}
+        try {
+            const res = fn();
+            if (begun) this._sqlDb.exec('COMMIT');
+            return res;
+        } catch (err) {
+            if (begun) {
+                try { this._sqlDb.exec('ROLLBACK'); } catch (_) {}
+            }
+            throw err;
+        } finally {
+            this._txDepth--;
+        }
+    }
+
     _markDirty() {
         this._dirty = true;
         if (this._saveTimer || this._closed) return;
@@ -190,6 +213,46 @@ class SqlJsAsyncProxyDb {
     }
 }
 
+function attachPerformancePragmasAndTx(db) {
+    // WAL mode + synchronous=NORMAL is SQLite's recommended production setting:
+    // crash-safe against process exit while eliminating per-statement fsync()
+    // stalls that otherwise freeze Node's single-threaded event loop during
+    // multi-thousand-message WhatsApp history syncs.
+    try { db.pragma('synchronous = NORMAL'); } catch (_) {}
+    try { db.pragma('temp_store = MEMORY'); } catch (_) {}
+    try { db.pragma('busy_timeout = 5000'); } catch (_) {}
+    try { db.pragma('cache_size = -8000'); } catch (_) {}
+    try { db.pragma('wal_autocheckpoint = 2000'); } catch (_) {}
+
+    let txDepth = 0;
+    db.runInTransaction = (fn) => {
+        if (txDepth > 0) return fn();
+        txDepth++;
+        let begun = false;
+        try {
+            db.exec('BEGIN IMMEDIATE');
+            begun = true;
+        } catch (_) {
+            try {
+                db.exec('BEGIN');
+                begun = true;
+            } catch (_) {}
+        }
+        try {
+            const res = fn();
+            if (begun) db.exec('COMMIT');
+            return res;
+        } catch (err) {
+            if (begun) {
+                try { db.exec('ROLLBACK'); } catch (_) {}
+            }
+            throw err;
+        } finally {
+            txDepth--;
+        }
+    };
+}
+
 function tryOpenBetterSqlite(dbPath) {
     const forceSqlJs = /^(1|true|yes|on)$/i.test(String(process.env.JUNE_FORCE_SQLJS || ''))
         || ['wasm', 'sqljs', 'sql.js'].includes(String(process.env.JUNE_SQLITE_DRIVER || '').trim().toLowerCase());
@@ -211,6 +274,7 @@ function tryOpenBetterSqlite(dbPath) {
             // Some container overlay filesystems disallow WAL shm locks; fall back to DELETE mode.
             try { db.pragma('journal_mode = DELETE'); } catch (_) {}
         }
+        attachPerformancePragmasAndTx(db);
         // Quick write/read smoke test so restricted mounts fall through cleanly.
         db.exec('CREATE TABLE IF NOT EXISTS _wc_probe (k INTEGER PRIMARY KEY)');
         db.driver = 'better-sqlite3';
@@ -236,6 +300,7 @@ function tryOpenNodeSqlite(dbPath) {
         try { db.pragma('journal_mode = WAL'); } catch (_) {
             try { db.pragma('journal_mode = DELETE'); } catch (_) {}
         }
+        attachPerformancePragmasAndTx(db);
         db.exec('CREATE TABLE IF NOT EXISTS _wc_probe (k INTEGER PRIMARY KEY)');
         db.driver = 'node:sqlite';
         db.ready = Promise.resolve();

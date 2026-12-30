@@ -50,6 +50,9 @@ function createJidMap({ filePath = null, authDir = null, selfPn = null, selfLid 
     let ownLid = normalizeLid(selfLid);
     let dirty = false;
     let saveTimer = null;
+    let asyncWriting = false;
+    let closed = false;
+    let bgSeedTimer = null;
 
     function isSelfCrossPoison(lid, pn) {
         if (!lid || !pn) return false;
@@ -80,13 +83,35 @@ function createJidMap({ filePath = null, authDir = null, selfPn = null, selfLid 
         return changed;
     }
 
+    function flushAsync() {
+        if (closed || !dirty || !filePath || asyncWriting) return;
+        dirty = false;
+        asyncWriting = true;
+        let json = '';
+        try {
+            json = JSON.stringify(Object.fromEntries(lidToPn.entries()));
+        } catch (_) {
+            asyncWriting = false;
+            return;
+        }
+        const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+        fs.promises.mkdir(path.dirname(filePath), { recursive: true })
+            .then(() => fs.promises.writeFile(tmp, json, { mode: 0o600 }))
+            .then(() => fs.promises.rename(tmp, filePath))
+            .catch(() => { try { fs.unlinkSync(tmp); } catch (_) {} })
+            .finally(() => {
+                asyncWriting = false;
+                if (dirty && !closed) scheduleSave();
+            });
+    }
+
     function scheduleSave() {
         dirty = true;
-        if (saveTimer || !filePath) return;
+        if (closed || saveTimer || !filePath) return;
         saveTimer = setTimeout(() => {
             saveTimer = null;
-            flush();
-        }, 1500);
+            flushAsync();
+        }, 10000);
         saveTimer.unref?.();
     }
 
@@ -97,7 +122,7 @@ function createJidMap({ filePath = null, authDir = null, selfPn = null, selfLid 
         try {
             fs.mkdirSync(path.dirname(filePath), { recursive: true });
             const obj = Object.fromEntries(lidToPn.entries());
-            const tmp = `${filePath}.tmp`;
+            const tmp = `${filePath}.tmp-${process.pid}`;
             fs.writeFileSync(tmp, JSON.stringify(obj), { mode: 0o600 });
             fs.renameSync(tmp, filePath);
         } catch (_) {}
@@ -173,9 +198,58 @@ function createJidMap({ filePath = null, authDir = null, selfPn = null, selfLid 
         } catch (_) {}
     }
 
-    // 2. Auto-seed from Baileys' own `auth/lid-mapping-*.json` files so existing
-    //    sessions recover every authoritative LID <-> PN pair immediately on restart.
-    seedFromAuthMappings({ persist: false });
+    function scheduleBgSeedFromAuthMappings() {
+        if (!authDir || closed) return;
+        bgSeedTimer = setTimeout(async () => {
+            bgSeedTimer = null;
+            if (closed) return;
+            try {
+                const names = await fs.promises.readdir(authDir);
+                let batch = 0;
+                for (const name of names) {
+                    if (closed) return;
+                    if (!name.startsWith('lid-mapping-') || !name.endsWith('.json')) continue;
+                    // Skip files whose mapping is already loaded from lid_map.json
+                    if (name.endsWith('_reverse.json')) {
+                        const lidUser = name.slice('lid-mapping-'.length, -'_reverse.json'.length);
+                        const lid = normalizeLid(`${lidUser}@lid`);
+                        if (lid && lidToPn.has(lid)) continue;
+                    } else {
+                        const pnUser = name.slice('lid-mapping-'.length, -'.json'.length);
+                        const pn = normalizePn(`${pnUser}@s.whatsapp.net`);
+                        if (pn && pnToLid.has(pn)) continue;
+                    }
+                    const full = path.join(authDir, name);
+                    let val = null;
+                    try { val = JSON.parse(await fs.promises.readFile(full, 'utf8')); } catch (_) { continue; }
+                    const target = typeof val === 'string' ? val : (val?.pn || val?.lid || '');
+                    if (!target) continue;
+                    if (name.endsWith('_reverse.json')) {
+                        const lidUser = name.slice('lid-mapping-'.length, -'_reverse.json'.length);
+                        recordPair(`${lidUser}@lid`, target, { persist: true });
+                    } else {
+                        const pnUser = name.slice('lid-mapping-'.length, -'.json'.length);
+                        recordPair(target, `${pnUser}@s.whatsapp.net`, { persist: true });
+                    }
+                    if (++batch >= 40) {
+                        batch = 0;
+                        await new Promise((r) => setImmediate(r));
+                    }
+                }
+            } catch (_) {}
+        }, 1500);
+        bgSeedTimer.unref?.();
+    }
+
+    // 2. Auto-seed from Baileys' own `auth/lid-mapping-*.json` files:
+    //    - Cold or repaired map: seed synchronously so pairs are ready immediately on boot.
+    //    - Populated lid_map.json: backfill only missing entries asynchronously in small
+    //      yielded batches so heavy accounts with 20,000+ auth files never stall startup.
+    if (lidToPn.size === 0 || purgedPoisoned) {
+        seedFromAuthMappings({ persist: false });
+    } else {
+        scheduleBgSeedFromAuthMappings();
+    }
     if (ownLid && ownPn) {
         recordPair(ownLid, ownPn, { persist: false });
     }
@@ -283,6 +357,8 @@ function createJidMap({ filePath = null, authDir = null, selfPn = null, selfLid 
     }
 
     function clear() {
+        closed = true;
+        if (bgSeedTimer) { clearTimeout(bgSeedTimer); bgSeedTimer = null; }
         flush();
         lidToPn.clear();
         pnToLid.clear();

@@ -173,11 +173,38 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             updated_ts INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_webchat_avatars_ts ON webchat_avatars(updated_ts);
+        CREATE INDEX IF NOT EXISTS idx_webchat_raw_ts ON webchat_raw(ts);
+        CREATE TABLE IF NOT EXISTS webchat_kv (
+            k TEXT PRIMARY KEY,
+            v TEXT NOT NULL DEFAULT ''
+        );
     `);
-    // Reaction rows and silent-control "· Unsupported message ·" rows written by earlier builds
-    // show up as ghost bubbles that do not exist on WhatsApp. Remove them.
-    db.prepare('DELETE FROM webchat_messages WHERE text = ?').run('❤️ Reaction');
-    db.prepare('DELETE FROM webchat_messages WHERE text = ?').run('· Unsupported message ·');
+
+    function runInTransaction(fn) {
+        if (typeof db.runInTransaction === 'function') {
+            return db.runInTransaction(fn);
+        }
+        return fn();
+    }
+
+    const getKvStmt = db.prepare('SELECT v FROM webchat_kv WHERE k = ?');
+    const setKvStmt = db.prepare(
+        'INSERT INTO webchat_kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v'
+    );
+    function getKv(key) {
+        try {
+            const row = getKvStmt.get(String(key));
+            return row ? String(row.v) : null;
+        } catch (_) {
+            return null;
+        }
+    }
+    function setKv(key, val) {
+        try {
+            setKvStmt.run(String(key), String(val ?? ''));
+        } catch (_) {}
+    }
+
     // Self-heal legacy group rows whose sender was stored as the group's own @g.us JID
     // (earlier builds ignored top-level HistorySync `msg.participant`). Recover real
     // senders from saved raw frames when available, then clear any remaining @g.us senders.
@@ -195,74 +222,96 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                         SET sender = ?, push_name = CASE WHEN push_name = '' AND ? <> '' THEN ? ELSE push_name END
                       WHERE chat_jid = ? AND msg_id = ?`
                 );
-                for (const row of badRaw) {
-                    try {
-                        const parsed = JSON.parse(row.body);
-                        const realSender = msgSenderOf(parsed);
-                        if (realSender && !realSender.endsWith('@g.us')) {
-                            const realPush = cleanDisplayName(parsed?.pushName || '');
-                            fixStmt.run(realSender, realPush, realPush, row.chat_jid, row.msg_id);
-                        }
-                    } catch (_) {}
-                }
+                runInTransaction(() => {
+                    for (const row of badRaw) {
+                        try {
+                            const parsed = JSON.parse(row.body);
+                            const realSender = msgSenderOf(parsed);
+                            if (realSender && !realSender.endsWith('@g.us')) {
+                                const realPush = cleanDisplayName(parsed?.pushName || '');
+                                fixStmt.run(realSender, realPush, realPush, row.chat_jid, row.msg_id);
+                            }
+                        } catch (_) {}
+                    }
+                });
             }
             db.prepare(`UPDATE webchat_messages SET sender = '' WHERE chat_jid LIKE '%@g.us' AND sender LIKE '%@g.us'`).run();
         } catch (_) {}
     }
+
+    function runOneTimeDataMigrations() {
+        if (getKv('schema_migrated_v2') === '1') return;
+        const hasAnyMsgs = Boolean(db.prepare('SELECT 1 FROM webchat_messages LIMIT 1').get());
+        if (hasAnyMsgs) {
+            runInTransaction(() => {
+                // Reaction rows and silent-control "· Unsupported message ·" rows written by earlier builds
+                // show up as ghost bubbles that do not exist on WhatsApp. Remove them.
+                try { db.prepare('DELETE FROM webchat_messages WHERE text = ?').run('❤️ Reaction'); } catch (_) {}
+                try { db.prepare('DELETE FROM webchat_messages WHERE text = ?').run('· Unsupported message ·'); } catch (_) {}
+                repairLegacyGroupSenders();
+                // Prune blank non-group ghost rows created by stale app-state pin actions (no messages, no timestamp, no preview).
+                try {
+                    db.prepare(
+                        `DELETE FROM webchat_chats
+                          WHERE is_group = 0 AND last_ts = 0 AND (preview IS NULL OR preview = '')
+                            AND chat_jid NOT IN (SELECT DISTINCT chat_jid FROM webchat_messages)
+                            AND chat_jid NOT IN (SELECT chat_jid FROM webchat_archived WHERE archived = 1)`
+                    ).run();
+                } catch (_) {}
+            });
+        }
+        setKv('schema_migrated_v2', '1');
+    }
+
+    const alreadyMigrated = db.driver !== 'sql.js' && getKv('schema_migrated_v2') === '1';
+    if (!alreadyMigrated) {
+        // Forward-only migrations for databases created by earlier phases.
+        for (const sql of [
+            'ALTER TABLE webchat_meta ADD COLUMN quoted TEXT',
+            'ALTER TABLE webchat_meta ADD COLUMN extra TEXT',
+            'ALTER TABLE webchat_messages ADD COLUMN deleted INTEGER DEFAULT 0',
+            'ALTER TABLE webchat_chats ADD COLUMN last_from_me INTEGER NOT NULL DEFAULT 0',
+            'ALTER TABLE webchat_chats ADD COLUMN last_msg_id TEXT',
+            'ALTER TABLE webchat_chats ADD COLUMN last_media TEXT',
+            'ALTER TABLE webchat_chats ADD COLUMN unread_mentions INTEGER NOT NULL DEFAULT 0',
+            'ALTER TABLE webchat_chats ADD COLUMN last_reaction TEXT',
+            'ALTER TABLE webchat_chats ADD COLUMN last_sender TEXT',
+            'ALTER TABLE webchat_flags ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0',
+            'ALTER TABLE webchat_flags ADD COLUMN business INTEGER NOT NULL DEFAULT 0',
+            'ALTER TABLE webchat_flags ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0',
+            'ALTER TABLE webchat_flags ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0',
+            'ALTER TABLE webchat_flags ADD COLUMN disappearing_sec INTEGER NOT NULL DEFAULT 0',
+            "ALTER TABLE webchat_pinned_msgs ADD COLUMN sender TEXT NOT NULL DEFAULT ''",
+            'ALTER TABLE webchat_channels ADD COLUMN created_ts INTEGER NOT NULL DEFAULT 0',
+            'ALTER TABLE webchat_calls ADD COLUMN duration_secs INTEGER NOT NULL DEFAULT 0',
+        ]) {
+            try { db.exec(sql); } catch (_) {}
+        }
+        // One-time upgrade migration for existing DBs: add webchat_channels.unread_count and
+        // anchor legacy @newsletter read cursors (earlier builds blocked webchat_read for
+        // @newsletter, leaving every historical channel post counted as unread / 99+).
+        try {
+            const chCols = db.prepare('PRAGMA table_info(webchat_channels)').all().map((c) => c.name);
+            if (chCols.length && !chCols.includes('unread_count')) {
+                db.exec('ALTER TABLE webchat_channels ADD COLUMN unread_count INTEGER NOT NULL DEFAULT 0');
+                db.exec(`
+                    INSERT OR IGNORE INTO webchat_read (chat_jid, last_read_ts)
+                    SELECT chat_jid, MAX(ts)
+                      FROM webchat_messages
+                     WHERE chat_jid LIKE '%@newsletter' AND deleted = 0
+                     GROUP BY chat_jid
+                `);
+            }
+        } catch (_) {}
+    }
+
     let storeReady;
     if (db.driver === 'sql.js' && db.ready && typeof db.ready.then === 'function') {
-        storeReady = db.ready.then(() => { repairLegacyGroupSenders(); }).catch(() => {});
+        storeReady = db.ready.then(() => { runOneTimeDataMigrations(); }).catch(() => {});
     } else {
-        repairLegacyGroupSenders();
+        if (!alreadyMigrated) runOneTimeDataMigrations();
         storeReady = db.ready || Promise.resolve();
     }
-    // Prune blank non-group ghost rows created by stale app-state pin actions (no messages, no timestamp, no preview).
-    try {
-        db.prepare(
-            `DELETE FROM webchat_chats
-              WHERE is_group = 0 AND last_ts = 0 AND (preview IS NULL OR preview = '')
-                AND chat_jid NOT IN (SELECT DISTINCT chat_jid FROM webchat_messages)
-                AND chat_jid NOT IN (SELECT chat_jid FROM webchat_archived WHERE archived = 1)`
-        ).run();
-    } catch (_) {}
-    // Forward-only migrations for databases created by earlier phases.
-    for (const sql of [
-        'ALTER TABLE webchat_meta ADD COLUMN quoted TEXT',
-        'ALTER TABLE webchat_meta ADD COLUMN extra TEXT',
-        'ALTER TABLE webchat_messages ADD COLUMN deleted INTEGER DEFAULT 0',
-        'ALTER TABLE webchat_chats ADD COLUMN last_from_me INTEGER NOT NULL DEFAULT 0',
-        'ALTER TABLE webchat_chats ADD COLUMN last_msg_id TEXT',
-        'ALTER TABLE webchat_chats ADD COLUMN last_media TEXT',
-        'ALTER TABLE webchat_chats ADD COLUMN unread_mentions INTEGER NOT NULL DEFAULT 0',
-        'ALTER TABLE webchat_chats ADD COLUMN last_reaction TEXT',
-        'ALTER TABLE webchat_chats ADD COLUMN last_sender TEXT',
-        'ALTER TABLE webchat_flags ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0',
-        'ALTER TABLE webchat_flags ADD COLUMN business INTEGER NOT NULL DEFAULT 0',
-        'ALTER TABLE webchat_flags ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0',
-        'ALTER TABLE webchat_flags ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0',
-        'ALTER TABLE webchat_flags ADD COLUMN disappearing_sec INTEGER NOT NULL DEFAULT 0',
-        "ALTER TABLE webchat_pinned_msgs ADD COLUMN sender TEXT NOT NULL DEFAULT ''",
-        'ALTER TABLE webchat_channels ADD COLUMN created_ts INTEGER NOT NULL DEFAULT 0',
-        'ALTER TABLE webchat_calls ADD COLUMN duration_secs INTEGER NOT NULL DEFAULT 0',
-    ]) {
-        try { db.exec(sql); } catch (_) {}
-    }
-    // One-time upgrade migration for existing DBs: add webchat_channels.unread_count and
-    // anchor legacy @newsletter read cursors (earlier builds blocked webchat_read for
-    // @newsletter, leaving every historical channel post counted as unread / 99+).
-    try {
-        const chCols = db.prepare('PRAGMA table_info(webchat_channels)').all().map((c) => c.name);
-        if (!chCols.includes('unread_count')) {
-            db.exec('ALTER TABLE webchat_channels ADD COLUMN unread_count INTEGER NOT NULL DEFAULT 0');
-            db.exec(`
-                INSERT OR IGNORE INTO webchat_read (chat_jid, last_read_ts)
-                SELECT chat_jid, MAX(ts)
-                  FROM webchat_messages
-                 WHERE chat_jid LIKE '%@newsletter' AND deleted = 0
-                 GROUP BY chat_jid
-            `);
-        }
-    } catch (_) {}
 
     const insertStmt = db.prepare(
         'INSERT OR REPLACE INTO webchat_messages (chat_jid, msg_id, from_me, sender, push_name, text, ts, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, 0)'
@@ -382,16 +431,33 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         }
     }
 
-    function savePhonebook() {
+    let phonebookWriting = false;
+    function savePhonebookSync() {
         if (!phonebookDirty) return;
         phonebookDirty = false;
         try {
-            const tmp = phonebookPath + '.tmp';
-            fs.writeFileSync(tmp, JSON.stringify(phonebook, null, 1));
+            const tmp = `${phonebookPath}.tmp-${process.pid}`;
+            fs.writeFileSync(tmp, JSON.stringify(phonebook));
             fs.renameSync(tmp, phonebookPath);
         } catch (_) {}
     }
-    setInterval(savePhonebook, 30 * 1000).unref?.();
+    function savePhonebook() {
+        if (!phonebookDirty || phonebookWriting) return;
+        phonebookDirty = false;
+        phonebookWriting = true;
+        let payload = '';
+        try { payload = JSON.stringify(phonebook); } catch (_) { phonebookWriting = false; return; }
+        const tmp = `${phonebookPath}.tmp-${process.pid}-${Date.now()}`;
+        fs.promises.writeFile(tmp, payload)
+            .then(() => fs.promises.rename(tmp, phonebookPath))
+            .catch(() => { try { fs.unlinkSync(tmp); } catch (_) {} })
+            .finally(() => {
+                phonebookWriting = false;
+                if (phonebookDirty) savePhonebook();
+            });
+    }
+    const phonebookTimer = setInterval(savePhonebook, 30 * 1000);
+    phonebookTimer.unref?.();
 
     /* ── message index ─────────────────────────────────────────────────── */
     function logMessage(msg, opts) {
@@ -700,24 +766,38 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         }
         return v;
     }
+    const saveRawStmt = db.prepare(
+        'INSERT OR REPLACE INTO webchat_raw (chat_jid, msg_id, ts, body) VALUES (?, ?, ?, ?)'
+    );
+    const getRawStmt = db.prepare(
+        'SELECT body FROM webchat_raw WHERE chat_jid = ? AND msg_id = ?'
+    );
+    const getIndexedStmt = db.prepare(
+        'SELECT chat_jid, msg_id, from_me, sender, text, ts FROM webchat_messages WHERE chat_jid = ? AND msg_id = ? AND deleted = 0'
+    );
+    const latestPerChatStmt = db.prepare(
+        `SELECT w.chat_jid, w.msg_id, w.from_me, w.sender, w.push_name, w.text, w.ts
+           FROM (SELECT chat_jid, MAX(ts) AS mts FROM webchat_messages WHERE chat_jid NOT LIKE '%@newsletter' AND chat_jid <> 'status@broadcast' GROUP BY chat_jid) m
+           JOIN webchat_messages w ON w.chat_jid = m.chat_jid AND w.ts = m.mts
+          GROUP BY w.chat_jid
+          ORDER BY w.ts DESC LIMIT ?`
+    );
+
     function saveRaw(chatJid, msgId, ts, msg) {
         try {
-            db.prepare('INSERT OR REPLACE INTO webchat_raw (chat_jid, msg_id, ts, body) VALUES (?, ?, ?, ?)')
-                .run(String(chatJid), String(msgId), Number(ts) || Date.now(), JSON.stringify(msg, rawReplacer));
+            saveRawStmt.run(String(chatJid), String(msgId), Number(ts) || Date.now(), JSON.stringify(msg, rawReplacer));
         } catch (_) {}
     }
     function getRaw(chatJid, msgId) {
         try {
-            const row = db.prepare('SELECT body FROM webchat_raw WHERE chat_jid = ? AND msg_id = ?').get(String(chatJid), String(msgId));
+            const row = getRawStmt.get(String(chatJid), String(msgId));
             return row ? JSON.parse(row.body, rawReviver) : null;
         } catch (_) { return null; }
     }
 
     // One indexed message by id (used to quote a message after a restart).
     function getIndexed(chatJid, msgId) {
-        const row = db.prepare(
-            'SELECT chat_jid, msg_id, from_me, sender, text, ts FROM webchat_messages WHERE chat_jid = ? AND msg_id = ? AND deleted = 0'
-        ).get(String(chatJid), String(msgId));
+        const row = getIndexedStmt.get(String(chatJid), String(msgId));
         return row ? { chatJid: row.chat_jid, id: row.msg_id, fromMe: !!row.from_me, sender: row.sender, text: row.text || '', ts: row.ts } : null;
     }
 
@@ -726,13 +806,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         // Newest timestamp per chat (index-backed), then the row at that timestamp.
         // Revoked rows are kept (deleted = 1) so the list can preview
         // "This message was deleted" instead of silently falling back to an older message.
-        return db.prepare(
-            `SELECT w.chat_jid, w.msg_id, w.from_me, w.sender, w.push_name, w.text, w.ts
-               FROM (SELECT chat_jid, MAX(ts) AS mts FROM webchat_messages WHERE chat_jid NOT LIKE '%@newsletter' AND chat_jid <> 'status@broadcast' GROUP BY chat_jid) m
-               JOIN webchat_messages w ON w.chat_jid = m.chat_jid AND w.ts = m.mts
-              GROUP BY w.chat_jid
-              ORDER BY w.ts DESC LIMIT ?`
-        ).all(limit).map((r) => ({
+        return latestPerChatStmt.all(limit).map((r) => ({
             chatJid: r.chat_jid, id: r.msg_id, fromMe: !!r.from_me,
             sender: r.sender, pushName: r.push_name, text: r.text, ts: r.ts,
         }));
@@ -1676,13 +1750,15 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     // Retention: drop messages & chat raw media older than 30 days (statuses after 2 days), cap at MAX_ROWS.
     function prune() {
         try {
-            pruneStmt.run(Date.now() - RETENTION_MS);
-            pruneMetaStmt.run(Date.now() - RETENTION_MS);
-            db.prepare("DELETE FROM webchat_messages WHERE chat_jid = 'status@broadcast' AND ts < ?").run(Date.now() - 2 * 24 * 60 * 60 * 1000);
-            db.prepare("DELETE FROM webchat_raw WHERE chat_jid = 'status@broadcast' AND ts < ?").run(Date.now() - 2 * 24 * 60 * 60 * 1000);
-            db.prepare('DELETE FROM webchat_raw WHERE ts < ?').run(Date.now() - RETENTION_MS);
-            const count = countStmt.get().c;
-            if (count > MAX_ROWS) pruneOverflowStmt.run(MAX_ROWS);
+            runInTransaction(() => {
+                pruneStmt.run(Date.now() - RETENTION_MS);
+                pruneMetaStmt.run(Date.now() - RETENTION_MS);
+                db.prepare("DELETE FROM webchat_messages WHERE chat_jid = 'status@broadcast' AND ts < ?").run(Date.now() - 2 * 24 * 60 * 60 * 1000);
+                db.prepare("DELETE FROM webchat_raw WHERE chat_jid = 'status@broadcast' AND ts < ?").run(Date.now() - 2 * 24 * 60 * 60 * 1000);
+                db.prepare('DELETE FROM webchat_raw WHERE ts < ?').run(Date.now() - RETENTION_MS);
+                const count = countStmt.get().c;
+                if (count > MAX_ROWS) pruneOverflowStmt.run(MAX_ROWS);
+            });
         } catch (_) {}
     }
     const setMemberLabelStmt = db.prepare(
@@ -1845,10 +1921,11 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         }
     }
 
-    setInterval(prune, 6 * 60 * 60 * 1000).unref?.();
+    const pruneTimer = setInterval(prune, 6 * 60 * 60 * 1000);
+    pruneTimer.unref?.();
 
     function flush() {
-        savePhonebook();
+        savePhonebookSync();
         try { if (typeof db.flush === 'function') db.flush(); else db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch (_) {}
     }
 
@@ -2276,6 +2353,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     }
 
     function close() {
+        try { clearInterval(phonebookTimer); } catch (_) {}
+        try { clearInterval(pruneTimer); } catch (_) {}
         flush();
         try { db.close(); } catch (_) {}
     }
@@ -2283,6 +2362,9 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     return {
         get driver() { return db.driver || 'unknown'; },
         ready: storeReady,
+        runInTransaction,
+        getKv,
+        setKv,
         logMessage,
         search,
         pageBefore,

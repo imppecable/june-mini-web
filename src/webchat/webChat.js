@@ -2544,10 +2544,57 @@ function attachChatUI(app, deps) {
         } catch (_) { return ''; }
     }
 
+    const HISTORY_SYNC_CHUNK_SIZE = 200;
+    const historySyncQueue = [];
+    let historySyncRunning = false;
+    let historySyncImmediate = null;
+    let destroyed = false;
+
+    function inTx(fn) {
+        return typeof chatStore.runInTransaction === 'function' ? chatStore.runInTransaction(fn) : fn();
+    }
+
+    function pumpHistorySyncQueue() {
+        if (destroyed) {
+            historySyncQueue.length = 0;
+            historySyncRunning = false;
+            historySyncImmediate = null;
+            return;
+        }
+        if (historySyncRunning || !historySyncQueue.length) return;
+        historySyncRunning = true;
+        const job = historySyncQueue[0];
+        const step = () => {
+            historySyncImmediate = null;
+            if (destroyed) {
+                historySyncQueue.length = 0;
+                historySyncRunning = false;
+                return;
+            }
+            try {
+                const end = Math.min(job.offset + HISTORY_SYNC_CHUNK_SIZE, job.messages.length);
+                job.processSlice(job.offset, end);
+                job.offset = end;
+                if (job.offset < job.messages.length) {
+                    historySyncImmediate = setImmediate(step);
+                    return;
+                }
+                job.finalize();
+            } catch (_) {}
+            historySyncQueue.shift();
+            historySyncRunning = false;
+            if (historySyncQueue.length && !destroyed) {
+                historySyncImmediate = setImmediate(pumpHistorySyncQueue);
+            }
+        };
+        historySyncImmediate = setImmediate(step);
+    }
+
     // Full history from WhatsApp (INITIAL_BOOTSTRAP / RECENT / PUSH_NAME / FULL / ON_DEMAND):
     // persists LID↔PN mappings, contacts, chat directory metadata (timestamps, unread counts,
     // archived/pinned/muted flags), and messages — just like official WhatsApp Web.
     function handleHistorySync(payload) {
+        if (destroyed) return;
         try {
             const {
                 chats = [],
@@ -2572,15 +2619,15 @@ function attachChatUI(app, deps) {
                 }
             }
 
-            // 2. Contacts (saved address book names + PUSH_NAME profile names).
-            handleContacts(contacts, 'history');
-
-            // 3. Chat directory entries (names, timestamps, unread counts, archived, pinned, muted).
+            // 2. Contacts + 3. Chat directory entries batched in a single SQLite transaction.
             const isBootstrap = syncType === 0;
             const explicitUnread = new Map();
             const explicitNewsletterUnread = new Map();
             let syncedChats = 0;
-            for (const c of (Array.isArray(chats) ? chats : [])) {
+            inTx(() => {
+                handleContacts(contacts, 'history');
+
+                for (const c of (Array.isArray(chats) ? chats : [])) {
                 if (!c?.id) continue;
                 // WhatsApp LID migration emits hidden duplicate shadow threads; WA Web ignores them.
                 if (c.pnhDuplicateLidThread === true) continue;
@@ -2707,147 +2754,175 @@ function attachChatUI(app, deps) {
                 });
                 syncedChats++;
             }
+            });
 
-            // 4. Messages — index silently and coalesce SSE updates once at the end.
+            // 4. Messages — index silently in SQLite transactions and coalesce SSE updates once at the end.
+            // Large chunks (>200 msgs) yield via setImmediate between 200-msg transactions so a heavy
+            // WhatsApp HistorySync dump can never freeze Node's event loop, /health, or other bots' pings.
+            const msgList = Array.isArray(messages) ? messages : [];
             const newest = new Map();
             const newestNewsletterTs = new Map();
             let syncedMessages = 0;
-            for (const m of (Array.isArray(messages) ? messages : [])) {
-                if (!m?.key) continue;
-                logMessage(m, { silent: true });
-                syncedMessages++;
-                if (isSilentRow(m)) continue;
-                const rawJid = String(m.key.remoteJid || '');
-                if (!rawJid || rawJid === 'status@broadcast' || rawJid.endsWith('@broadcast')) continue;
-                if (rawJid.endsWith('@newsletter')) {
-                    const nlMsgTs = msgTs(m) || 0;
-                    if (nlMsgTs > (newestNewsletterTs.get(rawJid) || 0)) {
-                        newestNewsletterTs.set(rawJid, nlMsgTs);
-                    }
-                    continue;
-                }
-                const canon = canonicalChat(rawJid);
-                const ts = msgTs(m) || 0;
-                const txt = String(messageText(m, { resolveName: resolveStubActorName }) || '').slice(0, 120);
-                // Sync embedded reactions on historical WebMessageInfo rows so chat-list
-                // reaction previews ("You reacted ✅ to: ...") and bubble badges appear.
-                if (Array.isArray(m.reactions) && m.reactions.length && m.key.id) {
-                    const mId = String(m.key.id);
-                    for (const r of m.reactions) {
-                        if (!r) continue;
-                        applyReactionUpdate(canon, mId, typeof r.text === 'string' ? r.text : '', reactionSender(r.key), {
-                            key: r.key,
-                            ts: r.senderTimestampMs || ts,
-                            targetText: txt,
-                        });
-                    }
-                }
-                // Sync embedded pollUpdates on historical WebMessageInfo rows (DM/group polls).
-                if (Array.isArray(m.pollUpdates) && m.pollUpdates.length && m.key.id) {
-                    const mId = String(m.key.id);
-                    const pMeta = chatStore.getMsgMeta(canon, mId);
-                    const pOpts = pMeta?.poll?.options || [];
-                    if (pOpts.length) {
-                        for (const pu of m.pollUpdates) {
-                            const selHashes = pu?.vote?.selectedOptions;
-                            if (!Array.isArray(selHashes)) continue;
-                            const voterKey = pu?.pollUpdateMessageKey;
-                            const voterRaw = voterKey?.fromMe
-                                ? myPnJid()
-                                : (voterKey?.participant || voterKey?.remoteJid || canon);
-                            if (!voterRaw) continue;
-                            const names = pollCrypto.namesFromHashes(selHashes, pOpts);
-                            const vTs = toLongNumber(pu?.senderTimestampMs) || ts || Date.now();
-                            applyVote(canon, mId, voterRaw, names, vTs);
+
+            const processSlice = (start, end) => {
+                inTx(() => {
+                    for (let i = start; i < end; i++) {
+                        const m = msgList[i];
+                        if (!m?.key) continue;
+                        logMessage(m, { silent: true, skipChatUpsert: true });
+                        syncedMessages++;
+                        if (isSilentRow(m)) continue;
+                        const rawJid = String(m.key.remoteJid || '');
+                        if (!rawJid || rawJid === 'status@broadcast' || rawJid.endsWith('@broadcast')) continue;
+                        if (rawJid.endsWith('@newsletter')) {
+                            const nlMsgTs = msgTs(m) || 0;
+                            if (nlMsgTs > (newestNewsletterTs.get(rawJid) || 0)) {
+                                newestNewsletterTs.set(rawJid, nlMsgTs);
+                            }
+                            continue;
+                        }
+                        const canon = canonicalChat(rawJid);
+                        const ts = msgTs(m) || 0;
+                        const txt = String(messageText(m, { resolveName: resolveStubActorName }) || '').slice(0, 120);
+                        // Sync embedded reactions on historical WebMessageInfo rows so chat-list
+                        // reaction previews ("You reacted ✅ to: ...") and bubble badges appear.
+                        if (Array.isArray(m.reactions) && m.reactions.length && m.key.id) {
+                            const mId = String(m.key.id);
+                            for (const r of m.reactions) {
+                                if (!r) continue;
+                                applyReactionUpdate(canon, mId, typeof r.text === 'string' ? r.text : '', reactionSender(r.key), {
+                                    key: r.key,
+                                    ts: r.senderTimestampMs || ts,
+                                    targetText: txt,
+                                });
+                            }
+                        }
+                        // Sync embedded pollUpdates on historical WebMessageInfo rows (DM/group polls).
+                        if (Array.isArray(m.pollUpdates) && m.pollUpdates.length && m.key.id) {
+                            const mId = String(m.key.id);
+                            const pMeta = chatStore.getMsgMeta(canon, mId);
+                            const pOpts = pMeta?.poll?.options || [];
+                            if (pOpts.length) {
+                                for (const pu of m.pollUpdates) {
+                                    const selHashes = pu?.vote?.selectedOptions;
+                                    if (!Array.isArray(selHashes)) continue;
+                                    const voterKey = pu?.pollUpdateMessageKey;
+                                    const voterRaw = voterKey?.fromMe
+                                        ? myPnJid()
+                                        : (voterKey?.participant || voterKey?.remoteJid || canon);
+                                    if (!voterRaw) continue;
+                                    const names = pollCrypto.namesFromHashes(selHashes, pOpts);
+                                    const vTs = toLongNumber(pu?.senderTimestampMs) || ts || Date.now();
+                                    applyVote(canon, mId, voterRaw, names, vTs);
+                                }
+                            }
+                        }
+                        if (!txt) continue;
+                        const prev = newest.get(canon);
+                        if (!prev || ts >= prev.ts) {
+                            const isStub = !m.message && m.messageStubType != null;
+                            const fromMe = isStub ? false : !!m.key.fromMe;
+                            newest.set(canon, {
+                                ts,
+                                text: txt,
+                                fromMe,
+                                msgId: m.key.id ? String(m.key.id) : '',
+                                media: isStub ? null : mediaKindOf(m),
+                                sender: (canon.endsWith('@g.us') && !fromMe && !isStub)
+                                    ? (formatGroupPreviewSender(m.key?.participant || m.key?.participantAlt || m.participant, m.pushName) || null)
+                                    : null,
+                            });
                         }
                     }
-                }
-                if (!txt) continue;
-                const prev = newest.get(canon);
-                if (!prev || ts >= prev.ts) {
-                    const isStub = !m.message && m.messageStubType != null;
-                    const fromMe = isStub ? false : !!m.key.fromMe;
-                    newest.set(canon, {
-                        ts,
-                        text: txt,
-                        fromMe,
-                        msgId: m.key.id ? String(m.key.id) : '',
-                        media: isStub ? null : mediaKindOf(m),
-                        sender: (canon.endsWith('@g.us') && !fromMe && !isStub)
-                            ? (formatGroupPreviewSender(m.key?.participant || m.key?.participantAlt || m.participant, m.pushName) || null)
-                            : null,
-                    });
-                }
-            }
+                });
+            };
 
-            for (const [canon, info] of newest) {
-                if (info.ts) {
-                    chatStore.upsertChat?.({
-                        jid: canon,
-                        isGroup: canon.endsWith('@g.us'),
-                        lastTs: info.ts,
-                        preview: info.text || null,
-                        lastFromMe: info.fromMe,
-                        lastMsgId: info.msgId || undefined,
-                        lastMedia: info.media,
-                        lastSender: info.sender,
-                        unreadCount: -1,
-                        muteEnd: -1,
-                    });
-                    const prevRead = chatStore.getRead(canon);
-                    const nextRead = Math.max(prevRead, info.ts);
-                    const waUnread = explicitUnread.get(canon);
-                    if (waUnread === 0) {
-                        // WhatsApp explicitly reports 0 unread — advance cursor and clear synced unread.
-                        chatStore.setRead(canon, nextRead);
-                    } else if (typeof waUnread === 'number' && waUnread > 0) {
-                        // Preserve WhatsApp's real unread count while anchoring read-ts so
-                        // only messages arriving AFTER this sync add to it.
-                        chatStore.setRead(canon, nextRead, { keepSyncedUnread: true });
-                    } else {
-                        // Follow-up chunk (e.g. RECENT/FULL/ON_DEMAND) without unreadCount:
-                        // advance read-ts so historical messages never double-count as unread,
-                        // while preserving any unread count already set by INITIAL_BOOTSTRAP.
-                        chatStore.setRead(canon, nextRead, { keepSyncedUnread: true });
+            const finalizeSync = () => {
+                if (destroyed) return;
+                inTx(() => {
+                    for (const [canon, info] of newest) {
+                        if (info.ts) {
+                            chatStore.upsertChat?.({
+                                jid: canon,
+                                isGroup: canon.endsWith('@g.us'),
+                                lastTs: info.ts,
+                                preview: info.text || null,
+                                lastFromMe: info.fromMe,
+                                lastMsgId: info.msgId || undefined,
+                                lastMedia: info.media,
+                                lastSender: info.sender,
+                                unreadCount: -1,
+                                muteEnd: -1,
+                            });
+                            const prevRead = chatStore.getRead(canon);
+                            const nextRead = Math.max(prevRead, info.ts);
+                            const waUnread = explicitUnread.get(canon);
+                            if (waUnread === 0) {
+                                // WhatsApp explicitly reports 0 unread — advance cursor and clear synced unread.
+                                chatStore.setRead(canon, nextRead);
+                            } else if (typeof waUnread === 'number' && waUnread > 0) {
+                                // Preserve WhatsApp's real unread count while anchoring read-ts so
+                                // only messages arriving AFTER this sync add to it.
+                                chatStore.setRead(canon, nextRead, { keepSyncedUnread: true });
+                            } else {
+                                // Follow-up chunk (e.g. RECENT/FULL/ON_DEMAND) without unreadCount:
+                                // advance read-ts so historical messages never double-count as unread,
+                                // while preserving any unread count already set by INITIAL_BOOTSTRAP.
+                                chatStore.setRead(canon, nextRead, { keepSyncedUnread: true });
+                            }
+                        }
                     }
+
+                    // Anchor @newsletter read cursors to the newest history-synced post so historical
+                    // channel posts never inflate unread into 99+ while preserving WhatsApp's exact unreadCount.
+                    for (const [nlJid, nlTs] of newestNewsletterTs) {
+                        if (nlTs > 0) {
+                            chatStore.setRead(nlJid, Math.max(chatStore.getRead(nlJid), nlTs));
+                        }
+                        if (explicitNewsletterUnread.get(nlJid) === 0) {
+                            chatStore.setChannelUnread?.(nlJid, 0);
+                            const cachedNl = channelMeta.get(nlJid);
+                            if (cachedNl) cachedNl.unreadCount = 0;
+                        }
+                    }
+                });
+
+                syncState.historySynced = true;
+                syncState.historyChunks += 1;
+                syncState.lastHistoryAt = Date.now();
+                if (progress === 100) syncState.historyRunning = false;
+
+                if (syncedChats > 0 || syncedMessages > 0 || (Array.isArray(contacts) && contacts.length > 0)) {
+                    log(
+                        `[ WEB ] History sync (type=${syncType ?? '?'}${progress != null ? `, ${progress}%` : ''}): ` +
+                        `${syncedChats} chats, ${Array.isArray(contacts) ? contacts.length : 0} contacts, ${syncedMessages} messages`,
+                        'green'
+                    );
+                    emitEvent('chats', { synced: true, syncType, progress });
+                    if (syncedMessages > 0) emitEvent('message', { synced: true });
+                    emitEvent('updates', {});
+                    emitEvent('status', { botState: getBotState() });
                 }
-            }
 
-            // Anchor @newsletter read cursors to the newest history-synced post so historical
-            // channel posts never inflate unread into 99+ while preserving WhatsApp's exact unreadCount.
-            for (const [nlJid, nlTs] of newestNewsletterTs) {
-                if (nlTs > 0) {
-                    chatStore.setRead(nlJid, Math.max(chatStore.getRead(nlJid), nlTs));
+                if (Array.isArray(payload?.statusV3Messages) && payload.statusV3Messages.length) {
+                    handleHistoryStatuses(payload.statusV3Messages);
                 }
-                if (explicitNewsletterUnread.get(nlJid) === 0) {
-                    chatStore.setChannelUnread?.(nlJid, 0);
-                    const cachedNl = channelMeta.get(nlJid);
-                    if (cachedNl) cachedNl.unreadCount = 0;
+                if (Array.isArray(payload?.callLogRecords) && payload.callLogRecords.length) {
+                    handleHistoryCalls(payload.callLogRecords);
                 }
-            }
+            };
 
-            syncState.historySynced = true;
-            syncState.historyChunks += 1;
-            syncState.lastHistoryAt = Date.now();
-            if (progress === 100) syncState.historyRunning = false;
-
-            if (syncedChats > 0 || syncedMessages > 0 || (Array.isArray(contacts) && contacts.length > 0)) {
-                log(
-                    `[ WEB ] History sync (type=${syncType ?? '?'}${progress != null ? `, ${progress}%` : ''}): ` +
-                    `${syncedChats} chats, ${Array.isArray(contacts) ? contacts.length : 0} contacts, ${syncedMessages} messages`,
-                    'green'
-                );
-                emitEvent('chats', { synced: true, syncType, progress });
-                if (syncedMessages > 0) emitEvent('message', { synced: true });
-                emitEvent('updates', {});
-                emitEvent('status', { botState: getBotState() });
-            }
-
-            if (Array.isArray(payload?.statusV3Messages) && payload.statusV3Messages.length) {
-                handleHistoryStatuses(payload.statusV3Messages);
-            }
-            if (Array.isArray(payload?.callLogRecords) && payload.callLogRecords.length) {
-                handleHistoryCalls(payload.callLogRecords);
+            if (msgList.length <= HISTORY_SYNC_CHUNK_SIZE && !historySyncRunning && historySyncQueue.length === 0) {
+                if (msgList.length) processSlice(0, msgList.length);
+                finalizeSync();
+            } else {
+                historySyncQueue.push({
+                    messages: msgList,
+                    offset: 0,
+                    processSlice,
+                    finalize: finalizeSync,
+                });
+                pumpHistorySyncQueue();
             }
         } catch (_) {}
     }
@@ -2861,51 +2936,53 @@ function attachChatUI(app, deps) {
             const viewedTracker = new Map(); // posterCanon -> { maxViewed, minUnviewed }
             let synced = 0;
 
-            for (const raw of statusMessages) {
-                if (!raw?.key?.id) continue;
-                const ts = msgTs(raw);
-                if (ts > 0 && ts < cutoffTs) continue;
+            inTx(() => {
+                for (const raw of statusMessages) {
+                    if (!raw?.key?.id) continue;
+                    const ts = msgTs(raw);
+                    if (ts > 0 && ts < cutoffTs) continue;
 
-                const rawKey = raw.key || {};
-                const rawPart = rawKey.participant || raw.participant || rawKey.participantAlt || '';
-                const cleanPart = stripDeviceJid(rawPart);
-                const normalizedKey = {
-                    ...rawKey,
-                    remoteJid: 'status@broadcast',
-                    ...(cleanPart && !rawKey.fromMe ? { participant: cleanPart } : {}),
-                };
-                const normalized = {
-                    ...raw,
-                    key: normalizedKey,
-                    ...(cleanPart && !raw.participant ? { participant: cleanPart } : {}),
-                };
+                    const rawKey = raw.key || {};
+                    const rawPart = rawKey.participant || raw.participant || rawKey.participantAlt || '';
+                    const cleanPart = stripDeviceJid(rawPart);
+                    const normalizedKey = {
+                        ...rawKey,
+                        remoteJid: 'status@broadcast',
+                        ...(cleanPart && !rawKey.fromMe ? { participant: cleanPart } : {}),
+                    };
+                    const normalized = {
+                        ...raw,
+                        key: normalizedKey,
+                        ...(cleanPart && !raw.participant ? { participant: cleanPart } : {}),
+                    };
 
-                logMessage(normalized, { silent: true });
-                try { store?.storeMessage?.('status@broadcast', normalized); } catch (_) {}
-                synced++;
+                    logMessage(normalized, { silent: true, skipChatUpsert: true });
+                    try { store?.storeMessage?.('status@broadcast', normalized); } catch (_) {}
+                    synced++;
 
-                // Preserve viewed/unviewed status ring state synced from primary phone.
-                if (!normalizedKey.fromMe && cleanPart && ts > 0) {
-                    const posterCanon = canonicalChat(cleanPart) || cleanPart;
-                    let tr = viewedTracker.get(posterCanon);
-                    if (!tr) {
-                        tr = { maxViewed: 0, minUnviewed: Infinity };
-                        viewedTracker.set(posterCanon, tr);
-                    }
-                    if (raw.statusAlreadyViewed === true) {
-                        if (ts > tr.maxViewed) tr.maxViewed = ts;
-                    } else if (ts < tr.minUnviewed) {
-                        tr.minUnviewed = ts;
+                    // Preserve viewed/unviewed status ring state synced from primary phone.
+                    if (!normalizedKey.fromMe && cleanPart && ts > 0) {
+                        const posterCanon = canonicalChat(cleanPart) || cleanPart;
+                        let tr = viewedTracker.get(posterCanon);
+                        if (!tr) {
+                            tr = { maxViewed: 0, minUnviewed: Infinity };
+                            viewedTracker.set(posterCanon, tr);
+                        }
+                        if (raw.statusAlreadyViewed === true) {
+                            if (ts > tr.maxViewed) tr.maxViewed = ts;
+                        } else if (ts < tr.minUnviewed) {
+                            tr.minUnviewed = ts;
+                        }
                     }
                 }
-            }
 
-            for (const [posterCanon, tr] of viewedTracker) {
-                if (tr.maxViewed > 0 && (tr.minUnviewed === Infinity || tr.maxViewed < tr.minUnviewed)) {
-                    const cur = chatStore.getRead('status:' + posterCanon) || 0;
-                    if (tr.maxViewed > cur) chatStore.setRead('status:' + posterCanon, tr.maxViewed);
+                for (const [posterCanon, tr] of viewedTracker) {
+                    if (tr.maxViewed > 0 && (tr.minUnviewed === Infinity || tr.maxViewed < tr.minUnviewed)) {
+                        const cur = chatStore.getRead('status:' + posterCanon) || 0;
+                        if (tr.maxViewed > cur) chatStore.setRead('status:' + posterCanon, tr.maxViewed);
+                    }
                 }
-            }
+            });
 
             if (synced > 0) {
                 log(`[ WEB ] History sync statuses: ${synced} status updates imported`, 'green');
@@ -8945,35 +9022,43 @@ function attachChatUI(app, deps) {
 
     // One-time startup backfill: recover pinned messages from previously persisted webchat_raw
     // rows so already-paired databases display active pins immediately after upgrading.
+    // Recorded in webchat_kv so large databases never full-scan webchat_raw on every restart.
     function recoverPinsFromRaw() {
         try {
+            if (destroyed) return;
+            if (chatStore.getKv?.('pins_backfilled_v1') === '1') return;
             const rows = chatStore.scanRawForPins?.(500) || [];
-            for (const row of rows) {
-                try {
-                    const msg = JSON.parse(row.body);
-                    const inner = unwrapMessage(msg?.message || {});
-                    const chatJid = row.chat_jid || msg?.key?.remoteJid;
-                    const durSec = Number(msg?.message?.messageContextInfo?.messageAddOnDurationInSecs) || 0;
-                    if (inner.pinInChatMessage) {
-                        recordPinInChat(chatJid, inner.pinInChatMessage, msgTs(msg) || row.ts, { durationSec: durSec });
-                    } else if (msg?.pinInChat) {
-                        recordPinInChat(chatJid, msg.pinInChat, msgTs(msg) || row.ts, { targetMsg: msg, durationSec: durSec });
-                    }
-                    if (Array.isArray(msg?.messageAddOns)) {
-                        for (const addon of msg.messageAddOns) {
-                            const pinM = addon?.messageAddOn?.pinInChatMessage;
-                            if (pinM) {
-                                recordPinInChat(
-                                    chatJid,
-                                    { ...pinM, messageAddOnContextInfo: addon.addOnContextInfo || pinM.messageAddOnContextInfo },
-                                    toTsMs(addon.senderTimestampMs) || msgTs(msg) || row.ts,
-                                    { durationSec: Number(addon?.addOnContextInfo?.messageAddOnDurationInSecs) || durSec }
-                                );
+            if (rows.length) {
+                inTx(() => {
+                    for (const row of rows) {
+                        try {
+                            const msg = JSON.parse(row.body);
+                            const inner = unwrapMessage(msg?.message || {});
+                            const chatJid = row.chat_jid || msg?.key?.remoteJid;
+                            const durSec = Number(msg?.message?.messageContextInfo?.messageAddOnDurationInSecs) || 0;
+                            if (inner.pinInChatMessage) {
+                                recordPinInChat(chatJid, inner.pinInChatMessage, msgTs(msg) || row.ts, { durationSec: durSec });
+                            } else if (msg?.pinInChat) {
+                                recordPinInChat(chatJid, msg.pinInChat, msgTs(msg) || row.ts, { targetMsg: msg, durationSec: durSec });
                             }
-                        }
+                            if (Array.isArray(msg?.messageAddOns)) {
+                                for (const addon of msg.messageAddOns) {
+                                    const pinM = addon?.messageAddOn?.pinInChatMessage;
+                                    if (pinM) {
+                                        recordPinInChat(
+                                            chatJid,
+                                            { ...pinM, messageAddOnContextInfo: addon.addOnContextInfo || pinM.messageAddOnContextInfo },
+                                            toTsMs(addon.senderTimestampMs) || msgTs(msg) || row.ts,
+                                            { durationSec: Number(addon?.addOnContextInfo?.messageAddOnDurationInSecs) || durSec }
+                                        );
+                                    }
+                                }
+                            }
+                        } catch (_) {}
                     }
-                } catch (_) {}
+                });
             }
+            chatStore.setKv?.('pins_backfilled_v1', '1');
         } catch (_) {}
     }
     if (chatStore.ready && typeof chatStore.ready.then === 'function') {
@@ -12416,9 +12501,17 @@ function attachChatUI(app, deps) {
             const mine = myDigits();
             const sig = Array.from(mine).sort().join(',');
             if (callsRepairedForDigits && (!sig || callsRepairedForDigits === sig)) return;
-            const rep = chatStore.repairCallsAndSelfChat?.(mine);
-            if (sig) callsRepairedForDigits = sig;
-            else if (!callsRepairedForDigits) callsRepairedForDigits = 'no-me';
+            if (sig && chatStore.getKv?.('calls_repaired_v1') === sig) {
+                callsRepairedForDigits = sig;
+                return;
+            }
+            const rep = inTx(() => chatStore.repairCallsAndSelfChat?.(mine));
+            if (sig) {
+                callsRepairedForDigits = sig;
+                chatStore.setKv?.('calls_repaired_v1', sig);
+            } else if (!callsRepairedForDigits) {
+                callsRepairedForDigits = 'no-me';
+            }
             if (mine.size && store?.messages) {
                 for (const [jid, bucket] of store.messages.entries()) {
                     if (!bucket || !mine.has(digits(jid))) continue;
@@ -13014,7 +13107,8 @@ function attachChatUI(app, deps) {
                 }
             }
             if (canon && !rawJid.endsWith('@newsletter') && rawJid !== 'status@broadcast' && !rawJid.endsWith('@broadcast')) {
-                const preview = String(messageText(msg, textOpts) || '').slice(0, 120);
+                const skipChatUpsert = opts?.skipChatUpsert === true;
+                const preview = skipChatUpsert ? '' : String(messageText(msg, textOpts) || '').slice(0, 120);
                 const isStub = !msg.message && msg.messageStubType != null;
                 const isGroup = canon.endsWith('@g.us');
                 const fromMe = isStub ? false : !!msg.key?.fromMe;
@@ -13476,6 +13570,10 @@ function attachChatUI(app, deps) {
     }
 
     function destroy() {
+        destroyed = true;
+        if (historySyncImmediate) { try { clearImmediate(historySyncImmediate); } catch (_) {} historySyncImmediate = null; }
+        historySyncQueue.length = 0;
+        historySyncRunning = false;
         try { clearInterval(sseHeartbeat); } catch (_) {}
         try { clearInterval(sessionSweepTimer); } catch (_) {}
         for (const res of [...sseClients]) {
