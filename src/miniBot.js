@@ -317,7 +317,7 @@ const COMMAND_CATALOG = [
     { name: 'delete', aliases: ['del', 'dlt'], category: 'owner', usage: '{p}delete (reply to bot message)', desc: 'Delete a bot message for everyone', ownerOnly: true },
     { name: 'react', aliases: ['reaction'], category: 'owner', usage: '{p}react <emoji> (reply)', desc: 'React to a message', ownerOnly: true },
     { name: 'leave', aliases: ['leavegroup', 'exitgroup'], category: 'owner', usage: '{p}leave', desc: 'Leave this group', ownerOnly: true, groupOnly: true },
-    { name: 'setmenustyle', aliases: ['menustyle'], category: 'owner', usage: '{p}setmenustyle <1|2|3>', desc: 'Menu style: 1 current, 2 plain text, 3 interactive', ownerOnly: true },
+    { name: 'setmenustyle', aliases: ['menustyle'], category: 'owner', usage: '{p}setmenustyle <1|2|3>', desc: 'Menu style: 1 current, 2 simple text + Ping & Repo buttons, 3 interactive', ownerOnly: true },
     { name: 'setmenuimage', aliases: ['menuimage', 'setmenuimg'], category: 'owner', usage: '{p}setmenuimage (reply image | url | reset)', desc: 'Set menu banner image', ownerOnly: true },
     { name: 'setprofile', aliases: ['setmyprofile', 'myprofilepic'], category: 'owner', usage: '{p}setprofile (reply to image)', desc: 'Set your profile picture', ownerOnly: true },
     { name: 'getprofile', aliases: ['myprofile', 'getmyprofile'], category: 'owner', usage: '{p}getprofile', desc: 'Get your profile picture', ownerOnly: true },
@@ -598,6 +598,23 @@ function trimSet(set, max = 500) {
 function extractText(msgOrInner) {
     if (!msgOrInner || typeof msgOrInner !== 'object') return '';
     return messageText(msgOrInner.message ? msgOrInner : { message: msgOrInner });
+}
+
+// Id of a tapped button (native-flow / buttons / template reply), so a
+// menu button like 📍 Ping Bot runs its command id (.ping), not its label.
+function getButtonReplyId(msg) {
+    const inner = unwrapMessage(msg?.message) || {};
+    const paramsJson = inner.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson;
+    if (paramsJson) {
+        try {
+            const params = typeof paramsJson === 'string' ? JSON.parse(paramsJson) : paramsJson;
+            if (params?.id || params?.selectedId || params?.selected_id) return String(params.id || params.selectedId || params.selected_id);
+        } catch (_) { /* fall through */ }
+    }
+    return inner.buttonsResponseMessage?.selectedButtonId
+        || inner.templateButtonReplyMessage?.selectedId
+        || inner.listResponseMessage?.singleSelectReply?.selectedRowId
+        || '';
 }
 
 function getQuotedContext(msg) {
@@ -1680,7 +1697,7 @@ function createMiniBot({
         cacheAudioStickerFromMessage(sock, msg);
 
         // Parse text & check whether it is a command before running Auto-VV / Anti-Link
-        const rawBody = extractText(msg).trim();
+        const rawBody = (getButtonReplyId(msg) || extractText(msg)).trim();
         const prefix = settings.prefix;
         const hasPrefix = prefix === '' ? true : rawBody.startsWith(prefix);
 
@@ -2062,11 +2079,11 @@ function createMiniBot({
                 if (cmd === 'setmenustyle') {
                     const style = String(args[0] || '').trim();
                     if (!['1', '2', '3'].includes(style)) {
-                        await reply(`📋 *Menu Style:* ${settings.menuStyle}\n\n*1* — Current (banner + boxed)\n*2* — Plain text\n*3* — Interactive menu\n\nUsage: ${prefix}setmenustyle <1|2|3>`);
+                        await reply(`📋 *Menu Style:* ${settings.menuStyle}\n\n*1* — Current (banner + boxed)\n*2* — Simple text + Ping & Repo buttons\n*3* — Interactive menu\n\nUsage: ${prefix}setmenustyle <1|2|3>`);
                         return;
                     }
                     setSettings({ menuStyle: style });
-                    await reply(`✅ Menu style set to *${style}*${style === '1' ? ' (current)' : style === '2' ? ' (plain text)' : ' (interactive)'}. Try ${prefix}menu`);
+                    await reply(`✅ Menu style set to *${style}*${style === '1' ? ' (current)' : style === '2' ? ' (simple text + buttons)' : ' (interactive)'}. Try ${prefix}menu`);
                     return;
                 }
                 if (cmd === 'setmenuimage') {
@@ -2189,24 +2206,43 @@ function createMiniBot({
                 out += `┃ *Commands:* ${COMMAND_CATALOG.length}\n`;
                 out += `┗❐\n${READMORE}\n`;
 
+                let sectionIndex = 0;
                 for (const cat of CATEGORY_ORDER) {
                     const cmds = COMMAND_CATALOG.filter((c) => c.category === cat.key);
                     if (!cmds.length) continue;
                     out += `┏━━❐◈  ${cat.menuLabel} ◈\n`;
                     for (const c of cmds) out += `┃◈${c.name}\n`;
-                    out += `┗❐\n\n`;
+                    out += `┗❐\n`;
+                    sectionIndex++;
+                    out += sectionIndex % 3 === 0 ? `${READMORE}\n` : '\n';
                 }
                 out += `> ${config.brandName}`;
                 const styledMenu = toSerifBoldItalic(out);
                 if (settings.menuStyle === '2') {
-                    // Plain text menu: no banner, no fancy font, no read-more
-                    let plain = `${settings.botName}\nPrefix: [ ${prefix || 'none'} ] | Owner: ${ownerName} | Mode: ${settings.mode} | Commands: ${COMMAND_CATALOG.length}\nUptime: ${fmtUptime(Date.now() - (getConnectedAt() || Date.now()))}\nMenustyle: ${settings.menuStyle}\n`;
-                    for (const cat of CATEGORY_ORDER) {
-                        const cmds = COMMAND_CATALOG.filter((c) => c.category === cat.key);
-                        if (!cmds.length) continue;
-                        plain += `\n${cat.title}:\n` + cmds.map((c) => `${prefix}${c.name}`).join(', ') + '\n';
+                    // JuneX Ultra menu style 2: simple text + Ping & Repo buttons,
+                    // whole menu in ONE message with read-more, "Powered by" footer only.
+                    // Button labels bold (𝗣𝗶𝗻𝗴 𝗕𝗼𝘁 / 𝗢𝗽𝗲𝗻 𝗥𝗲𝗽𝗼) like .repo, id unfonted.
+                    const footer = `Powered by ${ownerName}`;
+                    try {
+                        await sock.sendMessage(jid, {
+                            text: styledMenu,
+                            footer,
+                            mentions: [sender],
+                            nativeFlow: [
+                                { id: `${prefix}ping`, text: '📍 𝗣𝗶𝗻𝗴 𝗕𝗼𝘁' },
+                                {
+                                    name: 'cta_url',
+                                    buttonParamsJson: JSON.stringify({
+                                        display_text: '🔗 𝗢𝗽𝗲𝗻 𝗥𝗲𝗽𝗼',
+                                        url: 'https://github.com/imppecable/june-mini-web',
+                                    }),
+                                },
+                            ],
+                        }, { quoted: msg });
+                    } catch (_) {
+                        // Fallback: plain text menu if buttons fail, never lose the menu
+                        await sock.sendMessage(jid, { text: `${styledMenu}\n\n${footer}`, mentions: [sender] }, { quoted: msg });
                     }
-                    await sock.sendMessage(jid, { text: plain.trimEnd() }, { quoted: msg });
                     return;
                 }
                 if (settings.menuStyle === '3') {
