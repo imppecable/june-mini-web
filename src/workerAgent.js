@@ -56,12 +56,13 @@ function createWorkerAgent({ config, sessionManager, updater, fetchImpl, log = c
             memMB: Math.round(mem.rss / 1024 / 1024),
             heapUsedMB: Math.round(mem.heapUsed / 1024 / 1024),
             uptimeSec: Math.floor(process.uptime()),
-            phones: sessList.map((s) => s.phone),
+            phones: sessList.filter((s) => s.occupiesSlot !== false).map((s) => s.phone),
             sessions: sessList.map((s) => ({
                 phone: s.phone,
                 name: s.name,
                 state: s.state,
                 connectedAt: s.connectedAt,
+                occupiesSlot: s.occupiesSlot !== false,
                 botSettings: s.botSettings,
             })),
         };

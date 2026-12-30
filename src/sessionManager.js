@@ -271,7 +271,10 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
     // activeCount (connected-only counting over-admitted, then reported
     // full once bots reconnected).
     function occupiedCount() {
-        let count = qrPairings.size;
+        let count = 0;
+        // A QR record lingers ~60s after pairing while its session is
+        // already restored: counting both double-charges that bot's slot.
+        for (const rec of qrPairings.values()) if (!rec.phone || !sessions.has(rec.phone)) count++;
         for (const s of sessions.values()) if (isRealBot(s)) count++;
         return count;
     }
@@ -299,6 +302,9 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                 createdAt: s.createdAt,
                 reconnectAttempts: s.reconnectAttempts,
                 pairingCode: s.state === 'pairing' ? s.pairingCode : null,
+                // Hub must not charge a slot / count a bot for an archived
+                // chat mount (disconnected, no socket, no creds).
+                occupiesSlot: isRealBot(s),
                 botSettings: authStore.getUser(s.phone)?.botSettings || null,
             });
         }

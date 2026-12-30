@@ -1085,7 +1085,7 @@ async function refreshStatus() {
     document.title = `${d.brandName || 'June Mini Web'} — Instant WhatsApp Pairing`;
     $('statActive').textContent = String(d.totalBots ?? d.totalSessions ?? d.activeSessions ?? 0);
     $('statNodes').textContent = `${d.onlineNodes}/${d.totalNodes}`;
-    $('statFree').textContent = d.freeSlots != null ? String(d.freeSlots) : (d.currentNode || 'Node-1');
+    $('statFree').textContent = String(d.freeSlots ?? Math.max(0, (d.totalCapacity || 0) - (d.usedSessions ?? d.totalBots ?? 0)));
     $('maintOverlay').classList.toggle('show', Boolean(d.maintenance));
     if (d.loggedInPhone) {
       $('openWebBtn').textContent = 'Open June Web →';

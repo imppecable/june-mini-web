@@ -49,7 +49,7 @@ function createClusterManager({ config, sessionManager, fetchImpl }) {
             if (!r.ok) return { nodeId: baseUrl, url: baseUrl, local: false, alive: false, activeSessions: 0, connectedSessions: 0, totalSessions: 0, totalBots: 0, maxSessions: 0, freeSlots: 0 };
             const d = await r.json();
             const active = Number(d.activeSessions) || 0;
-            const max = Number(d.maxSessions) || 0;
+            const max = Math.min(2000, Math.max(1, Math.floor(Number(d.maxSessions)) || 100));
             const used = Math.max(Number(d.usedSessions) || 0, Number(d.totalSessions ?? d.totalBots) || 0, active);
             return {
                 nodeId: d.nodeId || baseUrl,

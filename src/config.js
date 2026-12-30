@@ -65,10 +65,12 @@ function createConfig(overrides = {}) {
         sessionsDir: path.join(dataDir, 'sessions'),
         runtimeFile,
 
-        // Explicit MAX_SESSIONS env wins over a stale saved runtime value
-        // (a once-saved small cap used to ignore the env forever and report
-        // the node full). Admin-saved value applies only when env is unset.
-        maxSessions: (() => { const v = overrides.maxSessions ?? (process.env.MAX_SESSIONS != null && process.env.MAX_SESSIONS !== '' ? numEnv('MAX_SESSIONS', 100, 1) : saved.maxSessions) ?? 100; const n = Math.floor(Number(v)); return Number.isFinite(n) && n >= 1 ? Math.min(2000, n) : 100; })(),
+        // Capacity is MAX_SESSIONS env, else default 100. A saved runtime
+        // value is NEVER used: a once-saved small cap (admin test / old
+        // default) persisted in runtime.json and reported freeSlots=0
+        // forever even though slots were not full. Admin changes apply
+        // until restart; set MAX_SESSIONS on Panel for a permanent cap.
+        maxSessions: (() => { const v = overrides.maxSessions ?? (process.env.MAX_SESSIONS != null && process.env.MAX_SESSIONS !== '' ? numEnv('MAX_SESSIONS', 100, 1) : 100); const n = Math.floor(Number(v)); return Number.isFinite(n) && n >= 1 ? Math.min(2000, n) : 100; })(),
         maintenance: overrides.maintenance ?? Boolean(saved.maintenance),
         pairingTtlMs: (overrides.pairingTtlSec ?? numEnv('PAIRING_TTL_SEC', 120, 20)) * 1000,
 
@@ -131,7 +133,6 @@ function createConfig(overrides = {}) {
             const payload = {
                 cookieSecret: cfg.cookieSecret,
                 ...(generatedAdminPassword ? { adminPassword: cfg.adminPassword } : {}),
-                maxSessions: cfg.maxSessions,
                 maintenance: cfg.maintenance,
             };
             fs.writeFileSync(runtimeFile, JSON.stringify(payload, null, 2), { mode: 0o600 });
