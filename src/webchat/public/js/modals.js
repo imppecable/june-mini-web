@@ -3,13 +3,16 @@
 import { api, postJson } from './api.js';
 import { $, el, fmtTime, fmtLastSeen, createAvatar, toast } from './dom.js';
 import { ICONS, iconHtml } from './icons.js';
+import { registerSentLocalMedia, revokePendingMedia } from './messages.js';
 import { state, MEDIA_LABELS, isTouchDevice } from './state.js';
 
 let callbacks = {
   onOpenChat: () => {},
   onStatusPosted: () => {},
   onStatusViewed: () => {},
+  onRenderMessages: () => {},
 };
+let modalPendingSeq = 0;
 
 export function initModals(cbs) {
   callbacks = { ...callbacks, ...cbs };
@@ -221,6 +224,10 @@ let svDurationMs = 6000;
 let svActiveFill = null;
 let svMedia = null;
 let svSender = null;
+let svQueue = [];
+let svQueueIdx = -1;
+let svLoadGen = 0;
+let svSwipeExitTimer = 0;
 let svDidView = false;
 let svHidden = false;
 let svCanHide = false;
@@ -558,7 +565,16 @@ async function svToggleHideStatus() {
     svSyncHideButton();
     if (nextMuted) {
       svDidView = true;
-      closeStatusViewer();
+      if (svQueueIdx >= 0 && svQueueIdx < svQueue.length) {
+        svQueue.splice(svQueueIdx, 1);
+      }
+      if (svQueue.length > 0 && svQueueIdx < svQueue.length) {
+        svQueueIdx -= 1;
+        svRemovePause('hide');
+        await svSwitchContact(1, { startAtEnd: false, animate: true });
+      } else {
+        closeStatusViewer();
+      }
     } else {
       callbacks.onStatusViewed?.();
     }
@@ -579,36 +595,114 @@ function bindStatusViewer() {
     svToggleHideStatus();
   });
 
-  // Unified pointer gestures on stage: quick tap left/right, press-and-hold to pause, drag to seek
+  // Native WhatsApp gestures on stage:
+  // - Quick tap left/right -> previous / next slide (crossing into prev/next contact at edges)
+  // - Horizontal swipe left/right -> skip directly to next / previous contact
+  // - Vertical swipe down -> dismiss viewer
+  // - Press-and-hold -> pause (and horizontal drag while holding -> scrub current slide)
   const stage = $('sv-stage');
   if (stage) {
     let ptrId = null;
     let downX = 0;
     let downY = 0;
+    let downAt = 0;
+    let lastX = 0;
+    let lastY = 0;
     let startPct = 0;
     let holdTimer = null;
     let didHold = false;
-    let didSeek = false;
+    let gesture = null; // null | 'seek' | 'swipe-x' | 'swipe-y'
+
+    const shellEl = () => $('status-viewer');
+    const clearShellTransform = (animate = false) => {
+      const sh = shellEl();
+      if (!sh) return;
+      if (animate) {
+        sh.classList.add('sv-spring');
+        sh.style.transform = '';
+        sh.style.opacity = '';
+        setTimeout(() => sh.classList.remove('sv-spring'), 240);
+      } else {
+        sh.classList.remove('sv-spring');
+        sh.style.transform = '';
+        sh.style.opacity = '';
+      }
+    };
 
     const endGesture = (ev, cancelled = false) => {
       if (ptrId === null || (ev && ev.pointerId !== ptrId)) return;
       const wasHold = didHold;
-      const wasSeek = didSeek;
-      const tapX = ev ? ev.clientX : downX;
+      const wasGesture = gesture;
+      const tapX = ev ? ev.clientX : lastX;
+      const dx = (ev ? ev.clientX : lastX) - downX;
+      const dy = (ev ? ev.clientY : lastY) - downY;
+      const dt = Math.max(1, Date.now() - downAt);
+
       clearTimeout(holdTimer);
       holdTimer = null;
       try { stage.releasePointerCapture(ptrId); } catch (_) {}
       ptrId = null;
       didHold = false;
-      didSeek = false;
+      gesture = null;
 
       const viewer = $('status-viewer');
-      viewer?.classList.remove('holding', 'seeking');
+      viewer?.classList.remove('holding', 'seeking', 'swiping');
       svShowSeekHud('');
       svRemovePause('hold');
       svRemovePause('seek');
+      svRemovePause('swipe');
 
-      if (cancelled || wasHold || wasSeek) return;
+      if (wasGesture === 'swipe-x') {
+        const rect = stage.getBoundingClientRect();
+        const distThreshold = Math.min(88, Math.max(54, rect.width * 0.2));
+        const isCommit = !cancelled && (Math.abs(dx) >= distThreshold || (Math.abs(dx) >= 38 && dt < 240));
+        if (isCommit && dx < 0) {
+          // Swipe left -> next contact (or close after last contact)
+          const sh = shellEl();
+          if (sh) {
+            sh.classList.add('sv-spring');
+            sh.style.transform = `translate3d(${-Math.max(rect.width, 320)}px, 0, 0) scale(0.96)`;
+            sh.style.opacity = '0.25';
+          }
+          clearTimeout(svSwipeExitTimer);
+          svSwipeExitTimer = setTimeout(() => {
+            svSwipeExitTimer = 0;
+            clearShellTransform(false);
+            svSwitchContact(1, { startAtEnd: false, animate: true });
+          }, 150);
+          return;
+        }
+        if (isCommit && dx > 0 && svQueueIdx > 0) {
+          // Swipe right -> previous contact
+          const sh = shellEl();
+          if (sh) {
+            sh.classList.add('sv-spring');
+            sh.style.transform = `translate3d(${Math.max(rect.width, 320)}px, 0, 0) scale(0.96)`;
+            sh.style.opacity = '0.25';
+          }
+          clearTimeout(svSwipeExitTimer);
+          svSwipeExitTimer = setTimeout(() => {
+            svSwipeExitTimer = 0;
+            clearShellTransform(false);
+            svSwitchContact(-1, { startAtEnd: false, animate: true });
+          }, 150);
+          return;
+        }
+        clearShellTransform(true);
+        return;
+      }
+
+      if (wasGesture === 'swipe-y') {
+        const isDismiss = !cancelled && (dy >= 105 || (dy >= 52 && dt < 240));
+        if (isDismiss) {
+          closeStatusViewer();
+        } else {
+          clearShellTransform(true);
+        }
+        return;
+      }
+
+      if (cancelled || wasHold || wasGesture === 'seek') return;
 
       // If reply input is focused or reaction tray is open, tapping stage dismisses them first
       const input = $('sv-reply-input');
@@ -633,13 +727,16 @@ function bindStatusViewer() {
       ptrId = ev.pointerId;
       downX = ev.clientX;
       downY = ev.clientY;
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      downAt = Date.now();
       startPct = svCurrentPct();
       didHold = false;
-      didSeek = false;
+      gesture = null;
       try { stage.setPointerCapture(ptrId); } catch (_) {}
       clearTimeout(holdTimer);
       holdTimer = setTimeout(() => {
-        if (ptrId === null) return;
+        if (ptrId === null || gesture) return;
         didHold = true;
         $('status-viewer')?.classList.add('holding');
         svAddPause('hold');
@@ -648,21 +745,58 @@ function bindStatusViewer() {
 
     stage.addEventListener('pointermove', (ev) => {
       if (ptrId === null || ev.pointerId !== ptrId) return;
+      lastX = ev.clientX;
+      lastY = ev.clientY;
       const dx = ev.clientX - downX;
       const dy = ev.clientY - downY;
-      if (!didSeek && Math.abs(dx) >= 14 && (didHold || Math.abs(dx) > Math.abs(dy))) {
-        clearTimeout(holdTimer);
-        holdTimer = null;
-        didSeek = true;
-        didHold = true;
-        const viewer = $('status-viewer');
-        viewer?.classList.add('holding', 'seeking');
-        svAddPause('seek');
+
+      if (!gesture) {
+        if (didHold && Math.abs(dx) >= 14) {
+          // Press-and-hold then drag horizontally -> scrub current slide
+          gesture = 'seek';
+          $('status-viewer')?.classList.add('holding', 'seeking');
+          svAddPause('seek');
+        } else if (!didHold && Math.abs(dx) >= 14 && Math.abs(dx) > Math.abs(dy) * 1.1) {
+          // Horizontal swipe -> skip to next / previous contact
+          clearTimeout(holdTimer);
+          holdTimer = null;
+          gesture = 'swipe-x';
+          $('status-viewer')?.classList.add('swiping');
+          svAddPause('swipe');
+        } else if (!didHold && dy >= 18 && dy > Math.abs(dx) * 1.25) {
+          // Vertical swipe down -> dismiss viewer
+          clearTimeout(holdTimer);
+          holdTimer = null;
+          gesture = 'swipe-y';
+          $('status-viewer')?.classList.add('swiping');
+          svAddPause('swipe');
+        }
       }
-      if (didSeek) {
+
+      if (gesture === 'seek') {
         const rect = stage.getBoundingClientRect();
         const span = Math.max(rect.width * 0.8, 160);
         svSeekToPct(startPct + dx / span, true);
+      } else if (gesture === 'swipe-x') {
+        const sh = shellEl();
+        if (sh) {
+          const rect = stage.getBoundingClientRect();
+          const atStartEdge = dx > 0 && svQueueIdx <= 0;
+          const visualDx = atStartEdge ? dx * 0.28 : dx;
+          const ratio = Math.min(1, Math.abs(visualDx) / Math.max(rect.width, 300));
+          sh.classList.remove('sv-spring');
+          sh.style.transform = `translate3d(${visualDx}px, 0, 0) scale(${(1 - ratio * 0.04).toFixed(4)})`;
+          sh.style.opacity = String((1 - ratio * 0.18).toFixed(3));
+        }
+      } else if (gesture === 'swipe-y') {
+        const sh = shellEl();
+        if (sh) {
+          const clampedDy = Math.max(0, dy);
+          const ratio = Math.min(1, clampedDy / 360);
+          sh.classList.remove('sv-spring');
+          sh.style.transform = `translate3d(0, ${clampedDy}px, 0) scale(${(1 - ratio * 0.05).toFixed(4)})`;
+          sh.style.opacity = String((1 - ratio * 0.45).toFixed(3));
+        }
       }
     });
 
@@ -838,7 +972,9 @@ function bindStatusViewer() {
       return;
     }
     if (replyFocused) return;
-    if (ev.key === 'ArrowRight') { ev.preventDefault(); stepStatus(1); }
+    if (ev.key === 'ArrowRight' && ev.shiftKey) { ev.preventDefault(); svSwitchContact(1, { startAtEnd: false, animate: true }); }
+    else if (ev.key === 'ArrowLeft' && ev.shiftKey) { ev.preventDefault(); svSwitchContact(-1, { startAtEnd: false, animate: true }); }
+    else if (ev.key === 'ArrowRight') { ev.preventDefault(); stepStatus(1); }
     else if (ev.key === 'ArrowLeft') { ev.preventDefault(); stepStatus(-1); }
     else if (ev.key === ' ') {
       ev.preventDefault();
@@ -851,11 +987,135 @@ function bindStatusViewer() {
   });
 }
 
+function svBuildContactQueue(poster, resolvedSender, isOwnPoster, isChanPoster, isHidden) {
+  const selfEntry = {
+    sender: resolvedSender,
+    name: poster?.name || resolvedSender.split('@')[0],
+    hidden: isHidden,
+    fromMe: isOwnPoster,
+    isChannelStatus: isChanPoster,
+  };
+  if (isOwnPoster) {
+    return { queue: [selfEntry], idx: 0 };
+  }
+  const updates = state.updates;
+  if (isChanPoster) {
+    const chList = (updates?.channels || [])
+      .filter((c) => c && (c.hasStatus || (c.statusCount || 0) > 0 || c.jid === resolvedSender))
+      .map((c) => ({ sender: c.jid, name: c.name || c.jid.split('@')[0], isChannelStatus: true }));
+    const foundIdx = chList.findIndex((c) => c.sender === resolvedSender || c.sender === poster?.sender);
+    if (foundIdx >= 0) return { queue: chList, idx: foundIdx };
+    return { queue: [selfEntry, ...chList], idx: 0 };
+  }
+  const rawList = isHidden
+    ? (updates?.hiddenStatuses || []).slice().sort((a, b) => (b.lastTs || 0) - (a.lastTs || 0))
+    : (updates?.statuses || []).filter((s) => s && !s.fromMe).slice().sort((a, b) => {
+        if (Boolean(a.hasUnread) !== Boolean(b.hasUnread)) return a.hasUnread ? -1 : 1;
+        return (b.lastTs || 0) - (a.lastTs || 0);
+      });
+  const mapped = rawList.map((s) => ({
+    sender: s.sender,
+    name: s.name || s.sender?.split('@')[0] || '',
+    hidden: Boolean(isHidden || s.hidden),
+    fromMe: false,
+    isChannelStatus: false,
+  }));
+  const foundIdx = mapped.findIndex((s) => s.sender === resolvedSender || s.sender === poster?.sender);
+  if (foundIdx >= 0) return { queue: mapped, idx: foundIdx };
+  return { queue: [selfEntry, ...mapped], idx: 0 };
+}
+
+function svApplyPosterHeader(sender, displayName) {
+  $('sv-name').textContent = displayName || sender.split('@')[0];
+  const avImg = $('sv-avatar');
+  if (avImg) {
+    const fallback = svAvatarFallbackDataUri(displayName || sender.split('@')[0]);
+    avImg.onerror = () => { avImg.onerror = null; avImg.src = fallback; };
+    avImg.src = `/api/avatar?jid=${encodeURIComponent(sender)}`;
+  }
+}
+
+function svPlayContactTransition(dir) {
+  const sh = $('status-viewer');
+  if (!sh) return;
+  sh.classList.remove('sv-enter-next', 'sv-enter-prev', 'sv-spring');
+  void sh.offsetWidth;
+  sh.classList.add(dir > 0 ? 'sv-enter-next' : 'sv-enter-prev');
+  setTimeout(() => sh.classList.remove('sv-enter-next', 'sv-enter-prev'), 260);
+}
+
+async function svSwitchContact(delta, { startAtEnd = false, animate = true } = {}) {
+  const dir = delta >= 0 ? 1 : -1;
+  const gen = ++svLoadGen;
+  let nextIdx = svQueueIdx + dir;
+  if (nextIdx < 0) return false;
+  if (nextIdx >= svQueue.length) {
+    closeStatusViewer();
+    return false;
+  }
+
+  svStopClock();
+  if (svMedia) {
+    try { svMedia.pause(); } catch (_) {}
+    svMedia = null;
+  }
+  svSetTrayOpen(false);
+  const replyInput = $('sv-reply-input');
+  if (replyInput) replyInput.value = '';
+
+  while (nextIdx >= 0 && nextIdx < svQueue.length) {
+    const target = svQueue[nextIdx];
+    try {
+      const r = await api(`/api/updates/status?sender=${encodeURIComponent(target.sender)}`);
+      if (gen !== svLoadGen || $('status-viewer')?.hidden) return false;
+      const items = r.items || [];
+      if (!items.length) {
+        nextIdx += dir;
+        continue;
+      }
+      svQueueIdx = nextIdx;
+      svItems = items;
+      svSender = r.sender || target.sender;
+      svHidden = Boolean(r.hidden ?? target.hidden);
+      const isOwnPoster = Boolean(target.fromMe) || svItems.every((it) => it.fromMe);
+      const isChanPoster = Boolean(r.isChannelStatus || target.isChannelStatus || String(svSender).endsWith('@newsletter'));
+      svCanHide = !isOwnPoster && !isChanPoster;
+      svSyncHideButton();
+      const firstUnread = Number(r.firstUnreadIndex);
+      if (startAtEnd) {
+        svIdx = svItems.length - 1;
+      } else if (Number.isInteger(firstUnread) && firstUnread >= 0 && firstUnread < svItems.length) {
+        svIdx = firstUnread;
+      } else {
+        svIdx = 0;
+      }
+      const displayName = target.name || r.name || svSender.split('@')[0];
+      svApplyPosterHeader(svSender, displayName);
+      if (animate) svPlayContactTransition(dir);
+      showStatusSlide();
+      return true;
+    } catch (_) {
+      if (gen !== svLoadGen || $('status-viewer')?.hidden) return false;
+      nextIdx += dir;
+    }
+  }
+
+  if (dir > 0) closeStatusViewer();
+  return false;
+}
+
 export async function openStatusViewer(poster) {
   const rawSender = poster?.sender || poster?.jid || '';
   if (!rawSender) { toast('No active status items'); return; }
+  const gen = ++svLoadGen;
   try {
-    const r = await api(`/api/updates/status?sender=${encodeURIComponent(rawSender)}`);
+    const needUpdates = !state.updates && !poster?.fromMe;
+    const [r, fetchedUpdates] = await Promise.all([
+      api(`/api/updates/status?sender=${encodeURIComponent(rawSender)}`),
+      needUpdates ? api('/api/updates').catch(() => null) : Promise.resolve(null),
+    ]);
+    if (gen !== svLoadGen) return;
+    if (fetchedUpdates && !state.updates) state.updates = fetchedUpdates;
     svItems = r.items || [];
     if (!svItems.length) { toast('No active status items'); return; }
     svSender = r.sender || rawSender;
@@ -865,15 +1125,20 @@ export async function openStatusViewer(poster) {
     const isChanPoster = Boolean(r.isChannelStatus || poster?.isChannelStatus || String(svSender).endsWith('@newsletter'));
     svCanHide = !isOwnPoster && !isChanPoster;
     svSyncHideButton();
+
+    const built = svBuildContactQueue(poster, svSender, isOwnPoster, isChanPoster, svHidden);
+    svQueue = built.queue;
+    svQueueIdx = built.idx;
+
     const startIdx = Number(r.firstUnreadIndex);
     svIdx = (Number.isInteger(startIdx) && startIdx >= 0 && startIdx < svItems.length) ? startIdx : 0;
     const displayName = poster?.name || r.name || svSender.split('@')[0];
-    $('sv-name').textContent = displayName;
-    const avImg = $('sv-avatar');
-    if (avImg) {
-      const fallback = svAvatarFallbackDataUri(displayName);
-      avImg.onerror = () => { avImg.onerror = null; avImg.src = fallback; };
-      avImg.src = `/api/avatar?jid=${encodeURIComponent(svSender)}`;
+    svApplyPosterHeader(svSender, displayName);
+    const sh = $('status-viewer');
+    if (sh) {
+      sh.classList.remove('sv-spring', 'sv-enter-next', 'sv-enter-prev');
+      sh.style.transform = '';
+      sh.style.opacity = '';
     }
     $('status-viewer').hidden = false;
     if (isTouchDevice() && history.state?.status !== svSender) {
@@ -1007,15 +1272,36 @@ function showStatusSlide() {
 }
 
 function stepStatus(delta) {
-  svIdx += delta;
-  if (svIdx < 0) svIdx = 0;
-  if (svIdx >= svItems.length) closeStatusViewer();
-  else showStatusSlide();
+  if (delta > 0) {
+    if (svIdx + 1 < svItems.length) {
+      svIdx += 1;
+      showStatusSlide();
+    } else if (svQueueIdx >= 0 && svQueueIdx + 1 < svQueue.length) {
+      svSwitchContact(1, { startAtEnd: false, animate: true });
+    } else {
+      closeStatusViewer();
+    }
+  } else if (delta < 0) {
+    if (svIdx > 0) {
+      svIdx -= 1;
+      showStatusSlide();
+    } else if (svQueueIdx > 0) {
+      svSwitchContact(-1, { startAtEnd: true, animate: true });
+    } else {
+      svIdx = 0;
+      showStatusSlide();
+    }
+  }
 }
 
 export function closeStatusViewer() {
+  svLoadGen += 1;
+  clearTimeout(svSwipeExitTimer);
+  svSwipeExitTimer = 0;
   svStopClock();
   svPausedReasons.clear();
+  svQueue = [];
+  svQueueIdx = -1;
   if (svMedia) {
     try { svMedia.pause(); } catch (_) {}
     svMedia = null;
@@ -1026,7 +1312,9 @@ export function closeStatusViewer() {
   const viewer = $('status-viewer');
   const wasOpen = viewer && !viewer.hidden;
   if (viewer) {
-    viewer.classList.remove('holding', 'seeking');
+    viewer.classList.remove('holding', 'seeking', 'swiping', 'sv-spring', 'sv-enter-next', 'sv-enter-prev');
+    viewer.style.transform = '';
+    viewer.style.opacity = '';
     viewer.hidden = true;
   }
   const stage = $('sv-content');
@@ -1373,40 +1661,81 @@ async function sendDirectChatMedia() {
     toast('File is too large (max 15 MB)');
     return;
   }
+  const blob = capBlob;
+  const kind = capKind === 'video' ? 'video' : 'image';
+  const viewOnce = Boolean(capViewOnce);
   const jid = capDirectChatJid;
   const onSent = capDirectOnSent;
   const caption = ($('cap-caption').value || '').trim();
-  const mime = capBlob.type || (capKind === 'video' ? 'video/mp4' : 'image/jpeg');
-  const fallbackName = capKind === 'video' ? 'video.mp4' : 'photo.jpg';
+  const mime = blob.type || (kind === 'video' ? 'video/mp4' : 'image/jpeg');
+  const fallbackName = kind === 'video' ? 'video.mp4' : 'photo.jpg';
   const fileName = capFileName || fallbackName;
-  const sendBtn = $('cap-send');
-  if (sendBtn) sendBtn.disabled = true;
-  toast(capKind === 'video' ? 'Sending video…' : 'Sending photo…');
+
+  const replySnapshot = state.replyTo ? { ...state.replyTo } : null;
+  const pendQuoted = replySnapshot ? {
+    id: replySnapshot.isAbout ? null : (replySnapshot.id || null),
+    pushName: replySnapshot.fromMe
+      ? 'You'
+      : ((!state.currentIsGroup && state.currentName) || replySnapshot.pushName || ''),
+    sender: replySnapshot.sender || '',
+    text: replySnapshot.text || '',
+  } : null;
+  const localUrl = viewOnce ? null : URL.createObjectURL(blob);
+  const existingIds = new Set((state.memory || []).map((m) => m.id).filter(Boolean));
+  const pend = {
+    pending: true,
+    inFlight: true,
+    clientId: `pm-${Date.now()}-${++modalPendingSeq}`,
+    jid,
+    fromMe: true,
+    text: caption,
+    ts: Date.now(),
+    status: 1,
+    existingIds,
+    ...(pendQuoted ? { quoted: pendQuoted } : {}),
+    ...(viewOnce
+      ? { viewOnce: { kind, opened: false, canView: false } }
+      : { media: { kind, mime, fileName, localUrl } }),
+  };
+
+  // Immediately close preview & append optimistic bubble with clock tick (⏱)
+  capBlob = null;
+  capFileName = '';
+  capDirectChatJid = null;
+  capDirectOnSent = null;
+  capViewOnce = false;
+  syncCapViewOnceBtn();
+  $('cap-caption').value = '';
+  $('cap-preview').hidden = true;
+  if (state.replyTo) {
+    state.replyTo = null;
+    const replyBar = $('reply-bar');
+    if (replyBar) replyBar.hidden = true;
+  }
+  state.pending.push(pend);
+  callbacks.onRenderMessages?.(true);
+
   try {
-    const data = await readAsBase64(capBlob);
+    const data = await readAsBase64(blob);
     const body = {
       jid,
       text: caption,
-      media: { mime, data, fileName, ...(capViewOnce ? { viewOnce: true } : {}) },
+      media: { mime, data, fileName, ...(viewOnce ? { viewOnce: true } : {}) },
     };
-    if (state.replyTo) {
-      if (state.replyTo.isAbout) body.quotedAbout = state.replyTo.text;
-      else if (state.replyTo.id) body.quotedMsgId = state.replyTo.id;
+    if (replySnapshot) {
+      if (replySnapshot.isAbout) body.quotedAbout = replySnapshot.text;
+      else if (replySnapshot.id) body.quotedMsgId = replySnapshot.id;
     }
-    await postJson('/api/send', body);
-    capBlob = null;
-    capFileName = '';
-    capDirectChatJid = null;
-    capDirectOnSent = null;
-    capViewOnce = false;
-    syncCapViewOnceBtn();
-    $('cap-caption').value = '';
-    $('cap-preview').hidden = true;
+    const res = await postJson('/api/send', body);
+    pend.serverId = res?.id || null;
+    pend.inFlight = false;
+    if (res?.id && localUrl) registerSentLocalMedia(res.id, localUrl);
     onSent?.();
   } catch (err) {
+    state.pending = state.pending.filter((p) => p !== pend);
+    revokePendingMedia(pend);
+    callbacks.onRenderMessages?.(false);
     toast(err.message || 'Failed to send media');
-  } finally {
-    if (sendBtn) sendBtn.disabled = false;
   }
 }
 

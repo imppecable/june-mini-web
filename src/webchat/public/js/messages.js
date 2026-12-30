@@ -23,6 +23,34 @@ const rowNodes = new Map(); // key -> { row, sig, mediaKey }
 // Per-chat LRU cache so switching/reopening chats renders in 0ms with zero blank screen!
 const threadCache = new Map(); // jid -> cached /api/messages snapshot
 const THREAD_CACHE_MAX = 30;
+// Local blob URLs for recently sent media/voice notes so optimistic -> confirmed swap has zero blink!
+const sentMediaLocalUrls = new Map(); // serverId -> blobUrl
+const SENT_LOCAL_MEDIA_MAX = 30;
+
+export function registerSentLocalMedia(serverId, localUrl) {
+  if (!serverId || !localUrl) return;
+  const k = String(serverId);
+  if (sentMediaLocalUrls.has(k)) sentMediaLocalUrls.delete(k);
+  sentMediaLocalUrls.set(k, localUrl);
+  while (sentMediaLocalUrls.size > SENT_LOCAL_MEDIA_MAX) {
+    const oldestKey = sentMediaLocalUrls.keys().next().value;
+    const oldUrl = sentMediaLocalUrls.get(oldestKey);
+    sentMediaLocalUrls.delete(oldestKey);
+    if (oldUrl && String(oldUrl).startsWith('blob:')) {
+      try { URL.revokeObjectURL(oldUrl); } catch (_) {}
+    }
+  }
+}
+
+export function revokePendingMedia(pend) {
+  const url = pend?.media?.localUrl;
+  if (!url || !String(url).startsWith('blob:')) return;
+  if (pend.serverId && sentMediaLocalUrls.get(String(pend.serverId)) === url) return;
+  for (const v of sentMediaLocalUrls.values()) {
+    if (v === url) return;
+  }
+  try { URL.revokeObjectURL(url); } catch (_) {}
+}
 let activeAudio = null; // ensures only one voice note plays at once
 let activeVideoNote = null; // ensures only one circular video note plays at once
 let unreadBelowCount = 0;
@@ -721,12 +749,46 @@ export function combinedMessages() {
   return out;
 }
 
+function matchesPendingShape(p, m) {
+  if (!m || !m.fromMe) return false;
+  if (p.viewOnce) {
+    return !!m.viewOnce && m.viewOnce.kind === p.viewOnce.kind && m.ts >= p.ts - 5000;
+  }
+  if (p.media) {
+    return !!m.media &&
+      m.media.kind === p.media.kind &&
+      (m.text || '') === (p.text || '') &&
+      m.ts >= p.ts - 5000;
+  }
+  return !m.media && !m.viewOnce && m.text === p.text && m.ts >= p.ts - 15000;
+}
+
 function pendingRows(all) {
   const now = Date.now();
-  state.pending = state.pending.filter((p) =>
-    now - p.ts < 30000 &&
-    !(p.jid === state.currentJid && all.some((m) => m.fromMe && m.text === p.text && m.ts >= p.ts - 15000))
-  );
+  const next = [];
+  for (const p of state.pending) {
+    const expired = p.inFlight ? (now - p.ts >= 180000) : (now - p.ts >= 45000);
+    let matched = false;
+    if (!expired && p.jid === state.currentJid) {
+      if (p.serverId) {
+        matched = all.some((m) => m.id === p.serverId);
+      } else {
+        matched = all.some((m) => m.id && !(p.existingIds && p.existingIds.has(m.id)) && matchesPendingShape(p, m));
+      }
+    }
+    if (expired || matched) {
+      if (matched && p.media?.localUrl) {
+        const hit = p.serverId
+          ? all.find((m) => m.id === p.serverId)
+          : all.find((m) => m.id && !(p.existingIds && p.existingIds.has(m.id)) && matchesPendingShape(p, m));
+        if (hit?.id) registerSentLocalMedia(hit.id, p.media.localUrl);
+      }
+      revokePendingMedia(p);
+    } else {
+      next.push(p);
+    }
+  }
+  state.pending = next;
   return state.pending.filter((p) => p.jid === state.currentJid);
 }
 
@@ -1110,7 +1172,7 @@ async function requestRemoteHistory(btn) {
 function rowSignature(m, cont) {
   const isJoinReqSys = !!(m.system && /requested to join\.$/i.test(String(m.text || '').trim()));
   return JSON.stringify([
-    m.id || '', m.text || '', m.status, m.edited, m.deleted, m.ts, m.sender || '', m.pushName || '',
+    m.id || '', m.clientId || '', !!m.pending, m.text || '', m.status, m.edited, m.deleted, m.ts, m.sender || '', m.pushName || '',
     !!m.senderIsPush, m.senderPhone || '',
     m.memberLabel || '', m.avatarJid || '', m.mentionMap || null,
     m.reactions || null, m.poll || null, m.quoted?.id || '', m.quoted?.pushName || '',
@@ -1209,18 +1271,18 @@ export function renderMessages(scrollToBottomIfNear = true) {
         !prev.media && !m.media && !prev.poll && !m.poll && !prev.viewOnce && !m.viewOnce &&
         (!m.ts || !prev.ts || m.ts - prev.ts < 10 * 60 * 1000);
 
-      const key = m.id || ('pending-' + m.ts + '-' + (m.text || '').slice(0, 16));
+      const key = m.id || m.clientId || ('pending-' + m.ts + '-' + (m.text || '').slice(0, 16));
       const sig = rowSignature(m, cont);
       let cached = rowNodes.get(key);
 
       if (!cached) {
         const row = buildMessageRow(m, cont);
-        cached = { row, sig, mediaKey: m.media ? `${m.media.kind}|${m.id}` : '' };
+        cached = { row, sig, mediaKey: m.media ? `${m.media.kind}|${m.id || m.clientId || ''}` : '' };
         rowNodes.set(key, cached);
         if (!wasEmpty && !m.fromMe && !m.history && !m.isHistory) appendedNew++;
       } else if (cached.sig !== sig) {
         // Patch in place if media didn't change (prevents audio/video/img reload!)
-        const nextMediaKey = m.media ? `${m.media.kind}|${m.id}` : '';
+        const nextMediaKey = m.media ? `${m.media.kind}|${m.id || m.clientId || ''}` : '';
         if (cached.mediaKey && cached.mediaKey === nextMediaKey && !m.deleted) {
           patchMessageRowMeta(cached.row, m, cont);
           cached.sig = sig;
@@ -1276,7 +1338,7 @@ export function renderMessages(scrollToBottomIfNear = true) {
   }
 
   // Prune removed keys from cache
-  const liveKeys = new Set(items.map((m) => m.id || ('pending-' + m.ts + '-' + (m.text || '').slice(0, 16))));
+  const liveKeys = new Set(items.map((m) => m.id || m.clientId || ('pending-' + m.ts + '-' + (m.text || '').slice(0, 16))));
   for (const k of rowNodes.keys()) {
     if (!liveKeys.has(k)) rowNodes.delete(k);
   }
@@ -1404,6 +1466,7 @@ function buildMessageRow(m, cont) {
   const bubble = el(
     'div',
     'bubble' +
+      (m.pending ? ' is-pending' : '') +
       (m.deleted ? ' deleted' : '') +
       (m.notice ? ' notice-msg' : '') +
       (isStandaloneSticker ? ' sticker-bubble' : '') +
@@ -2204,6 +2267,8 @@ function renderViewOnce(m) {
 }
 
 function mediaUrl(m) {
+  if (m.media?.localUrl) return m.media.localUrl;
+  if (m.id && sentMediaLocalUrls.has(String(m.id))) return sentMediaLocalUrls.get(String(m.id));
   const jid = m.mediaJid || state.currentJid;
   return `/api/media?jid=${encodeURIComponent(jid)}&id=${encodeURIComponent(m.id)}`;
 }
@@ -2366,7 +2431,7 @@ function renderVideoNote(m) {
 
 function renderMedia(m) {
   const kind = m.media.kind;
-  const wrap = el('div', 'media-wrap' + (kind === 'sticker' ? ' sticker-wrap' : ''));
+  const wrap = el('div', 'media-wrap' + (kind === 'sticker' ? ' sticker-wrap' : '') + (m.pending ? ' pending-media' : ''));
   const src = mediaUrl(m);
 
   if (kind === 'image' || kind === 'sticker') {
@@ -2397,6 +2462,9 @@ function renderMedia(m) {
       img.addEventListener('click', (ev) => { ev.stopPropagation(); openLightbox('image', src, m.text || ''); });
     }
     wrap.appendChild(img);
+    if (m.pending) {
+      wrap.appendChild(el('span', 'pending-media-badge'));
+    }
   } else if (kind === 'video') {
     const v = el('video', 'media-video');
     if (m.media.thumbnail) v.poster = m.media.thumbnail;
@@ -2405,11 +2473,18 @@ function renderMedia(m) {
     v.playsInline = true;
     v.preload = 'metadata';
     wrap.appendChild(v);
+    if (m.pending) {
+      wrap.appendChild(el('span', 'pending-media-badge'));
+    }
   } else {
     const a = el('a', 'doc-card');
-    a.href = src;
-    a.target = '_blank';
-    a.rel = 'noopener';
+    a.href = m.pending ? '#' : src;
+    if (!m.pending) {
+      a.target = '_blank';
+      a.rel = 'noopener';
+    } else {
+      a.addEventListener('click', (ev) => ev.preventDefault());
+    }
     const fileName = m.media.fileName || 'Document';
     const extMatch = fileName.match(/\.([A-Za-z0-9]{1,6})$/);
     let ext = extMatch ? extMatch[1].toUpperCase() : '';

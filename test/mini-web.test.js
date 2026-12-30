@@ -7633,6 +7633,277 @@ test('36. Event-loop responsiveness: WAL/NORMAL + chunked transactional HistoryS
     }
 });
 
+test('37. Native WhatsApp PTT voice notes (16kHz SILK code-3 OGG/Opus + mediaCache + voice status), optimistic media/voice send & native Status Viewer contact auto-advance/swipe', async () => {
+    const { spawn } = require('child_process');
+    const ffmpegBin = require('ffmpeg-static');
+    const { defaultConvertAudio, repacketizeOggOpusToCode3 } = require('../src/webchat/webChat');
+
+    const runFfmpegRaw = (args, input = null) => new Promise((resolve, reject) => {
+        const proc = spawn(ffmpegBin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+        const out = [];
+        const err = [];
+        proc.stdout.on('data', (c) => out.push(c));
+        proc.stderr.on('data', (c) => err.push(c));
+        proc.on('error', reject);
+        proc.on('close', (code) => {
+            if (code === 0) resolve({ out: Buffer.concat(out), err: Buffer.concat(err).toString() });
+            else reject(new Error(Buffer.concat(err).toString() || `ffmpeg exited ${code}`));
+        });
+        if (input) proc.stdin.end(input);
+        else proc.stdin.end();
+    });
+
+    // Independent Ogg CRC-32 + RFC 7845 / RFC 6716 verifier
+    const crcTable = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+        let r = i << 24;
+        for (let j = 0; j < 8; j++) r = (r & 0x80000000) ? (((r << 1) ^ 0x04c11db7) >>> 0) : ((r << 1) >>> 0);
+        crcTable[i] = r >>> 0;
+    }
+    const assertValidWhatsAppPttOgg = (buf, label) => {
+        assert.ok(Buffer.isBuffer(buf) && buf.length > 100, `${label}: non-empty OGG buffer`);
+        let pos = 0;
+        let page = 0;
+        let preSkip = 0;
+        let firstAudioGranule = 0n;
+        let firstAudioFrames = 0;
+        let eosSeen = false;
+        let vendor = '';
+        let commentCount = -1;
+        const tocs = new Set();
+        while (pos + 27 <= buf.length) {
+            assert.equal(buf.subarray(pos, pos + 4).toString('ascii'), 'OggS', `${label}: page ${page} OggS magic`);
+            const hdrType = buf[pos + 5];
+            if (hdrType & 4) eosSeen = true;
+            const granule = buf.readBigInt64LE(pos + 6);
+            const storedCrc = buf.readUInt32LE(pos + 22);
+            const segCount = buf[pos + 26];
+            let bodyLen = 0;
+            for (let i = 0; i < segCount; i++) bodyLen += buf[pos + 27 + i];
+            const pageLen = 27 + segCount + bodyLen;
+            const copy = Buffer.from(buf.subarray(pos, pos + pageLen));
+            copy.writeUInt32LE(0, 22);
+            let crc = 0;
+            for (let i = 0; i < copy.length; i++) crc = ((crc << 8) ^ crcTable[((crc >>> 24) ^ copy[i]) & 0xff]) >>> 0;
+            assert.equal(crc, storedCrc, `${label}: page ${page} Ogg CRC-32 matches`);
+            const body = buf.subarray(pos + 27 + segCount, pos + pageLen);
+            if (page === 0) {
+                assert.equal(body.subarray(0, 8).toString('ascii'), 'OpusHead', `${label}: OpusHead`);
+                assert.equal(body[9], 1, `${label}: mono channel`);
+                preSkip = body.readUInt16LE(10);
+                assert.equal(body.readUInt32LE(12), 16000, `${label}: 16kHz input sample rate`);
+            } else if (page === 1) {
+                assert.equal(body.subarray(0, 8).toString('ascii'), 'OpusTags', `${label}: OpusTags`);
+                const vlen = body.readUInt32LE(8);
+                vendor = body.subarray(12, 12 + vlen).toString('utf8');
+                commentCount = body.readUInt32LE(12 + vlen);
+            } else {
+                let pOff = 0;
+                let pktLen = 0;
+                let pageFrames = 0;
+                for (let i = 0; i < segCount; i++) {
+                    const l = buf[pos + 27 + i];
+                    pktLen += l;
+                    if (l < 255) {
+                        const toc = body[pOff];
+                        const cfg = toc >> 3;
+                        const s = (toc >> 2) & 1;
+                        const code = toc & 3;
+                        const m = code === 3 ? (body[pOff + 1] & 0x3f) : 1;
+                        tocs.add(`cfg=${cfg},s=${s},code=${code}`);
+                        pageFrames += m;
+                        pOff += pktLen;
+                        pktLen = 0;
+                    }
+                }
+                if (page === 2) {
+                    firstAudioGranule = granule;
+                    firstAudioFrames = pageFrames;
+                }
+            }
+            pos += pageLen;
+            page++;
+        }
+        assert.equal(pos, buf.length, `${label}: exact OGG page framing with no trailing bytes`);
+        assert.equal(eosSeen, true, `${label}: EOS page present`);
+        assert.equal(vendor, 'WhatsApp', `${label}: clean WhatsApp OpusTags vendor`);
+        assert.equal(commentCount, 0, `${label}: zero leaked Lavf/chapter comments`);
+        assert.equal(Number(firstAudioGranule) - firstAudioFrames * 960 - preSkip, 0, `${label}: zero start sample offset`);
+        assert.deepEqual([...tocs], ['cfg=9,s=0,code=3'], `${label}: 100% 16kHz SILK wideband code-3 packets`);
+        assert.ok(repacketizeOggOpusToCode3(buf, 3).equals(buf), `${label}: repacketizer is idempotent`);
+    };
+
+    // 1. Convert Chrome Android WebM/Opus (48kHz stereo) + Safari iOS MP4/AAC (44.1kHz)
+    const webmBuf = (await runFfmpegRaw([
+        '-hide_banner', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2.4',
+        '-ar', '48000', '-ac', '2', '-c:a', 'libopus', '-f', 'webm', 'pipe:1',
+    ])).out;
+    const convWebm = await defaultConvertAudio(webmBuf);
+    assertValidWhatsAppPttOgg(convWebm.opus, 'Chrome WebM/Opus');
+    const decWebm = await runFfmpegRaw([
+        '-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-ar', '16000', '-ac', '1', '-f', 's16le', 'pipe:1',
+    ], convWebm.opus);
+    assert.equal(decWebm.err, '', 'repacketized WebM->OGG decodes with zero ffmpeg errors');
+    assert.ok(decWebm.out.length > 16000 * 2 * 2, 'decoded PCM matches duration');
+
+    const tmpMp4 = path.join(os.tmpdir(), `june-t37-${process.pid}.mp4`);
+    try {
+        await runFfmpegRaw([
+            '-hide_banner', '-loglevel', 'error', '-y',
+            '-f', 'lavfi', '-i', 'sine=frequency=520:duration=1.8',
+            '-ar', '44100', '-ac', '1', '-c:a', 'aac', '-movflags', '+faststart', tmpMp4,
+        ]);
+        const mp4Buf = fs.readFileSync(tmpMp4);
+        const convMp4 = await defaultConvertAudio(mp4Buf);
+        assertValidWhatsAppPttOgg(convMp4.opus, 'Safari MP4/AAC');
+    } finally {
+        fs.rmSync(tmpMp4, { force: true });
+    }
+
+    // 2. End-to-end HTTP checks: /api/voice + /api/status (voice) + /api/channel/status (voice)
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-t37-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        maxSessions: 5,
+        socketFactory: mock.factory,
+        silent: true,
+    });
+    try {
+        const base = `http://127.0.0.1:${srv.port}`;
+        const phone = '2348011223344';
+        const pairRes = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'TestPassword37!' },
+        });
+        assert.equal(pairRes.status, 200);
+        const sock = mock.sockets.get(phone);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Test Owner' };
+        sock.ev.emit('connection.update', { connection: 'open' });
+        const claim = await reqJson(base, `/api/hub/pair/${phone}`, {
+            headers: { 'x-pair-token': pairRes.json.pairToken },
+        });
+        assert.equal(claim.status, 200);
+        const cookie = claim.cookie;
+        assert.ok(cookie, 'paired session returned cookie');
+        await new Promise((r) => setTimeout(r, 80));
+
+        const sentPayloads = [];
+        const origSend = sock.sendMessage.bind(sock);
+        sock.sendMessage = async (jid, content, opts) => {
+            sentPayloads.push({ jid, content, opts });
+            const res = await origSend(jid, content, opts);
+            if (content?.audio && res) {
+                res.message = {
+                    audioMessage: {
+                        mimetype: content.mimetype || 'audio/ogg; codecs=opus',
+                        ptt: Boolean(content.ptt),
+                        seconds: content.seconds || 1,
+                        waveform: content.waveform,
+                    },
+                };
+            }
+            return res;
+        };
+
+        // 2a. POST /api/voice -> uses sock.sendMessage with native code-3 OGG/Opus, ptt:true, seconds, waveform + caches media
+        const voiceB64 = webmBuf.toString('base64');
+        const targetJid = '2348099887766@s.whatsapp.net';
+        const vRes = await reqJson(base, '/api/voice', {
+            method: 'POST',
+            cookie,
+            body: { jid: targetJid, audio: voiceB64 },
+        });
+        assert.equal(vRes.status, 200, `POST /api/voice succeeded (${JSON.stringify(vRes.json)})`);
+        assert.equal(vRes.json.ok, true);
+        assert.ok(vRes.json.id, 'POST /api/voice returns server message id');
+        const voiceCall = sentPayloads.find((p) => p.jid === targetJid && p.content?.ptt === true);
+        assert.ok(voiceCall, 'defaultSendVoice dispatched via sock.sendMessage with ptt: true');
+        assert.equal(voiceCall.content.mimetype, 'audio/ogg; codecs=opus');
+        assert.ok(voiceCall.content.seconds >= 2, 'voice seconds computed from PCM');
+        assert.ok(voiceCall.content.waveform instanceof Uint8Array && voiceCall.content.waveform.length === 64, '64-bar waveform attached');
+        assertValidWhatsAppPttOgg(voiceCall.content.audio, 'POST /api/voice payload');
+
+        // Cached outgoing audio is served immediately by /api/media with zero CDN download
+        const cachedMedia = await fetch(`${base}/api/media?jid=${encodeURIComponent(targetJid)}&id=${encodeURIComponent(vRes.json.id)}`, {
+            headers: { Cookie: cookie },
+        });
+        assert.equal(cachedMedia.status, 200, 'outgoing voice note immediately cached in /api/media');
+        const cachedBuf = Buffer.from(await cachedMedia.arrayBuffer());
+        assert.ok(cachedBuf.equals(voiceCall.content.audio), 'cached voice note matches converted OGG/Opus bytes');
+
+        // 2b. POST /api/status (voice status) converts WebM -> native OGG/Opus
+        const stRes = await reqJson(base, '/api/status', {
+            method: 'POST',
+            cookie,
+            body: {
+                media: { kind: 'audio', mime: 'audio/webm;codecs=opus', data: voiceB64 },
+                bgColor: '#075e54',
+            },
+        });
+        assert.equal(stRes.status, 200, `POST /api/status voice succeeded (${JSON.stringify(stRes.json)})`);
+        const statusCall = sentPayloads.find((p) => p.jid === 'status@broadcast' && p.content?.ptt === true);
+        assert.ok(statusCall, 'voice status sent to status@broadcast with ptt: true');
+        assert.equal(statusCall.content.mimetype, 'audio/ogg; codecs=opus');
+        assertValidWhatsAppPttOgg(statusCall.content.audio, 'POST /api/status voice payload');
+
+        // 2c. POST /api/channel/status (channel voice status) converts WebM -> native OGG/Opus
+        const chJid = '120363099988877766@newsletter';
+        const chStatusPayloads = [];
+        sock.newsletterSendStatus = async (jid, content, opts) => {
+            chStatusPayloads.push({ jid, content, opts });
+            return { key: { id: 'CH_VOICE_ST_1', remoteJid: jid, fromMe: true } };
+        };
+        const chStRes = await reqJson(base, '/api/channel/status', {
+            method: 'POST',
+            cookie,
+            body: {
+                jid: chJid,
+                media: { kind: 'audio', mime: 'audio/webm;codecs=opus', data: voiceB64 },
+                bgColor: '#075e54',
+            },
+        });
+        assert.equal(chStRes.status, 200, `POST /api/channel/status voice succeeded (${JSON.stringify(chStRes.json)})`);
+        const chStatusCall = chStatusPayloads.find((p) => p.jid === chJid && p.content?.ptt === true);
+        assert.ok(chStatusCall, 'channel voice status sent with ptt: true');
+        assert.equal(chStatusCall.content.mimetype, 'audio/ogg; codecs=opus');
+        assertValidWhatsAppPttOgg(chStatusCall.content.audio, 'POST /api/channel/status voice payload');
+
+        // 3. Frontend checks: optimistic media/voice send + native Status Viewer contact auto-advance & swipe
+        const pubDir = path.join(__dirname, '..', 'src', 'webchat', 'public');
+        const composerSrc = fs.readFileSync(path.join(pubDir, 'js', 'composer.js'), 'utf8');
+        const modalsSrc = fs.readFileSync(path.join(pubDir, 'js', 'modals.js'), 'utf8');
+        const messagesSrc = fs.readFileSync(path.join(pubDir, 'js', 'messages.js'), 'utf8');
+        const appSrc = fs.readFileSync(path.join(pubDir, 'js', 'app.js'), 'utf8');
+        const cssSrc = fs.readFileSync(path.join(pubDir, 'css', 'components.css'), 'utf8');
+
+        // No blocking "Sending..." toasts on voice notes, photos, videos, documents, audio, or stickers
+        assert.equal(composerSrc.includes("toast('Sending voice note"), false, 'no blocking Sending voice note toast');
+        assert.equal(composerSrc.includes("toast('Sending sticker"), false, 'no blocking Sending sticker toast');
+        assert.equal(composerSrc.includes('toast(`Sending ${file.name'), false, 'no blocking Sending file toast');
+        assert.equal(modalsSrc.includes("Sending photo"), false, 'no blocking Sending photo toast');
+        assert.equal(modalsSrc.includes("Sending video"), false, 'no blocking Sending video toast');
+
+        // Optimistic pending bubbles + localUrl continuity + initModals callback wiring
+        assert.ok(composerSrc.includes('registerSentLocalMedia') && composerSrc.includes('makePendingRow'), 'composer uses optimistic pending rows + local media continuity');
+        assert.ok(modalsSrc.includes('registerSentLocalMedia') && modalsSrc.includes('onRenderMessages?.(true)'), 'modals uses optimistic pending rows for photo/video/viewOnce');
+        assert.ok(messagesSrc.includes('sentMediaLocalUrls') && messagesSrc.includes('matchesPendingShape'), 'messages.js handles optimistic media URLs & deterministic serverId/shape dedup');
+        assert.ok(appSrc.includes('onRenderMessages: renderMessages'), 'app.js wires onRenderMessages into initModals');
+
+        // Native Status Viewer contact queue, auto-advance & horizontal swipe skipping
+        assert.ok(modalsSrc.includes('svBuildContactQueue') && modalsSrc.includes('svSwitchContact'), 'modals.js implements ordered status contact queue & switching');
+        assert.ok(modalsSrc.includes("gesture = 'swipe-x'") && modalsSrc.includes("gesture = 'swipe-y'"), 'modals.js implements horizontal contact swipe & vertical dismiss');
+        assert.ok(cssSrc.includes('#status-viewer.sv-enter-next') && cssSrc.includes('.pending-media-badge'), 'components.css includes story slide transitions & pending media badge');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+
 
 
 

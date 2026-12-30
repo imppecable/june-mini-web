@@ -38,6 +38,7 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const dns = require('dns').promises;
@@ -371,7 +372,8 @@ function runFfmpeg(args, input) {
             done(reject, new Error('ffmpeg failed: ' + last));
         });
         child.stdin.on('error', () => {});
-        child.stdin.end(input);
+        if (input != null) child.stdin.end(input);
+        else child.stdin.end();
     });
     return (async () => {
         let lastErr = null;
@@ -386,13 +388,296 @@ function runFfmpeg(args, input) {
     })();
 }
 
-// Browser recording (webm/opus, mp4, ...) -> WhatsApp voice format (mono OGG/Opus)
-// plus 16 kHz mono PCM for duration and waveform analysis.
+// Standard Ogg CRC-32 lookup table (RFC 3533 / polynomial 0x04c11db7, MSB-first).
+const OGG_CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+        let r = i << 24;
+        for (let j = 0; j < 8; j++) {
+            r = (r & 0x80000000) ? (((r << 1) ^ 0x04c11db7) >>> 0) : ((r << 1) >>> 0);
+        }
+        t[i] = r >>> 0;
+    }
+    return t;
+})();
+
+function oggCrc32(buf) {
+    let crc = 0;
+    for (let i = 0; i < buf.length; i++) {
+        crc = ((crc << 8) ^ OGG_CRC_TABLE[((crc >>> 24) ^ buf[i]) & 0xff]) >>> 0;
+    }
+    return crc >>> 0;
+}
+
+// Opus TOC config -> frame size in 48 kHz samples (RFC 6716 Section 3.1 Table 2).
+function opusConfigSamples48k(config) {
+    if (config <= 11) {
+        // SILK NB/MB/WB: 10, 20, 40, 60 ms
+        return [480, 960, 1920, 2880][config & 3];
+    }
+    if (config <= 15) {
+        // Hybrid SWB/FB: 10, 20 ms
+        return (config & 1) ? 960 : 480;
+    }
+    // CELT NB/WB/SWB/FB: 2.5, 5, 10, 20 ms
+    return [120, 240, 480, 960][config & 3];
+}
+
+function opusPacketSamples48k(pkt) {
+    if (!pkt || !pkt.length) return 0;
+    const toc = pkt[0];
+    const frameSamples = opusConfigSamples48k(toc >> 3);
+    const code = toc & 0x03;
+    if (code === 0) return frameSamples;
+    if (code === 1 || code === 2) return frameSamples * 2;
+    if (pkt.length < 2) return frameSamples;
+    const count = pkt[1] & 0x3f;
+    return frameSamples * (count || 1);
+}
+
+function encodeOpusFrameLen(len) {
+    if (len <= 251) return Buffer.from([len]);
+    const b0 = 252 + (len & 0x03);
+    const b1 = (len - 252) >> 2;
+    return Buffer.from([b0, b1]);
+}
+
+function buildOggPage(packets, { hdrType = 0, granule = 0n, serial = 0x57415054, seq = 0 }) {
+    const segs = [];
+    for (const pkt of packets) {
+        let rem = pkt.length;
+        while (rem >= 255) {
+            segs.push(255);
+            rem -= 255;
+        }
+        segs.push(rem);
+    }
+    const bodyLen = packets.reduce((s, p) => s + p.length, 0);
+    const page = Buffer.allocUnsafe(27 + segs.length + bodyLen);
+    page.write('OggS', 0, 'ascii');
+    page[4] = 0; // stream structure version
+    page[5] = hdrType & 0xff;
+    page.writeBigInt64LE(granule, 6);
+    page.writeUInt32LE(serial >>> 0, 14);
+    page.writeUInt32LE(seq >>> 0, 18);
+    page.writeUInt32LE(0, 22); // CRC placeholder
+    page[26] = segs.length;
+    for (let i = 0; i < segs.length; i++) page[27 + i] = segs[i];
+    let off = 27 + segs.length;
+    for (const pkt of packets) {
+        pkt.copy(page, off);
+        off += pkt.length;
+    }
+    page.writeUInt32LE(oggCrc32(page), 22);
+    return page;
+}
+
+function isValidOggOpus(buf) {
+    if (!Buffer.isBuffer(buf) || buf.length < 47) return false;
+    if (buf.subarray(0, 4).toString('ascii') !== 'OggS') return false;
+    const segCount = buf[26];
+    const bodyOff = 27 + segCount;
+    if (bodyOff + 19 > buf.length) return false;
+    return buf.subarray(bodyOff, bodyOff + 8).toString('ascii') === 'OpusHead';
+}
+
+// Repacketize an OGG/Opus voice stream to WhatsApp's native PTT wire format:
+// - Clean "WhatsApp" OpusTags header (strips Lavf / container tags & chapters)
+// - Consecutive same-config code-0 Opus frames packed into RFC 6716 TOC code 3
+//   VBR packets (3 x 20ms = 60ms, respecting RFC 6716's 120ms & 48-frame caps)
+// - Exact 48 kHz granule positions starting cleanly from preSkip (zero offset)
+// - Strict Ogg CRC-32 checksums on every page
+// Plays cleanly on Android, iOS, and Web WhatsApp clients.
+function repacketizeOggOpusToCode3(oggBuf, framesPerPacket = 3) {
+    if (!isValidOggOpus(oggBuf)) return oggBuf;
+    const maxFramesCfg = Math.max(1, Math.min(48, Number(framesPerPacket) || 3));
+
+    const packets = [];
+    let serial = 0x57415054;
+    let origLastGranule = 0n;
+    let curChunks = [];
+    let pos = 0;
+
+    while (pos + 27 <= oggBuf.length) {
+        if (oggBuf.subarray(pos, pos + 4).toString('ascii') !== 'OggS') return oggBuf;
+        const hdrType = oggBuf[pos + 5];
+        const granule = oggBuf.readBigInt64LE(pos + 6);
+        if (pos === 0) serial = oggBuf.readUInt32LE(pos + 14);
+        if (granule > 0n) origLastGranule = granule;
+        const segCount = oggBuf[pos + 26];
+        if (pos + 27 + segCount > oggBuf.length) return oggBuf;
+        let bodyPos = pos + 27 + segCount;
+        let totalBody = 0;
+        for (let i = 0; i < segCount; i++) totalBody += oggBuf[pos + 27 + i];
+        if (bodyPos + totalBody > oggBuf.length) return oggBuf;
+
+        // If header does not signal packet continuation, discard any dangling partial chunk.
+        if (!(hdrType & 0x01) && curChunks.length) curChunks = [];
+
+        let segOff = bodyPos;
+        for (let i = 0; i < segCount; i++) {
+            const len = oggBuf[pos + 27 + i];
+            if (len > 0) curChunks.push(oggBuf.subarray(segOff, segOff + len));
+            segOff += len;
+            if (len < 255) {
+                packets.push(curChunks.length === 1 ? curChunks[0] : Buffer.concat(curChunks));
+                curChunks = [];
+            }
+        }
+        pos = bodyPos + totalBody;
+    }
+
+    if (packets.length < 3) return oggBuf;
+    const opusHead = packets[0];
+    const origTags = packets[1];
+    if (opusHead.length < 19 || opusHead.subarray(0, 8).toString('ascii') !== 'OpusHead') return oggBuf;
+    if (origTags.length < 16 || origTags.subarray(0, 8).toString('ascii') !== 'OpusTags') return oggBuf;
+
+    const preSkip = opusHead.readUInt16LE(10);
+    const audioPackets = packets.slice(2).filter((p) => p && p.length > 0);
+    if (!audioPackets.length) return oggBuf;
+
+    // Check idempotency: already all code-3 with clean "WhatsApp" tags.
+    const origVendorLen = origTags.readUInt32LE(8);
+    const origVendor = origTags.length >= 12 + origVendorLen
+        ? origTags.subarray(12, 12 + origVendorLen).toString('utf8')
+        : '';
+    const origCommentCount = origTags.length >= 16 + origVendorLen
+        ? origTags.readUInt32LE(12 + origVendorLen)
+        : 1;
+    const allAlreadyCode3 = audioPackets.every((p) => (p[0] & 0x03) === 3);
+    if (allAlreadyCode3 && origVendor === 'WhatsApp' && origCommentCount === 0) {
+        return oggBuf;
+    }
+
+    // Group consecutive code-0 packets sharing the same (config, stereo) TOC bits into code-3 packets.
+    const repacked = [];
+    let i = 0;
+    while (i < audioPackets.length) {
+        const pkt = audioPackets[i];
+        const toc = pkt[0];
+        const code = toc & 0x03;
+        if (code !== 0 || pkt.length < 2 || (pkt.length - 1) > 1275) {
+            repacked.push(pkt);
+            i += 1;
+            continue;
+        }
+        const tocPrefix = toc & 0xfc;
+        const frameSamples = opusConfigSamples48k(toc >> 3);
+        const capByDuration = Math.max(1, Math.floor(5760 / frameSamples)); // RFC 6716 120 ms cap
+        const groupLimit = Math.min(maxFramesCfg, capByDuration, 48);
+        const frames = [];
+        while (
+            i < audioPackets.length &&
+            frames.length < groupLimit &&
+            (audioPackets[i][0] & 0x03) === 0 &&
+            (audioPackets[i][0] & 0xfc) === tocPrefix &&
+            audioPackets[i].length >= 2 &&
+            (audioPackets[i].length - 1) <= 1275
+        ) {
+            frames.push(audioPackets[i].subarray(1));
+            i += 1;
+        }
+        const parts = [Buffer.from([tocPrefix | 0x03, 0x80 | frames.length])];
+        for (let k = 0; k < frames.length - 1; k++) {
+            parts.push(encodeOpusFrameLen(frames[k].length));
+        }
+        for (const f of frames) parts.push(f);
+        repacked.push(Buffer.concat(parts));
+    }
+
+    // Build clean "WhatsApp" OpusTags packet.
+    const vendorBuf = Buffer.from('WhatsApp', 'utf8');
+    const opusTags = Buffer.alloc(8 + 4 + vendorBuf.length + 4);
+    opusTags.write('OpusTags', 0, 'ascii');
+    opusTags.writeUInt32LE(vendorBuf.length, 8);
+    vendorBuf.copy(opusTags, 12);
+    opusTags.writeUInt32LE(0, 12 + vendorBuf.length);
+
+    // Emit valid RFC 7845 Ogg pages (~1s per page, max 250 lacing segments per page).
+    const pages = [];
+    let seq = 0;
+    pages.push(buildOggPage([opusHead], { hdrType: 0x02, granule: 0n, serial, seq: seq++ }));
+    pages.push(buildOggPage([opusTags], { hdrType: 0x00, granule: 0n, serial, seq: seq++ }));
+
+    let granule = BigInt(preSkip);
+    let prevPageGranule = BigInt(preSkip);
+    let pagePkts = [];
+    let pageSegs = 0;
+    let pageSamples = 0;
+
+    for (let idx = 0; idx < repacked.length; idx++) {
+        const pkt = repacked[idx];
+        const segsNeeded = Math.floor(pkt.length / 255) + 1;
+        if (pagePkts.length > 0 && (pageSegs + segsNeeded > 250 || pageSamples >= 48000)) {
+            pages.push(buildOggPage(pagePkts, { hdrType: 0x00, granule, serial, seq: seq++ }));
+            prevPageGranule = granule;
+            pagePkts = [];
+            pageSegs = 0;
+            pageSamples = 0;
+        }
+        const s48 = opusPacketSamples48k(pkt);
+        pagePkts.push(pkt);
+        pageSegs += segsNeeded;
+        pageSamples += s48;
+        granule += BigInt(s48);
+    }
+
+    if (pagePkts.length > 0) {
+        let finalGranule = granule;
+        // Preserve original end-trimming if valid and strictly past previous page granule.
+        if (origLastGranule > prevPageGranule && origLastGranule <= granule) {
+            finalGranule = origLastGranule;
+        }
+        pages.push(buildOggPage(pagePkts, { hdrType: 0x04, granule: finalGranule, serial, seq: seq++ }));
+    }
+
+    const out = Buffer.concat(pages);
+    return isValidOggOpus(out) ? out : oggBuf;
+}
+
+// Browser recording (webm/opus, mp4/aac, ogg, wav, ...) -> WhatsApp native PTT format:
+// mono 16 kHz SILK wideband OGG/Opus with TOC code-3 framing, clean "WhatsApp" tags,
+// zero start offset, and exact 48 kHz granule positions + 16 kHz mono PCM for waveform.
 async function defaultConvertAudio(buf) {
-    const base = ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-vn', '-ac', '1'];
-    const opus = await runFfmpeg([...base, '-c:a', 'libopus', '-b:a', '32k', '-f', 'ogg', 'pipe:1'], buf);
-    const pcm = await runFfmpeg([...base, '-ar', '16000', '-f', 's16le', 'pipe:1'], buf);
-    return { opus, pcm };
+    const tmpBase = path.join(os.tmpdir(), `june-voice-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
+    const inPath = `${tmpBase}.in`;
+    const outPath = `${tmpBase}.ogg`;
+    await fs.promises.writeFile(inPath, buf);
+    try {
+        await runFfmpeg([
+            '-hide_banner', '-loglevel', 'error', '-y',
+            '-err_detect', 'ignore_err', '-fflags', '+discardcorrupt',
+            '-i', inPath,
+            '-vn', '-sn', '-dn',
+            '-map_metadata', '-1', '-map_chapters', '-1',
+            '-af', 'aresample=async=1:first_pts=0',
+            '-ar', '16000', '-ac', '1',
+            '-c:a', 'libopus',
+            '-b:a', '20k',
+            '-vbr', 'on',
+            '-compression_level', '10',
+            '-application', 'voip',
+            '-frame_duration', '20',
+            '-avoid_negative_ts', 'make_zero',
+            '-f', 'ogg', outPath,
+        ]);
+        const rawOgg = await fs.promises.readFile(outPath);
+        if (!isValidOggOpus(rawOgg)) {
+            throw new Error('converted audio is not a valid OGG/Opus stream');
+        }
+        const opus = repacketizeOggOpusToCode3(rawOgg, 3);
+        const pcm = await runFfmpeg([
+            '-hide_banner', '-loglevel', 'error',
+            '-i', inPath,
+            '-vn', '-ac', '1', '-ar', '16000',
+            '-f', 's16le', 'pipe:1',
+        ]);
+        return { opus, pcm };
+    } finally {
+        fs.promises.unlink(inPath).catch(() => {});
+        fs.promises.unlink(outPath).catch(() => {});
+    }
 }
 
 // Convert PNG/JPEG/GIF/etc. image into a 512x512 transparent WebP sticker for WhatsApp.
@@ -442,22 +727,43 @@ function waveformFromPcm(pcm, bars = 64) {
     return out;
 }
 
-// Voice note = PTT audio with duration + waveform. Built the same way the
-// Baileys voice-note guide describes: prepare the upload, patch the
-// AudioMessage, generate the message and relay it (a plain sendMessage with
-// ptt renders the waveform as a flat line on some clients).
+// Voice note = PTT audio with duration + 64-bar waveform.
+// Prefer sock.sendMessage() so Baileys attaches messageContextInfo.messageSecret,
+// generates proper v2 message IDs, handles ephemeral/newsletter media paths, and
+// preserves seconds + waveform without re-parsing the original audio buffer.
 async function defaultSendVoice(sock, jid, opus, { seconds, waveform, quoted }) {
+    const wf = waveform instanceof Uint8Array ? waveform : (waveform ? Uint8Array.from(waveform) : undefined);
+    const secs = Math.max(1, Math.round(Number(seconds) || 1));
+    if (typeof sock?.sendMessage === 'function') {
+        return sock.sendMessage(
+            jid,
+            {
+                audio: opus,
+                mimetype: 'audio/ogg; codecs=opus',
+                ptt: true,
+                seconds: secs,
+                ...(wf ? { waveform: wf } : {}),
+            },
+            quoted ? { quoted } : undefined
+        );
+    }
     const baileys = require('@whiskeysockets/baileys');
     const media = await baileys.prepareWAMessageMedia(
-        { audio: opus, mimetype: 'audio/ogg; codecs=opus', ptt: true },
-        { upload: sock.waUploadToServer }
+        {
+            audio: opus,
+            mimetype: 'audio/ogg; codecs=opus',
+            ptt: true,
+            seconds: secs,
+            ...(wf ? { waveform: wf } : {}),
+        },
+        { upload: sock.waUploadToServer, jid }
     );
     const audioMessage = {
         ...media.audioMessage,
         mimetype: 'audio/ogg; codecs=opus',
         ptt: true,
-        seconds,
-        waveform,
+        seconds: secs,
+        ...(wf ? { waveform: wf } : {}),
     };
     const msg = baileys.generateWAMessageFromContent(jid, { audioMessage }, {
         userJid: sock.user.id,
@@ -3865,6 +4171,11 @@ function attachChatUI(app, deps) {
         const candidates = getJidMap().related(jid);
         let msg = null;
         let foundJid = jid;
+        const key = `${canonicalChat(jid)}|${msgId}`;
+        const cached = mediaCache.get(key);
+        if (cached && Date.now() - cached.ts < MEDIA_CACHE_TTL_MS) {
+            return { buf: cached.buf, mime: cached.mime, fileName: cached.fileName, kind: cached.kind };
+        }
         for (const cj of candidates) {
             const m = store?.messages?.get(cj)?.get(msgId);
             if (m) { msg = m; foundJid = cj; break; }
@@ -3878,11 +4189,6 @@ function attachChatUI(app, deps) {
         if (!msg) return { error: 404, message: 'message not in recent store (media expired)' };
         let media = extractMedia(unwrapMessage(msg.message || {}));
         if (!media) return { error: 400, message: 'not a media message' };
-        const key = `${canonicalChat(jid)}|${msgId}`;
-        const cached = mediaCache.get(key);
-        if (cached && Date.now() - cached.ts < MEDIA_CACHE_TTL_MS) {
-            return { buf: cached.buf, mime: cached.mime, fileName: cached.fileName, kind: cached.kind };
-        }
         let buf = null;
         let playMime = media.mime;
         let lastErr = null;
@@ -10012,6 +10318,16 @@ function attachChatUI(app, deps) {
             const waveform = waveformFromPcm(conv.pcm);
             const sent = await sendVoice(sock, jid, conv.opus, { seconds, waveform, quoted });
             afterOutgoing(jid, sent);
+            if (sent?.key?.id && Buffer.isBuffer(conv.opus) && conv.opus.length) {
+                cacheMedia(`${canonicalChat(jid)}|${sent.key.id}`, {
+                    buf: conv.opus,
+                    size: conv.opus.length,
+                    mime: 'audio/ogg; codecs=opus',
+                    fileName: `voice-${sent.key.id}.ogg`,
+                    kind: 'audio',
+                    ts: Date.now(),
+                });
+            }
             res.json({ ok: true, id: sent?.key?.id || null, seconds });
         } catch (e) {
             res.status(500).json({ ok: false, error: e.message });
@@ -10506,7 +10822,33 @@ function attachChatUI(app, deps) {
                     previewLabel = caption || 'Video';
                 } else {
                     mediaKind = 'audio';
-                    payload = { audio: mediaBuf, mimetype: media.mime || 'audio/ogg; codecs=opus', ptt: true };
+                    let voiceBuf = mediaBuf;
+                    let voiceSecs;
+                    let voiceWave;
+                    try {
+                        const conv = await convertAudio(mediaBuf);
+                        if (conv?.opus?.length) {
+                            voiceBuf = conv.opus;
+                            mediaBuf = conv.opus;
+                            mediaMime = 'audio/ogg; codecs=opus';
+                        }
+                        if (conv?.pcm?.length) {
+                            voiceSecs = Math.max(1, Math.round(conv.pcm.length / 2 / 16000));
+                            voiceWave = waveformFromPcm(conv.pcm);
+                        }
+                    } catch (_) {
+                        if (!isValidOggOpus(mediaBuf)) {
+                            return res.status(500).json({ ok: false, error: 'could not convert voice status audio (is ffmpeg installed?)' });
+                        }
+                        mediaMime = 'audio/ogg; codecs=opus';
+                    }
+                    payload = {
+                        audio: voiceBuf,
+                        mimetype: 'audio/ogg; codecs=opus',
+                        ptt: true,
+                        ...(voiceSecs ? { seconds: voiceSecs } : {}),
+                        ...(voiceWave ? { waveform: voiceWave } : {}),
+                    };
                     sendOpts.backgroundColor = bgHex;
                     previewLabel = 'Voice status';
                 }
@@ -10655,7 +10997,33 @@ function attachChatUI(app, deps) {
                     content = { video: mediaBuf, ...(caption ? { caption } : {}), ...(isQuestion ? { question: true } : {}) };
                 } else {
                     mediaKind = 'audio';
-                    content = { audio: mediaBuf, mimetype: media.mime || 'audio/ogg; codecs=opus', ptt: true };
+                    let voiceBuf = mediaBuf;
+                    let voiceSecs;
+                    let voiceWave;
+                    try {
+                        const conv = await convertAudio(mediaBuf);
+                        if (conv?.opus?.length) {
+                            voiceBuf = conv.opus;
+                            mediaBuf = conv.opus;
+                            mediaMime = 'audio/ogg; codecs=opus';
+                        }
+                        if (conv?.pcm?.length) {
+                            voiceSecs = Math.max(1, Math.round(conv.pcm.length / 2 / 16000));
+                            voiceWave = waveformFromPcm(conv.pcm);
+                        }
+                    } catch (_) {
+                        if (!isValidOggOpus(mediaBuf)) {
+                            return res.status(500).json({ ok: false, error: 'could not convert voice status audio (is ffmpeg installed?)' });
+                        }
+                        mediaMime = 'audio/ogg; codecs=opus';
+                    }
+                    content = {
+                        audio: voiceBuf,
+                        mimetype: 'audio/ogg; codecs=opus',
+                        ptt: true,
+                        ...(voiceSecs ? { seconds: voiceSecs } : {}),
+                        ...(voiceWave ? { waveform: voiceWave } : {}),
+                    };
                     opts.backgroundColor = bgHex;
                 }
             } else {
@@ -12200,6 +12568,7 @@ function attachChatUI(app, deps) {
             let payload;
             let outgoingLinkPreview = null;
             let outgoingViewOnceKind = null;
+            let outgoingMediaCache = null;
             if (media && typeof media === 'object') {
                 const { mime, data, fileName, kind, asDocument, viewOnce } = media;
                 const wantViewOnce = viewOnce === true && !String(jid).endsWith('@newsletter');
@@ -12218,6 +12587,7 @@ function attachChatUI(app, deps) {
                         fileName: safeName || 'file',
                         ...(caption ? { caption } : {}),
                     };
+                    outgoingMediaCache = { buf, mime: mime || 'application/octet-stream', fileName: safeName || 'file', kind: 'document' };
                 } else if (kind === 'sticker') {
                     let webpBuf = buf;
                     if (!/^image\/webp\b/i.test(mime)) {
@@ -12228,16 +12598,21 @@ function attachChatUI(app, deps) {
                         }
                     }
                     payload = { sticker: webpBuf };
+                    outgoingMediaCache = { buf: webpBuf, mime: 'image/webp', fileName: 'sticker.webp', kind: 'sticker' };
                 } else if (kind === 'audio') {
                     payload = { audio: buf, mimetype: mime || 'audio/mpeg', ptt: false };
+                    outgoingMediaCache = { buf, mime: mime || 'audio/mpeg', fileName: safeName || 'audio.mp3', kind: 'audio' };
                 } else if (mime.startsWith('image/')) {
                     payload = { image: buf, ...(caption ? { caption } : {}), ...(wantViewOnce ? { viewOnce: true } : {}) };
                     if (wantViewOnce) outgoingViewOnceKind = 'image';
+                    else outgoingMediaCache = { buf, mime, fileName: safeName || 'photo.jpg', kind: 'image' };
                 } else if (mime.startsWith('video/')) {
                     payload = { video: buf, ...(caption ? { caption } : {}), ...(wantViewOnce ? { viewOnce: true } : {}) };
                     if (wantViewOnce) outgoingViewOnceKind = 'video';
+                    else outgoingMediaCache = { buf, mime, fileName: safeName || 'video.mp4', kind: 'video' };
                 } else if (mime.startsWith('audio/')) {
                     payload = { audio: buf, mimetype: mime };
+                    outgoingMediaCache = { buf, mime, fileName: safeName || 'audio', kind: 'audio' };
                 } else {
                     payload = {
                         document: buf,
@@ -12245,6 +12620,7 @@ function attachChatUI(app, deps) {
                         fileName: safeName || 'file',
                         ...(caption ? { caption } : {}),
                     };
+                    outgoingMediaCache = { buf, mime: mime || 'application/octet-stream', fileName: safeName || 'file', kind: 'document' };
                 }
             } else {
                 if (!caption.trim()) {
@@ -12295,6 +12671,16 @@ function attachChatUI(app, deps) {
             // Keep our own outgoing message in the recent store + search index (under PN + LID aliases
             // so Baileys getMessage() always finds it if the recipient sends a <receipt type="retry">).
             const canonSend = canonicalChat(jid);
+            if (outgoingMediaCache && sent?.key?.id && Buffer.isBuffer(outgoingMediaCache.buf) && outgoingMediaCache.buf.length) {
+                cacheMedia(`${canonSend}|${sent.key.id}`, {
+                    buf: outgoingMediaCache.buf,
+                    size: outgoingMediaCache.buf.length,
+                    mime: outgoingMediaCache.mime,
+                    fileName: outgoingMediaCache.fileName,
+                    kind: outgoingMediaCache.kind,
+                    ts: Date.now(),
+                });
+            }
             try { store?.storeMessage?.(canonSend || jid, sent, getJidMap().related(canonSend || jid)); } catch (_) {}
             try {
                 if (canonSend && sent?.key?.remoteJid && sent.key.remoteJid !== canonSend) {
@@ -13640,4 +14026,4 @@ function attachChatUI(app, deps) {
     };
 }
 
-module.exports = { attachChatUI };
+module.exports = { attachChatUI, defaultConvertAudio, repacketizeOggOpusToCode3 };

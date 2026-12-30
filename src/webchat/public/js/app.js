@@ -532,6 +532,7 @@ initModals({
   onOpenChat: openChat,
   onStatusPosted: () => { loadUpdates().then(syncHeadStatusRing); loadChats(); },
   onStatusViewed: () => { loadUpdates().then(syncHeadStatusRing); loadChats(true); },
+  onRenderMessages: renderMessages,
 });
 
 initChatInfo({

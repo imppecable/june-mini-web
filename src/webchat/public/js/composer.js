@@ -4,8 +4,34 @@ import { api, postJson } from './api.js';
 import { $, el, fmtDuration, fmtBytes, createAvatar, toast } from './dom.js';
 import { setFormattedSingleLine, renderComposerPreview, parseMediaPreview } from './format.js';
 import { iconHtml } from './icons.js';
+import { registerSentLocalMedia, revokePendingMedia } from './messages.js';
 import { openChatCamera, openChatMediaPreview } from './modals.js';
 import { state, MEDIA_LABELS, isTouchDevice, getEnterIsSend } from './state.js';
+
+let pendingSeq = 0;
+function makePendingRow(jid, fields) {
+  const pendQuoted = state.replyTo ? {
+    id: state.replyTo.isAbout ? null : (state.replyTo.id || null),
+    pushName: state.replyTo.fromMe
+      ? 'You'
+      : ((!state.currentIsGroup && state.currentName) || state.replyTo.pushName || ''),
+    sender: state.replyTo.sender || '',
+    text: state.replyTo.text || '',
+  } : null;
+  const existingIds = new Set((state.memory || []).map((m) => m.id).filter(Boolean));
+  return {
+    pending: true,
+    inFlight: true,
+    clientId: `p-${Date.now()}-${++pendingSeq}`,
+    jid,
+    fromMe: true,
+    ts: Date.now(),
+    status: 1,
+    existingIds,
+    ...(pendQuoted ? { quoted: pendQuoted } : {}),
+    ...fields,
+  };
+}
 
 let callbacks = {
   onAfterSend: () => {},
@@ -243,20 +269,13 @@ function bindComposerInput() {
         updateReplyBar();
         await postJson('/api/edit', { jid: state.currentJid, msgId: id, text });
       } else {
-        const body = { jid: state.currentJid, text };
+        const targetJid = state.currentJid;
+        const body = { jid: targetJid, text };
         attachReplyFields(body);
         const mentions = collectMentions(text);
         if (mentions.length) body.mentions = mentions;
 
-        const pendQuoted = state.replyTo ? {
-          id: state.replyTo.isAbout ? null : (state.replyTo.id || null),
-          pushName: state.replyTo.fromMe
-            ? 'You'
-            : ((!state.currentIsGroup && state.currentName) || state.replyTo.pushName || ''),
-          sender: state.replyTo.sender || '',
-          text: state.replyTo.text || '',
-        } : null;
-        pend = { pending: true, jid: state.currentJid, fromMe: true, text, ts: Date.now(), status: 1, ...(pendQuoted ? { quoted: pendQuoted } : {}) };
+        pend = makePendingRow(targetJid, { text });
         state.pending.push(pend);
         callbacks.onRenderMessages(true);
 
@@ -265,7 +284,9 @@ function bindComposerInput() {
         updateReplyBar();
 
         try {
-          await postJson('/api/send', body);
+          const res = await postJson('/api/send', body);
+          pend.serverId = res?.id || null;
+          pend.inFlight = false;
           state.mentions.clear();
         } catch (err) {
           state.replyTo = prevReply;
@@ -275,7 +296,10 @@ function bindComposerInput() {
       }
       callbacks.onAfterSend({ edited: wasEdit });
     } catch (err) {
-      if (pend) state.pending = state.pending.filter((p) => p !== pend);
+      if (pend) {
+        state.pending = state.pending.filter((p) => p !== pend);
+        revokePendingMedia(pend);
+      }
       callbacks.onRenderMessages(false);
       toast(err.message || 'Message failed to send');
     }
@@ -598,32 +622,46 @@ function bindFilePreviewModal() {
     if (!pendingPreviewFile || !state.currentJid) return;
     const file = pendingPreviewFile;
     const mode = pendingPreviewMode;
+    const targetJid = state.currentJid;
     const caption = mode === 'document' ? ($('fp-caption')?.value || '').trim() : '';
-    const sendBtn = $('fp-send');
-    sendBtn.disabled = true;
-    toast(`Sending ${file.name || mode}…`);
+    const mime = file.type || (mode === 'audio' ? 'audio/mpeg' : 'application/octet-stream');
+    const fileName = file.name || (mode === 'audio' ? 'audio.mp3' : 'file');
+    const localUrl = URL.createObjectURL(file);
+    const replyBody = {};
+    attachReplyFields(replyBody);
+    const pend = makePendingRow(targetJid, {
+      text: caption,
+      media: { kind: mode, fileName, mime, size: file.size || 0, localUrl },
+    });
+    closeFilePreviewModal();
+    setReply(null);
+    state.pending.push(pend);
+    callbacks.onRenderMessages(true);
     try {
       const dataUrl = await readAsDataUrl(file);
       const base64 = String(dataUrl).split(',')[1];
       const body = {
-        jid: state.currentJid,
+        jid: targetJid,
         ...(caption ? { text: caption } : {}),
         media: {
-          mime: file.type || (mode === 'audio' ? 'audio/mpeg' : 'application/octet-stream'),
-          fileName: file.name || (mode === 'audio' ? 'audio.mp3' : 'file'),
+          mime,
+          fileName,
           data: base64,
           kind: mode,
           asDocument: mode === 'document',
         },
+        ...replyBody,
       };
-      attachReplyFields(body);
-      await postJson('/api/send', body);
-      closeFilePreviewModal();
-      onAttachmentSent();
+      const res = await postJson('/api/send', body);
+      pend.serverId = res?.id || null;
+      pend.inFlight = false;
+      if (res?.id && localUrl) registerSentLocalMedia(res.id, localUrl);
+      callbacks.onAfterSend();
     } catch (err) {
+      state.pending = state.pending.filter((p) => p !== pend);
+      revokePendingMedia(pend);
+      callbacks.onRenderMessages(false);
       toast(err.message || 'Upload failed');
-    } finally {
-      sendBtn.disabled = false;
     }
   });
 }
@@ -988,28 +1026,48 @@ function bindStickerModal() {
   $('stk-send')?.addEventListener('click', async () => {
     if (!stickerImg || !state.currentJid) return;
     const c = $('stk-canvas');
+    const targetJid = state.currentJid;
     const sendBtn = $('stk-send');
     sendBtn.disabled = true;
-    toast('Sending sticker…');
+    let pend = null;
     try {
       const { blob, mime } = await canvasToStickerBlob(c);
       if (!blob) throw new Error('Could not encode sticker');
+      const fileName = mime === 'image/webp' ? 'sticker.webp' : 'sticker.png';
+      const localUrl = URL.createObjectURL(blob);
+      const replyBody = {};
+      attachReplyFields(replyBody);
+      pend = makePendingRow(targetJid, {
+        text: '',
+        media: { kind: 'sticker', mime, fileName, localUrl },
+      });
+      closeStickerModal();
+      setReply(null);
+      state.pending.push(pend);
+      callbacks.onRenderMessages(true);
       const dataUrl = await readAsDataUrl(blob);
       const base64 = String(dataUrl).split(',')[1];
       const body = {
-        jid: state.currentJid,
+        jid: targetJid,
         media: {
           mime,
-          fileName: mime === 'image/webp' ? 'sticker.webp' : 'sticker.png',
+          fileName,
           data: base64,
           kind: 'sticker',
         },
+        ...replyBody,
       };
-      attachReplyFields(body);
-      await postJson('/api/send', body);
-      closeStickerModal();
-      onAttachmentSent();
+      const res = await postJson('/api/send', body);
+      pend.serverId = res?.id || null;
+      pend.inFlight = false;
+      if (res?.id && localUrl) registerSentLocalMedia(res.id, localUrl);
+      callbacks.onAfterSend();
     } catch (err) {
+      if (pend) {
+        state.pending = state.pending.filter((p) => p !== pend);
+        revokePendingMedia(pend);
+        callbacks.onRenderMessages(false);
+      }
       toast(err.message || 'Could not send sticker');
     } finally {
       sendBtn.disabled = false;
@@ -1065,6 +1123,8 @@ export function cancelRecording() {
 function stopRecording(send) {
   if (!state.rec) return;
   const { recorder, stream, mime } = state.rec;
+  const targetJid = state.currentJid;
+  const durationSec = Math.max(1, Math.round((Date.now() - (state.recStart || Date.now())) / 1000));
   state.rec = null;
   clearInterval(state.recTimer);
   $('rec-bar').hidden = true;
@@ -1072,18 +1132,31 @@ function stopRecording(send) {
 
   recorder.onstop = async () => {
     stream.getTracks().forEach((t) => t.stop());
-    if (!send || !state.recChunks.length || !state.currentJid) { state.recChunks = []; return; }
+    if (!send || !state.recChunks.length || !targetJid) { state.recChunks = []; return; }
     const blob = new Blob(state.recChunks, { type: mime });
     state.recChunks = [];
-    toast('Sending voice note…');
+    const localUrl = URL.createObjectURL(blob);
+    const replyBody = {};
+    attachReplyFields(replyBody);
+    const pend = makePendingRow(targetJid, {
+      text: '',
+      media: { kind: 'audio', ptt: true, seconds: durationSec, localUrl },
+    });
+    setReply(null);
+    state.pending.push(pend);
+    callbacks.onRenderMessages(true);
     try {
       const dataUrl = await readAsDataUrl(blob);
-      const body = { jid: state.currentJid, audio: String(dataUrl).split(',')[1] };
-      attachReplyFields(body);
-      await postJson('/api/voice', body);
-      setReply(null);
+      const body = { jid: targetJid, audio: String(dataUrl).split(',')[1], ...replyBody };
+      const res = await postJson('/api/voice', body);
+      pend.serverId = res?.id || null;
+      pend.inFlight = false;
+      if (res?.id && localUrl) registerSentLocalMedia(res.id, localUrl);
       callbacks.onAfterSend();
     } catch (err) {
+      state.pending = state.pending.filter((p) => p !== pend);
+      revokePendingMedia(pend);
+      callbacks.onRenderMessages(false);
       toast(err.message || 'Voice note failed');
     }
   };
