@@ -249,6 +249,14 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         return count;
     }
 
+    // Total paired bots on this node: every saved session except unfinished
+    // pairings. Disconnected/reconnecting bots still count as bots.
+    function totalCount() {
+        let count = 0;
+        for (const s of sessions.values()) if (s.state !== 'pairing') count++;
+        return count;
+    }
+
     function connectedCount() {
         let count = 0;
         for (const s of sessions.values()) {
@@ -1148,6 +1156,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         getOrMountWebChat,
         listSessions,
         activeCount,
+        totalCount,
         connectedCount,
         startPairingCode,
         startQrPairing,

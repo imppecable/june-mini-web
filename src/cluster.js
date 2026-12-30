@@ -14,6 +14,7 @@ function createClusterManager({ config, sessionManager, fetchImpl }) {
         const memMB = Math.round(process.memoryUsage().rss / 1024 / 1024);
         const active = sessionManager.activeCount();
         const connected = sessionManager.connectedCount();
+        const total = sessionManager.totalCount ? sessionManager.totalCount() : active;
         return {
             nodeId: config.nodeId,
             url: config.publicUrl || '',
@@ -22,6 +23,8 @@ function createClusterManager({ config, sessionManager, fetchImpl }) {
             maintenance: Boolean(config.maintenance),
             activeSessions: active,
             connectedSessions: connected,
+            totalSessions: total,
+            totalBots: total,
             maxSessions: config.maxSessions,
             freeSlots: Math.max(0, config.maxSessions - active),
             memMB,
@@ -41,7 +44,7 @@ function createClusterManager({ config, sessionManager, fetchImpl }) {
                 headers: clusterHeaders(),
                 signal: AbortSignal.timeout(5000),
             });
-            if (!r.ok) return { nodeId: baseUrl, url: baseUrl, local: false, alive: false, activeSessions: 0, connectedSessions: 0, maxSessions: 0, freeSlots: 0 };
+            if (!r.ok) return { nodeId: baseUrl, url: baseUrl, local: false, alive: false, activeSessions: 0, connectedSessions: 0, totalSessions: 0, totalBots: 0, maxSessions: 0, freeSlots: 0 };
             const d = await r.json();
             const active = Number(d.activeSessions) || 0;
             const max = Number(d.maxSessions) || 0;
@@ -53,6 +56,8 @@ function createClusterManager({ config, sessionManager, fetchImpl }) {
                 maintenance: Boolean(d.maintenance),
                 activeSessions: active,
                 connectedSessions: Number(d.connectedSessions) || 0,
+                totalSessions: Math.max(active, Number(d.totalSessions ?? d.totalBots) || 0),
+                totalBots: Math.max(active, Number(d.totalSessions ?? d.totalBots) || 0),
                 maxSessions: max,
                 freeSlots: Math.max(0, max - active),
                 memMB: Number(d.memMB) || 0,
@@ -67,6 +72,8 @@ function createClusterManager({ config, sessionManager, fetchImpl }) {
                 maintenance: false,
                 activeSessions: 0,
                 connectedSessions: 0,
+                totalSessions: 0,
+                totalBots: 0,
                 maxSessions: 0,
                 freeSlots: 0,
             };
@@ -83,7 +90,13 @@ function createClusterManager({ config, sessionManager, fetchImpl }) {
             }
             list.push(...cachedRemote);
         }
-        return list;
+        // Dedupe: same node listed locally + in CLUSTER_NODES counts once.
+        const seen = new Set();
+        return list.filter((n) => {
+            const key = String(n.nodeId || n.url || '').trim().toLowerCase();
+            if (!key || seen.has(key)) return false;
+            seen.add(key); return true;
+        });
     }
 
     async function getClusterSummary({ force = false } = {}) {
@@ -92,11 +105,14 @@ function createClusterManager({ config, sessionManager, fetchImpl }) {
         const totalActive = aliveNodes.reduce((s, n) => s + n.activeSessions, 0);
         const totalConnected = aliveNodes.reduce((s, n) => s + n.connectedSessions, 0);
         const totalCapacity = aliveNodes.reduce((s, n) => s + n.maxSessions, 0);
+        const totalBots = nodes.reduce((s, n) => s + Math.max(n.activeSessions || 0, Number(n.totalSessions ?? n.totalBots) || 0), 0);
         return {
             brandName: config.brandName,
             currentNode: config.nodeId,
             maintenance: Boolean(config.maintenance),
             whatsappChannelUrl: config.whatsappChannelUrl || '',
+            totalBots,
+            totalSessions: totalBots,
             activeSessions: totalActive,
             connectedSessions: totalConnected,
             totalCapacity,

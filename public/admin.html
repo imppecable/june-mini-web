@@ -209,7 +209,7 @@ button:focus-visible, .btn:focus-visible, a[class*="btn"]:focus-visible {
     </div>
 
     <div class="grid">
-      <div class="kpi"><div class="kpi-val" id="kConnected">--</div><div class="kpi-lbl">Connected / Active</div></div>
+      <div class="kpi"><div class="kpi-val" id="kConnected">--</div><div class="kpi-lbl">Total Bots</div></div>
       <div class="kpi"><div class="kpi-val" id="kCapacity">--</div><div class="kpi-lbl">Max Sessions</div></div>
       <div class="kpi"><div class="kpi-val" id="kRam">--</div><div class="kpi-lbl">Server RAM (RSS)</div></div>
       <div class="kpi"><div class="kpi-val" id="kUptime">--</div><div class="kpi-lbl">Uptime · Nodes</div></div>
@@ -263,7 +263,7 @@ async function loadStats() {
   $('loginCard').style.display = 'none';
   $('dashView').style.display = '';
   const loc = d.local || {};
-  $('kConnected').textContent = `${loc.connectedSessions || 0} / ${loc.activeSessions || 0}`;
+  $('kConnected').textContent = String(d.totalBots ?? d.totalSessions ?? loc.totalSessions ?? loc.activeSessions ?? 0);
   $('kCapacity').textContent = `${loc.maxSessions || 0}`;
   $('kRam').textContent = `${loc.rssMB || 0} MB`;
   $('kUptime').textContent = `${fmtSec(loc.uptimeSec || 0)} · ${d.onlineNodes}/${d.totalNodes}`;

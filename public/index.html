@@ -834,7 +834,7 @@ button:focus-visible, .btn:focus-visible, a[class*="btn"]:focus-visible {
   <div class="stats">
     <div class="stat">
       <div class="stat-val" id="statActive">--</div>
-      <div class="stat-lbl">Active Bots</div>
+      <div class="stat-lbl">Total Bots</div>
     </div>
     <div class="stat">
       <div class="stat-val" id="statNodes">--</div>
@@ -1098,7 +1098,7 @@ async function refreshStatus() {
     $('brandTitle').textContent = d.brandName || 'June Mini Web';
     $('heroTitle').textContent = d.brandName || 'June Mini Web';
     document.title = `${d.brandName || 'June Mini Web'} — Instant WhatsApp Pairing`;
-    $('statActive').textContent = `${d.activeSessions}/${d.totalCapacity}`;
+    $('statActive').textContent = String(d.totalBots ?? d.totalSessions ?? d.activeSessions ?? 0);
     $('statNodes').textContent = `${d.onlineNodes}/${d.totalNodes}`;
     $('statFree').textContent = d.freeSlots != null ? String(d.freeSlots) : (d.currentNode || 'Node-1');
     $('maintOverlay').classList.toggle('show', Boolean(d.maintenance));

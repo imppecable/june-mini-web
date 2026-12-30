@@ -98,6 +98,7 @@ const { createUpdater } = require('./src/updater');
 const { createPublicRouter } = require('./src/routes/publicApi');
 const { createAdminRouter } = require('./src/routes/adminApi');
 const { createInternalRouter } = require('./src/routes/internalApi');
+const { createSelfPinger } = require('./src/selfPing');
 
 const PUBLIC_PAGES_DIR = path.join(__dirname, 'public');
 const WEBCHAT_ASSETS_DIR = path.join(__dirname, 'src', 'webchat', 'public');
@@ -217,6 +218,8 @@ function createApp(overrides = {}) {
             ok: true,
             role: config.isWorkerMode ? 'worker' : 'standalone',
             nodeId: config.nodeId,
+            totalBots: sessionManager.totalCount ? sessionManager.totalCount() : sessionManager.activeCount(),
+            totalSessions: sessionManager.totalCount ? sessionManager.totalCount() : sessionManager.activeCount(),
             activeSessions: sessionManager.activeCount(),
             connectedSessions: sessionManager.connectedCount(),
             maxSessions: config.maxSessions,
@@ -416,6 +419,13 @@ async function startServer(overrides = {}) {
         server.listen(ctx.config.port, ctx.config.host, resolve);
     });
 
+    const selfPinger = createSelfPinger({
+        url: ctx.config.selfPingEnabled ? ctx.config.selfPingUrl : '',
+        intervalMs: ctx.config.selfPingIntervalMs,
+        fetchImpl: overrides.fetchImpl,
+        label: 'mini-web',
+    });
+    selfPinger.start();
     const addr = server.address();
     const port = typeof addr === 'object' && addr ? addr.port : ctx.config.port;
 
@@ -450,6 +460,7 @@ async function startServer(overrides = {}) {
     }
 
     async function stop() {
+        selfPinger.stop();
         const closing = new Promise((resolve) => server.close(() => resolve()));
         for (const s of upgradeSockets) {
             try { s.destroy(); } catch (_) {}

@@ -48,6 +48,8 @@ function createAdminRouter({ config, authStore, sessionManager, cluster, updater
                 maintenance: Boolean(config.maintenance),
                 activeSessions: sessionManager.activeCount(),
                 connectedSessions: sessionManager.connectedCount(),
+                totalSessions: sessionManager.totalCount ? sessionManager.totalCount() : sessionManager.activeCount(),
+                totalBots: sessionManager.totalCount ? sessionManager.totalCount() : sessionManager.activeCount(),
                 registeredUsers: authStore.listUsers().length,
                 rssMB: Math.round(mem.rss / 1024 / 1024),
                 heapUsedMB: Math.round(mem.heapUsed / 1024 / 1024),

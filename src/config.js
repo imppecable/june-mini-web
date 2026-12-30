@@ -100,6 +100,10 @@ function createConfig(overrides = {}) {
         coordinatorUrl: String(overrides.coordinatorUrl ?? (process.env.COORDINATOR_URL || '')).trim().replace(/\/+$/, ''),
         internalUrl: String(overrides.internalUrl ?? (process.env.WORKER_INTERNAL_URL || process.env.PUBLIC_URL || '')).trim().replace(/\/+$/, ''),
         directPublicUrl: String(overrides.directPublicUrl ?? (process.env.DIRECT_PUBLIC_URL || '')).trim().replace(/\/+$/, ''),
+        // Render keep-awake (only when deployed on Render / SELF_PING_URL set).
+        selfPingUrl: String(overrides.selfPingUrl ?? (process.env.SELF_PING_URL || process.env.RENDER_EXTERNAL_URL || '')).trim(),
+        selfPingEnabled: overrides.selfPingEnabled ?? boolEnv('SELF_PING_ENABLED', Boolean(process.env.SELF_PING_URL || process.env.RENDER_EXTERNAL_URL)),
+        selfPingIntervalMs: (overrides.selfPingIntervalSec ?? numEnv('SELF_PING_INTERVAL_SEC', 600, 60)) * 1000,
         heartbeatIntervalMs: (overrides.heartbeatIntervalSec ?? numEnv('HEARTBEAT_INTERVAL_SEC', 30, 5)) * 1000,
 
         // Remote auto-update settings (works with both git AND zip/Pterodactyl deploys via GitHub API)
