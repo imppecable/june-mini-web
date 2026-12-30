@@ -2495,14 +2495,17 @@ function renderVoicePlayer(m) {
   const track = el('div', 'voice-track');
   const wave = el('div', 'wave');
   const rawBars = Array.isArray(m.media.waveform) && m.media.waveform.length ? m.media.waveform : null;
+  // WhatsApp ships raw 0-255 waveform bytes; scale them to the full bar height
+  // so quiet voice notes don't collapse into a flat dotted line.
+  const rawPeak = rawBars ? Math.max(...rawBars) : 0;
   const barCount = 30;
   const bars = [];
   for (let i = 0; i < barCount; i++) {
     const b = el('span');
     let h = 30;
-    if (rawBars) {
+    if (rawBars && rawPeak > 0) {
       const val = rawBars[Math.floor((i / barCount) * rawBars.length)] || 0;
-      h = Math.max(15, Math.min(100, val));
+      h = Math.max(12, Math.round((val / rawPeak) * 100));
     } else {
       h = 20 + ((i * 37 + 13) % 70);
     }
