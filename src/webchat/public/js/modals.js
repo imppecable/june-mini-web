@@ -228,7 +228,7 @@ const svPausedReasons = new Set();
 
 function svAvatarFallbackDataUri(name) {
   const letters = String(name || '?').trim().replace(/[^a-zA-Z0-9]/g, '').slice(0, 2).toUpperCase() || '?';
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="32" fill="#2a3942"/><text x="32" y="39" text-anchor="middle" fill="#e9edef" font-family="system-ui,sans-serif" font-size="24" font-weight="600">${letters}</text></svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="32" fill="#111111"/><text x="32" y="39" text-anchor="middle" fill="#f8fafc" font-family="system-ui,sans-serif" font-size="24" font-weight="600">${letters}</text></svg>`;
   return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
 }
 
@@ -1508,7 +1508,7 @@ function showPreview(blob, kind) {
 }
 
 /* ── Lightweight Canvas Photo Editor ────────────────────────────────────── */
-let edImg = null, edStrokes = [], edItems = [], edHistory = [], edTool = 'draw', edColor = '#00a884', edDrawing = null;
+let edImg = null, edStrokes = [], edItems = [], edHistory = [], edTool = 'draw', edColor = '#3b82f6', edDrawing = null;
 
 function openPhotoEditor(tool) {
   if (!capBlob || capKind !== 'image') return;
@@ -1590,7 +1590,7 @@ function setEditTool(tool) {
   const panel = $('edit-panel');
   panel.textContent = '';
   if (tool === 'draw') {
-    for (const col of ['#ffffff', '#00a884', '#ef4444', '#facc15', '#3b82f6', '#000000']) {
+    for (const col of ['#ffffff', '#3b82f6', '#ef4444', '#facc15', '#3b82f6', '#000000']) {
       const sw = el('button', 'sw' + (col === edColor ? ' on' : ''));
       sw.type = 'button'; sw.style.background = col;
       sw.addEventListener('click', () => { edColor = col; setEditTool('draw'); });
@@ -1632,7 +1632,7 @@ function commitPhotoEdit() {
 
 /* ── Status Composer Modal (Personal Status & Add Channel Status) ───────── */
 const SC_COLORS = [
-  '#128C7E', '#075E54', '#C92A4A', '#3B5BDB',
+  '#2563eb', '#075E54', '#C92A4A', '#3B5BDB',
   '#7048E8', '#D97706', '#26353D', '#E64980',
 ];
 const SC_FONTS = ['Sans', 'Serif', 'Bold', 'Mono', 'Script'];

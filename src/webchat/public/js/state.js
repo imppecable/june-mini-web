@@ -116,7 +116,7 @@ export function setTheme(theme) {
   document.documentElement.setAttribute('data-theme', next);
   try { localStorage.setItem('june_web_theme', next); } catch (_) {}
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.content = next === 'light' ? '#f0f2f5' : '#111b21';
+  if (meta) meta.content = next === 'light' ? '#f0f2f5' : '#050505';
 }
 
 export function isTouchDevice() {

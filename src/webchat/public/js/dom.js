@@ -84,7 +84,7 @@ export function fmtBytes(bytes) {
 
 // Deterministic muted avatar palette (like WhatsApp contact colors)
 const AVATAR_COLORS = [
-  '#00a884', '#1d9bf0', '#8b5cf6', '#e05a7a',
+  '#3b82f6', '#1d9bf0', '#8b5cf6', '#e05a7a',
   '#d97706', '#0d9488', '#4f46e5', '#db2777',
   '#059669', '#2563eb', '#9333ea', '#ca8a04',
 ];

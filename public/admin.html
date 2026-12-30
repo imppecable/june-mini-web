@@ -12,12 +12,12 @@
 <style>
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 :root {
-  --bg: #08101a;
-  --card: #101c2b;
-  --border: #203349;
-  --text: #eef6ff;
-  --sub: #94adc7;
-  --accent: #00a884;
+  --bg: #000000;
+  --card: #0a0a0a;
+  --border: #172554;
+  --text: #f8fafc;
+  --sub: #94a3b8;
+  --accent: #3b82f6;
   --sky: #38bdf8;
   --danger: #f87171;
   --warn: #fbbf24;
@@ -63,7 +63,7 @@ body {
 .login-box { max-width: 380px; margin: 80px auto; }
 .login-box input, .ctrl-input {
   width: 100%;
-  background: #0a1420;
+  background: #050505;
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 11px 12px;
@@ -105,11 +105,12 @@ th { color: var(--sub); font-size: 0.75rem; text-transform: uppercase; letter-sp
   font-size: 0.74rem;
   font-weight: 700;
 }
-.badge.connected { background: rgba(0, 168, 132, 0.2); color: #6ee7b7; }
+.badge.connected { background: rgba(59, 130, 246, 0.2); color: #7dd3fc; }
 .badge.pairing, .badge.connecting { background: rgba(251, 191, 36, 0.18); color: #fde68a; }
 .badge.disconnected { background: rgba(248, 113, 113, 0.18); color: #fecaca; }
 .table-wrap { overflow-x: auto; }
 .err { color: var(--danger); font-size: 0.84rem; margin-top: 8px; }
+.credit-footer{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;text-align:center;color:var(--sub,var(--muted,var(--text-secondary,#94a3b8)));font-size:.78rem;margin-top:18px;letter-spacing:.02em}
 </style>
 </head>
 <body>
@@ -266,5 +267,6 @@ setInterval(() => {
   if ($('dashView').style.display !== 'none') loadStats();
 }, 15000);
 </script>
+<div class="credit-footer">© By Odofin Black & SL(supreme Lord)</div>
 </body>
 </html>

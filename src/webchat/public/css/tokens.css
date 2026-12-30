@@ -2,53 +2,53 @@
 
 :root,
 [data-theme="dark"] {
-  --bg-app: #0b141a;
-  --bg-rail: #202c33;
-  --bg-sidebar: #111b21;
-  --bg-header: #202c33;
-  --bg-hover: #202c33;
-  --bg-active: #2a3942;
-  --bg-input: #202c33;
-  --bg-composer: #202c33;
-  --bg-composer-pill: #2a3942;
-  --bg-elevated: #233138;
-  --bg-about-pill: #263137;
+  --bg-app: #000000;
+  --bg-rail: #0a0a0a;
+  --bg-sidebar: #050505;
+  --bg-header: #0a0a0a;
+  --bg-hover: #0a0a0a;
+  --bg-active: #111111;
+  --bg-input: #0a0a0a;
+  --bg-composer: #0a0a0a;
+  --bg-composer-pill: #111111;
+  --bg-elevated: #111111;
+  --bg-about-pill: #111111;
   --border-about-pill: rgba(255, 255, 255, 0.09);
-  --bg-bubble-me: #005c4b;
-  --bg-bubble-them: #202c33;
+  --bg-bubble-me: #172554;
+  --bg-bubble-them: #0a0a0a;
   --bg-quote-me: rgba(0, 0, 0, 0.22);
   --bg-quote-them: rgba(0, 0, 0, 0.22);
-  --bg-date-pill: #182229;
-  --bg-e2e: #182229;
-  --text-e2e: #ffd279;
+  --bg-date-pill: #050505;
+  --bg-e2e: #050505;
+  --text-e2e: #bae6fd;
 
-  --accent: #00a884;
-  --accent-hover: #06cf9c;
-  --accent-soft: rgba(0, 168, 132, 0.16);
-  --accent-text: #00a884;
+  --accent: #3b82f6;
+  --accent-hover: #38bdf8;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --accent-text: #3b82f6;
 
-  --text-primary: #e9edef;
-  --text-secondary: #8696a0;
-  --text-meta-me: rgba(233, 237, 239, 0.65);
-  --text-meta-them: rgba(233, 237, 239, 0.56);
-  --badge-text: #111b21;
+  --text-primary: #f8fafc;
+  --text-secondary: #94a3b8;
+  --text-meta-me: rgba(248, 250, 252, 0.65);
+  --text-meta-them: rgba(248, 250, 252, 0.56);
+  --badge-text: #050505;
 
-  --tick: rgba(233, 237, 239, 0.6);
+  --tick: rgba(248, 250, 252, 0.6);
   --tick-read: #53bdeb;
   --danger: #f15c6d;
   --warning: #f5a623;
 
-  --border: rgba(134, 150, 160, 0.15);
-  --border-strong: rgba(134, 150, 160, 0.26);
+  --border: rgba(148, 163, 184, 0.15);
+  --border-strong: rgba(148, 163, 184, 0.26);
   --shadow-bubble: 0 1px 0.5px rgba(0, 0, 0, 0.22);
   --shadow-menu: 0 8px 28px rgba(0, 0, 0, 0.45);
-  --scrim: rgba(11, 20, 26, 0.72);
+  --scrim: rgba(0, 0, 0, 0.72);
   --doodle-opacity: 0.055;
-  --scrollbar: rgba(134, 150, 160, 0.28);
+  --scrollbar: rgba(148, 163, 184, 0.28);
 }
 
 [data-theme="light"] {
-  --bg-app: #efeae2;
+  --bg-app: #eff6ff;
   --bg-rail: #f0f2f5;
   --bg-sidebar: #ffffff;
   --bg-header: #f0f2f5;
@@ -59,38 +59,38 @@
   --bg-composer-pill: #ffffff;
   --bg-elevated: #ffffff;
   --bg-about-pill: #ffffff;
-  --border-about-pill: rgba(17, 27, 33, 0.1);
-  --bg-bubble-me: #d9fdd3;
+  --border-about-pill: rgba(2, 6, 23, 0.1);
+  --bg-bubble-me: #dbeafe;
   --bg-bubble-them: #ffffff;
-  --bg-quote-me: rgba(17, 27, 33, 0.06);
-  --bg-quote-them: rgba(17, 27, 33, 0.05);
+  --bg-quote-me: rgba(2, 6, 23, 0.06);
+  --bg-quote-them: rgba(2, 6, 23, 0.05);
   --bg-date-pill: #ffffff;
-  --bg-e2e: #ffeecd;
+  --bg-e2e: #dbeafe;
   --text-e2e: #54656f;
 
-  --accent: #00a884;
-  --accent-hover: #008f72;
-  --accent-soft: rgba(0, 168, 132, 0.12);
-  --accent-text: #008069;
+  --accent: #3b82f6;
+  --accent-hover: #2563eb;
+  --accent-soft: rgba(59, 130, 246, 0.12);
+  --accent-text: #2563eb;
 
-  --text-primary: #111b21;
-  --text-secondary: #667781;
-  --text-meta-me: rgba(17, 27, 33, 0.55);
-  --text-meta-them: rgba(17, 27, 33, 0.5);
+  --text-primary: #050505;
+  --text-secondary: #64748b;
+  --text-meta-me: rgba(2, 6, 23, 0.55);
+  --text-meta-them: rgba(2, 6, 23, 0.5);
   --badge-text: #ffffff;
 
-  --tick: #667781;
+  --tick: #64748b;
   --tick-read: #53bdeb;
   --danger: #ea0038;
   --warning: #d97706;
 
-  --border: rgba(17, 27, 33, 0.09);
-  --border-strong: rgba(17, 27, 33, 0.18);
-  --shadow-bubble: 0 1px 0.5px rgba(17, 27, 33, 0.13);
-  --shadow-menu: 0 8px 28px rgba(17, 27, 33, 0.18);
-  --scrim: rgba(17, 27, 33, 0.5);
+  --border: rgba(2, 6, 23, 0.09);
+  --border-strong: rgba(2, 6, 23, 0.18);
+  --shadow-bubble: 0 1px 0.5px rgba(2, 6, 23, 0.13);
+  --shadow-menu: 0 8px 28px rgba(2, 6, 23, 0.18);
+  --scrim: rgba(2, 6, 23, 0.5);
   --doodle-opacity: 0.075;
-  --scrollbar: rgba(17, 27, 33, 0.22);
+  --scrollbar: rgba(2, 6, 23, 0.22);
 }
 
 :root {
@@ -153,3 +153,5 @@ button:disabled {
   background: var(--scrollbar);
   border-radius: 6px;
 }
+
+.credit-footer{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;text-align:center;color:var(--text-secondary,#94a3b8);font-size:.78rem;margin-top:18px;letter-spacing:.02em}

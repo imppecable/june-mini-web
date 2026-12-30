@@ -2,7 +2,7 @@
   <defs>
     <linearGradient id="bg" x1="8%" y1="4%" x2="92%" y2="96%">
       <stop offset="0%" stop-color="#00e699"/>
-      <stop offset="52%" stop-color="#00a884"/>
+      <stop offset="52%" stop-color="#3b82f6"/>
       <stop offset="100%" stop-color="#00735b"/>
     </linearGradient>
     <linearGradient id="shine" x1="0%" y1="0%" x2="0%" y2="100%">

@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
-<meta name="theme-color" content="#111b21">
+<meta name="theme-color" content="#050505">
 <title>June Chat · Web</title>
 <link rel="icon" type="image/svg+xml" href="/webchat-assets/favicon.svg?v=2">
 <link rel="icon" type="image/png" sizes="32x32" href="/webchat-assets/favicon-32x32.png?v=2">
@@ -17,7 +17,7 @@
     if (t === 'light' || t === 'dark') {
       document.documentElement.setAttribute('data-theme', t);
       const m = document.querySelector('meta[name="theme-color"]');
-      if (m) m.content = t === 'light' ? '#f0f2f5' : '#111b21';
+      if (m) m.content = t === 'light' ? '#f0f2f5' : '#050505';
     }
   } catch (_) {}
 </script>
@@ -480,7 +480,7 @@
         </button>
       </div>
     </section>
-  </main>
+</main>
 
   <!-- Right-hand Contact Info / Group Info Drawer -->
   <aside id="chat-info-drawer" class="chat-info-drawer" hidden aria-label="Chat information">
@@ -1204,6 +1204,7 @@
 </aside>
 
 <!-- Toast notification -->
+<div class="credit-footer" style="position:fixed;left:50%;transform:translateX(-50%);bottom:calc(var(--mobile-nav-h,58px) + var(--safe-bottom,0px) + 4px);z-index:5;pointer-events:none;margin:0;font-size:.68rem;opacity:.75;text-shadow:0 1px 4px rgba(0,0,0,.8)">© By Odofin Black & SL(supreme Lord)</div>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
 <script type="module" src="/webchat-assets/js/app.js"></script>

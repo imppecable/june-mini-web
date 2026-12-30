@@ -374,7 +374,7 @@
   max-width: min(225px, 64vw);
   padding: 7px 20px;
   border-radius: 999px;
-  background: var(--bg-about-pill, #263137);
+  background: var(--bg-about-pill, #111111);
   border: 1px solid var(--border-about-pill, rgba(255, 255, 255, 0.09));
   color: var(--text-primary);
   font-size: 13px;
@@ -407,7 +407,7 @@
   width: 20px;
   height: 10px;
   border-radius: 50% 50% 0 0 / 100% 100% 0 0;
-  background: var(--bg-about-pill, #263137);
+  background: var(--bg-about-pill, #111111);
   border: 1px solid var(--border-about-pill, rgba(255, 255, 255, 0.09));
   border-bottom: 0;
   pointer-events: none;
@@ -422,7 +422,7 @@
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--bg-about-pill, #263137);
+  background: var(--bg-about-pill, #111111);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
   pointer-events: none;
 }

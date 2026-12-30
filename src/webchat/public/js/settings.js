@@ -73,8 +73,8 @@ const DISAPPEARING_OPTS = [
 ];
 
 const WALLPAPER_OPTS = [
-  { id: 'default', label: 'Default', swatch: '#0b141a' },
-  { id: 'solid', label: 'Solid', swatch: '#111b21' },
+  { id: 'default', label: 'Default', swatch: '#000000' },
+  { id: 'solid', label: 'Solid', swatch: '#050505' },
   { id: 'ocean', label: 'Deep Ocean', swatch: '#0b1e2d' },
   { id: 'emerald', label: 'Emerald', swatch: '#0a221c' },
   { id: 'plum', label: 'Midnight', swatch: '#1b1226' },
