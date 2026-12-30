@@ -6,7 +6,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { unwrapMessage, messageText, digits } = require('./webchat/webChatText');
 const { handleAppStateCommand } = require('./miniBotAppState');
-const { resolvePlayAudio, resolveJunexMedia, resolveLyrics, safePlayTitle, fetchProfilePicture } = require('./miniBotMedia');
+const { resolvePlayAudio, resolveJunexMedia, resolveVideo, resolveLyrics, safePlayTitle, fetchProfilePicture } = require('./miniBotMedia');
 const { readAbout, writeAbout, parseDuration, humanDuration, MAX_LEN: ABOUT_MAX_LEN, DEFAULT_DURATION_SEC } = require('./miniBotAbout');
 
 const MENU_BANNER_PATH = path.join(__dirname, 'assets', 'menu-banner.jpg');
@@ -158,7 +158,7 @@ const COMMAND_CATALOG = [
         usage: '{p}vv (reply to view-once)',
         desc: 'Reveal a view-once photo, video or audio',
     },
-    { name: 'video', aliases: ['ytmp4', 'ytv', 'mp4'], category: 'media', usage: '{p}video <YouTube URL>', desc: 'Download YouTube video (Junex)' },
+    { name: 'video', aliases: ['ytmp4', 'ytv', 'mp4'], category: 'media', usage: '{p}video <link or video name>', desc: 'Download video by link or search query (Junex)' },
     { name: 'tiktok', aliases: ['tt', 'ttdl'], category: 'media', usage: '{p}tiktok <link>', desc: 'Download TikTok video (Junex)' },
     { name: 'tiktokaudio', aliases: ['ttaudio', 'ttmp3'], category: 'media', usage: '{p}tiktokaudio <link>', desc: 'Download TikTok audio (Junex)' },
     { name: 'instagram', aliases: ['ig', 'igdl'], category: 'media', usage: '{p}instagram <link>', desc: 'Download Instagram media 360p (Junex)' },
@@ -463,6 +463,46 @@ const COMMAND_CATALOG = [
         desc: 'Demote an admin to regular member',
         groupOnly: true,
     },
+    { name: 'grouplink', aliases: ['invite', 'gclink', 'linkgroup'], category: 'group', usage: '{p}grouplink', desc: 'Get group invite link', groupOnly: true },
+    { name: 'setgroupname', aliases: ['setsubject', 'groupname'], category: 'group', usage: '{p}setgroupname <name>', desc: 'Change group name (admin)', groupOnly: true },
+    { name: 'setgroupdesc', aliases: ['setdesc', 'groupdesc'], category: 'group', usage: '{p}setgroupdesc <text>', desc: 'Change group description (admin)', groupOnly: true },
+    { name: 'groupopen', aliases: ['open', 'opengroup'], category: 'group', usage: '{p}groupopen', desc: 'Open group, everyone can send (admin)', groupOnly: true },
+    { name: 'groupclose', aliases: ['close', 'closegroup'], category: 'group', usage: '{p}groupclose', desc: 'Close group, admins only send (admin)', groupOnly: true },
+
+    // TOOLS-CMD (simple, JuneX Ultra style, light/local)
+    { name: 'repo', aliases: ['repository', 'source'], category: 'tools', usage: '{p}repo', desc: 'Bot repo & official links' },
+    { name: 'ownerinfo', aliases: ['owner', 'creator'], category: 'tools', usage: '{p}ownerinfo', desc: 'Show bot owner info' },
+    { name: 'time', aliases: ['clock'], category: 'tools', usage: '{p}time', desc: 'Current time (Africa/Nairobi)' },
+    { name: 'date', aliases: ['today'], category: 'tools', usage: '{p}date', desc: 'Current date (Africa/Nairobi)' },
+    { name: 'myid', aliases: ['jid', 'myjid'], category: 'tools', usage: '{p}myid', desc: 'Show your number & chat ID' },
+    { name: 'botinfo', aliases: ['info', 'aboutbot'], category: 'tools', usage: '{p}botinfo', desc: 'Bot name, version, commands & platform' },
+    { name: 'memory', aliases: ['ram', 'mem'], category: 'tools', usage: '{p}memory', desc: 'Show memory usage' },
+    { name: 'version', aliases: ['ver', 'botversion'], category: 'tools', usage: '{p}version', desc: 'Show bot version' },
+    { name: 'calc', aliases: ['calculate', 'math'], category: 'tools', usage: '{p}calc 12*8+5', desc: 'Simple calculator' },
+    { name: 'reverse', aliases: ['rev'], category: 'tools', usage: '{p}reverse <text>', desc: 'Reverse text' },
+    { name: 'uppercase', aliases: ['upper', 'caps'], category: 'tools', usage: '{p}uppercase <text>', desc: 'Text to UPPERCASE' },
+    { name: 'lowercase', aliases: ['lower'], category: 'tools', usage: '{p}lowercase <text>', desc: 'Text to lowercase' },
+    { name: 'repeat', aliases: ['say', 'echo'], category: 'tools', usage: '{p}repeat <text>', desc: 'Bot repeats your text' },
+    { name: 'wordcount', aliases: ['count', 'words'], category: 'tools', usage: '{p}wordcount <text>', desc: 'Count words & characters' },
+    { name: 'genpass', aliases: ['password', 'genpassword'], category: 'tools', usage: '{p}genpass [length]', desc: 'Generate a strong password' },
+    { name: 'qrcode', aliases: ['qr', 'makeqr'], category: 'tools', usage: '{p}qrcode <text or link>', desc: 'Make a QR code image' },
+    { name: 'encode', aliases: ['base64', 'b64'], category: 'tools', usage: '{p}encode <text>', desc: 'Encode text to base64' },
+    { name: 'decode', aliases: ['unbase64', 'db64'], category: 'tools', usage: '{p}decode <base64>', desc: 'Decode base64 text' },
+
+    // FUN-CMD (simple, JuneX Ultra style, light/local)
+    { name: 'coinflip', aliases: ['flip', 'coin'], category: 'fun', usage: '{p}coinflip', desc: 'Flip a coin' },
+    { name: 'dice', aliases: ['roll', 'rolldice'], category: 'fun', usage: '{p}dice', desc: 'Roll a dice' },
+    { name: 'random', aliases: ['rand', 'randomnumber'], category: 'fun', usage: '{p}random [max]', desc: 'Random number' },
+    { name: 'choose', aliases: ['pick', 'choice'], category: 'fun', usage: '{p}choose a, b, c', desc: 'Bot chooses one option' },
+    { name: 'eightball', aliases: ['8ball', 'magicball'], category: 'fun', usage: '{p}eightball <question>', desc: 'Magic 8-ball answer' },
+    { name: 'joke', aliases: ['jokes', 'funny'], category: 'fun', usage: '{p}joke', desc: 'Random joke' },
+    { name: 'quote', aliases: ['quotes', 'motivation'], category: 'fun', usage: '{p}quote', desc: 'Random motivational quote' },
+    { name: 'fact', aliases: ['facts', 'didyouknow'], category: 'fun', usage: '{p}fact', desc: 'Random interesting fact' },
+    { name: 'advice', aliases: ['advise', 'tip'], category: 'fun', usage: '{p}advice', desc: 'Random advice' },
+    { name: 'truth', aliases: ['truths'], category: 'fun', usage: '{p}truth', desc: 'Truth question' },
+    { name: 'dare', aliases: ['dares'], category: 'fun', usage: '{p}dare', desc: 'Dare challenge' },
+    { name: 'ship', aliases: ['love', 'shipcheck'], category: 'fun', usage: '{p}ship name1 name2', desc: 'Love/ship percentage' },
+    { name: 'rate', aliases: ['rating', 'howmuch'], category: 'fun', usage: '{p}rate <thing>', desc: 'Rate something 0-100%' },
 ];
 
 const CATEGORY_ORDER = [
@@ -472,6 +512,8 @@ const CATEGORY_ORDER = [
     { key: 'owner', menuLabel: 'OWNER-CMD', title: 'Owner' },
     { key: 'appstate', menuLabel: 'APP-STATE-CMD', title: 'App-State' },
     { key: 'group', menuLabel: 'GROUP-CMD', title: 'Group' },
+    { key: 'tools', menuLabel: 'TOOLS-CMD', title: 'Tools' },
+    { key: 'fun', menuLabel: 'FUN-CMD', title: 'Fun' },
 ];
 
 const COMMAND_ALIAS_MAP = new Map();
@@ -1505,9 +1547,9 @@ function createMiniBot({
             // ── .web ─────────────────────────────────────────────────────────
             if (cmd === 'web') {
                 const base = config.publicUrl || config.coordinatorUrl || '';
-                const url = base ? `${base}/login` : 'Open your June Web URL and log in with your number & password.';
+                const url = 'https://minibot.junex.space/login';
                 await reply(
-                    `🌐 *June Web Dashboard*\n\n` +
+                    `🌐 *June Mini Dashboard*\n\n` +
                     `${url}\n\n` +
                     `• *Number:* ${phone}\n` +
                     `• *Password:* the password you chose while pairing`
@@ -1649,10 +1691,75 @@ function createMiniBot({
             }
 
 
+            // ── Simple Tools + Fun (JuneX Ultra style, light/local) ─────────
+            if (['repo','ownerinfo','time','date','myid','botinfo','memory','version','calc','reverse','uppercase','lowercase','repeat','wordcount','genpass','qrcode','encode','decode','coinflip','dice','random','choose','eightball','joke','quote','fact','advice','truth','dare','ship','rate'].includes(cmd)) {
+                const input = String(rawArg || '').trim();
+                const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+                const rawReply = (text) => sock.sendMessage(jid, { text }, { quoted: msg });
+                const needText = async () => { if (!input) { await reply(`❌ Usage: ${prefix}${cmd} <text>`); return true; } return false; };
+                if (cmd === 'repo') { await reply(`🤖 *${settings.botName}*\n🌐 https://minibot.junex.space\n📡 APIs: https://apisite.junex.space\n👑 By Supreme | JuneX`); return; }
+                if (cmd === 'ownerinfo') { await reply(`👑 *Owner:* @${phone}\n🤖 *Bot:* ${settings.botName}\n🌐 https://minibot.junex.space`, { mentions: [`${phone}@s.whatsapp.net`] }); return; }
+                if (cmd === 'time') { await reply(`🕐 ${new Date().toLocaleTimeString('en-GB', { timeZone: 'Africa/Nairobi' })} (Africa/Nairobi)`); return; }
+                if (cmd === 'date') { await reply(`📅 ${new Date().toLocaleDateString('en-GB', { timeZone: 'Africa/Nairobi', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}`); return; }
+                if (cmd === 'myid') { await reply(`🆔 *You:* @${digits(sender)}\n💬 *Chat:* ${jid}`, { mentions: [sender] }); return; }
+                if (cmd === 'botinfo') { await reply(`🤖 *${settings.botName}*\n┃ Version: v${process.env.BOT_VERSION || '1.0.0'}\n┃ Commands: ${COMMAND_CATALOG.length}\n┃ Prefix: [ ${prefix || 'none'} ]\n┃ Mode: ${settings.mode}\n┃ Platform: ${detectPlatform()}\n🌐 https://minibot.junex.space`); return; }
+                if (cmd === 'memory') { const m = process.memoryUsage(); await reply(`💾 *Memory:* ${(m.rss/1048576).toFixed(1)} MB RSS · ${(m.heapUsed/1048576).toFixed(1)}/${(m.heapTotal/1048576).toFixed(1)} MB heap`); return; }
+                if (cmd === 'version') { await reply(`🤖 ${settings.botName} v${process.env.BOT_VERSION || '1.0.0'} · ${COMMAND_CATALOG.length} commands`); return; }
+                if (cmd === 'calc') {
+                    if (await needText()) return;
+                    const expr = input.replace(/\^/g, '**');
+                    if (!/^[0-9+\-*/().%\s*]+$/.test(expr) || expr.length > 100) { await reply('❌ Numbers and + - * / ( ) % only.'); return; }
+                    try { const v = Function(`"use strict"; return (${expr})`)(); if (!Number.isFinite(v)) throw 0; await reply(`🧮 ${input} = *${Math.round(v * 1e10) / 1e10}*`); }
+                    catch (_) { await reply('❌ Invalid calculation.'); }
+                    return;
+                }
+                if (cmd === 'reverse') { if (await needText()) return; await rawReply([...input].reverse().join('')); return; }
+                if (cmd === 'uppercase') { if (await needText()) return; await rawReply(input.toUpperCase()); return; }
+                if (cmd === 'lowercase') { if (await needText()) return; await rawReply(input.toLowerCase()); return; }
+                if (cmd === 'repeat') { if (await needText()) return; await rawReply(input.slice(0, 1000)); return; }
+                if (cmd === 'wordcount') { if (await needText()) return; await reply(`📝 Words: *${input.split(/\s+/).filter(Boolean).length}* · Characters: *${input.length}*`); return; }
+                if (cmd === 'genpass') {
+                    const len = Math.min(64, Math.max(8, parseInt(input, 10) || 16));
+                    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%';
+                    const { randomInt } = require('crypto');
+                    let pw = ''; for (let i = 0; i < len; i++) pw += chars[randomInt(chars.length)];
+                    await reply(`🔐 *Generated password (${len}):*\n\`\`\`${pw}\`\`\``); return;
+                }
+                if (cmd === 'qrcode') {
+                    if (await needText()) return;
+                    await sock.sendMessage(jid, { image: { url: `https://api.qrserver.com/v1/create-qr-code/?size=512x512&data=${encodeURIComponent(input.slice(0, 500))}` }, caption: toSerifBoldItalic('📷 QR Code') }, { quoted: msg });
+                    return;
+                }
+                if (cmd === 'encode') { if (await needText()) return; await rawReply(Buffer.from(input, 'utf8').toString('base64')); return; }
+                if (cmd === 'decode') { if (await needText()) return; try { await rawReply(Buffer.from(input, 'base64').toString('utf8') || '❌ Invalid base64.'); } catch (_) { await reply('❌ Invalid base64.'); } return; }
+                if (cmd === 'coinflip') { await reply(`🪙 *${Math.random() < 0.5 ? 'Heads' : 'Tails'}*`); return; }
+                if (cmd === 'dice') { await reply(`🎲 You rolled *${1 + Math.floor(Math.random() * 6)}*`); return; }
+                if (cmd === 'random') { const max = Math.min(1000000, Math.max(2, parseInt(input, 10) || 100)); await reply(`🎲 Random 1-${max}: *${1 + Math.floor(Math.random() * max)}*`); return; }
+                if (cmd === 'choose') {
+                    const opts = input.split(/[,|]/).map((x) => x.trim()).filter(Boolean);
+                    if (opts.length < 2) { await reply(`❌ Usage: ${prefix}choose pizza, burger, chips`); return; }
+                    await reply(`🤔 I choose: *${pick(opts)}*`); return;
+                }
+                if (cmd === 'eightball') { if (await needText()) return; await reply(`🎱 ${pick(['Yes bro ✅','No bro ❌','Maybe 🤔','Ask again later ⏳','Definitely 🔥','Unlikely 😅','Signs point to yes ✨','Don\'t count on it 🚫'])}`); return; }
+                if (cmd === 'joke') { await reply(`😂 ${pick(['Why did the phone go to the doctor? It had a virus!','I told my Wi-Fi we needed space. Now it keeps disconnecting.','Why do programmers prefer dark mode? Because light attracts bugs.','My battery and I have one thing in common: we both die at 1%.','Why did the bot cross the road? To reply faster.'])}`); return; }
+                if (cmd === 'quote') { await reply(`✨ ${pick(['Small steps every day beat big plans someday.','Discipline is choosing what you want most over what you want now.','Your only limit is the story you keep telling yourself.','Work in silence, let success make the noise.','Consistency turns average into excellence.'])}`); return; }
+                if (cmd === 'fact') { await reply(`🤔 ${pick(['Honey never spoils; 3000-year-old honey is still edible.','Octopuses have three hearts.','Bananas are berries, but strawberries are not.','There are more possible chess games than atoms in the observable universe.','Sea otters hold hands while sleeping so they don\'t drift apart.'])}`); return; }
+                if (cmd === 'advice') { await reply(`💡 ${pick(['Drink water and take a short walk bro.','Back up your important files today.','Sleep on big decisions, answer tomorrow.','Learn one small thing daily, it compounds.','Protect your peace, not every message needs a reply.'])}`); return; }
+                if (cmd === 'truth') { await reply(`🤫 *Truth:* ${pick(['What is your biggest fear?','Who was your first crush?','What is the most embarrassing thing you have done?','What secret have you never told anyone here?','Who do you text the most?'])}`); return; }
+                if (cmd === 'dare') { await reply(`🔥 *Dare:* ${pick(['Send a voice note singing your favourite song.','Change your profile picture for 1 hour.','Text your crush hi right now.','Do 20 push-ups and send proof.','Speak in an accent for the next 5 messages.'])}`); return; }
+                if (cmd === 'ship' || cmd === 'rate') {
+                    if (await needText()) return;
+                    let h = 0; for (const ch of input.toLowerCase()) h = (h * 31 + ch.charCodeAt(0)) % 101;
+                    await reply(cmd === 'ship' ? `❤️ *${input}* ship: *${h}%* ${h >= 80 ? '🔥' : h >= 50 ? '✨' : '😅'}` : `⭐ *${input}* rating: *${h}%*`);
+                    return;
+                }
+                return;
+            }
+
             // ── Light Junex media: video/tiktok/ig/fb/twitter/lyrics ───────
             if (['video','tiktok','tiktokaudio','instagram','facebook','twitter','lyrics'].includes(cmd)) {
                 const input = String(rawArg || '').trim();
-                if (!input) { await reply(`❌ Usage: ${prefix}${cmd} ${cmd === 'lyrics' ? '<song title>' : '<link>'}`); return; }
+                if (!input) { await reply(`❌ Usage: ${prefix}${cmd} ${cmd === 'lyrics' ? '<song title>' : cmd === 'video' ? '<link or video name>' : '<link>'}`); return; }
                 react('⏳');
                 try {
                     if (cmd === 'lyrics') {
@@ -1660,9 +1767,9 @@ function createMiniBot({
                         await reply(`🎵 *${r.title}*${r.artist ? ` — ${r.artist}` : ''}\n\n${r.lyrics}`);
                         return;
                     }
-                    if (!/^https?:\/\//i.test(input)) { await reply('❌ Send a valid link.'); return; }
-                    const kind = cmd === 'video' ? 'video' : cmd;
-                    const r = await resolveJunexMedia(kind, input, { fetchImpl });
+                    if (cmd !== 'video' && !/^https?:\/\//i.test(input)) { await reply('❌ Send a valid link.'); return; }
+                    const kind = cmd === 'tiktokaudio' ? 'tiktokAudio' : cmd;
+                    const r = cmd === 'video' ? await resolveVideo(input, { fetchImpl }) : await resolveJunexMedia(kind, input, { fetchImpl });
                     const cap = toSerifBoldItalic((r.caption || r.title || settings.botName).slice(0, 900));
                     for (let i = 0; i < r.media.length; i++) {
                         const m = r.media[i];
@@ -2374,7 +2481,7 @@ function createMiniBot({
             if (handledAppState) return;
 
             // ── Group commands (June-X Ultra exact styles) ───────────────────
-            if (['groupinfo', 'tagall', 'hidetag', 'antilink', 'kick', 'promote', 'demote'].includes(cmd)) {
+            if (['groupinfo', 'tagall', 'hidetag', 'antilink', 'kick', 'promote', 'demote', 'grouplink', 'setgroupname', 'setgroupdesc', 'groupopen', 'groupclose'].includes(cmd)) {
                 if (!isGroup) { await reply('❌ This command only works in groups.'); return; }
                 const meta = await sock.groupMetadata(jid);
                 const participants = meta?.participants || [];
@@ -2403,7 +2510,26 @@ function createMiniBot({
                     return;
                 }
 
+                if (cmd === 'grouplink') {
+                    const code = await sock.groupInviteCode(jid);
+                    await reply(`🔗 *${meta.subject || 'Group'} invite link*\nhttps://chat.whatsapp.com/${code}`);
+                    return;
+                }
                 if (!senderIsAdmin) { await reply('❌ Admins or owner only.'); return; }
+                if (cmd === 'setgroupname') {
+                    if (!rawArg) { await reply(`❌ Usage: ${prefix}setgroupname <name>`); return; }
+                    await sock.groupUpdateSubject(jid, rawArg.slice(0, 100));
+                    await reply('✅ Group name updated.'); return;
+                }
+                if (cmd === 'setgroupdesc') {
+                    if (!rawArg) { await reply(`❌ Usage: ${prefix}setgroupdesc <text>`); return; }
+                    await sock.groupUpdateDescription(jid, rawArg.slice(0, 512));
+                    await reply('✅ Group description updated.'); return;
+                }
+                if (cmd === 'groupopen' || cmd === 'groupclose') {
+                    await sock.groupSettingUpdate(jid, cmd === 'groupopen' ? 'not_announcement' : 'announcement');
+                    await reply(cmd === 'groupopen' ? '🔓 Group opened, everyone can send.' : '🔒 Group closed, admins only can send.'); return;
+                }
 
                 if (cmd === 'antilink') {
                     const opt = (args[0] || '').toLowerCase();

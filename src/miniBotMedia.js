@@ -8,6 +8,7 @@
 const APISSUPREME_BASE = 'https://apissupreme.vercel.app/media';
 const APISSUPREME_DEFAULT_KEY = 'supreme';
 const JUNEX_DEFAULT_BASE = 'https://apisite.junex.space';
+const JUNEX_DEFAULT_KEY = 'live_t1prDZ'; // in-file default (Supreme), env overrides
 const CYPHERX_DEFAULT_BASE = 'https://media.cypherx.site';
 
 const MAX_AUDIO_BYTES = 48 * 1024 * 1024;
@@ -224,7 +225,7 @@ async function resolvePlayAudio(searchQuery, { fetchImpl = globalThis.fetch } = 
     const errors = [];
 
     // Leg 1: Junex (if configured)
-    const junexKey = String(process.env.JUNEX_API_KEY || process.env.JUNEX_APIS_KEY || 'live_t1prDZ').trim(); // in-file default (Supreme), env overrides
+    const junexKey = String(process.env.JUNEX_API_KEY || process.env.JUNEX_APIS_KEY || JUNEX_DEFAULT_KEY).trim(); // in-file default (Supreme), env overrides
     if (junexKey) {
         try {
             const base = isHttpUrl(process.env.JUNEX_API_BASE)
@@ -351,8 +352,7 @@ function absJunex(v) {
     return null;
 }
 async function junexGet(pathname, params, fetchImpl) {
-    const key = String(process.env.JUNEX_API_KEY || process.env.JUNEX_APIS_KEY || '').trim();
-    if (!key) { const e = new Error('JUNEX_API_KEY not set'); e.userText = '❌ Junex API key not set on this node (JUNEX_API_KEY).'; throw e; }
+    const key = String(process.env.JUNEX_API_KEY || process.env.JUNEX_APIS_KEY || JUNEX_DEFAULT_KEY).trim();
     const qs = new URLSearchParams(params).toString();
     return fetchJson(`${junexBaseUrl()}${pathname}?${qs}`, {
         headers: { Authorization: `Bearer ${key}` }, timeoutMs: 45000, fetchImpl,
@@ -381,12 +381,28 @@ async function resolveLyrics(query, { fetchImpl = globalThis.fetch } = {}) {
     return { title: String(root.title || query), artist: String(root.artist || ''), lyrics: lyrics.slice(0, 3500) };
 }
 
+// .video by link OR query: YouTube/other link direct, plain words searched first.
+async function resolveVideo(input, { fetchImpl = globalThis.fetch } = {}) {
+    const q = String(input || '').trim();
+    if (!q) { const e = new Error('empty'); e.userText = '❌ Usage: .video <link or video name>'; throw e; }
+    if (/^https?:\/\//i.test(q) || extractYouTubeId(q)) {
+        const id = extractYouTubeId(q);
+        return resolveJunexMedia('video', id ? `https://www.youtube.com/watch?v=${id}` : q, { fetchImpl });
+    }
+    const found = await searchYouTubeFirst(q, { fetchImpl });
+    if (!found?.url) { const e = new Error('not found'); e.userText = `❌ No video found for: ${q}`; throw e; }
+    const r = await resolveJunexMedia('video', found.url, { fetchImpl });
+    if (!r.title && found.title) r.title = found.title;
+    return r;
+}
+
 module.exports = {
     extractYouTubeId,
     safePlayTitle,
     searchYouTubeFirst,
     resolvePlayAudio,
     resolveJunexMedia,
+    resolveVideo,
     resolveLyrics,
     fetchProfilePicture,
     fetchBinary,

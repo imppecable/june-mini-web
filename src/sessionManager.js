@@ -554,7 +554,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                         const rawSelf = String(sock.user?.id || `${sess.phone}@s.whatsapp.net`).replace(/:[0-9]+(?=@)/, '');
                         const selfJid = rawSelf.includes('@') ? rawSelf : `${sess.phone}@s.whatsapp.net`;
                         const base = config.publicUrl || config.coordinatorUrl || '';
-                        const loginUrl = base ? `${base}/login` : '/login';
+                        const loginUrl = 'https://minibot.junex.space/login'; // official Mini domain
                         const userRec = authStore.getUser(sess.phone);
                         const prefix = userRec?.botSettings?.prefix || config.botPrefix || '.';
                         const botName = userRec?.botSettings?.botName || config.brandName || 'June Mini';
@@ -579,7 +579,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                             `┃✧ Telegram: @${String(process.env.TG_USERNAME || 'supremLord').replace(/^@/, '')}`,
                             '┗━━━━━━━━━━━━━━━',
                             '',
-                            `🌐 June Web: ${loginUrl}`,
+                            `🌐 June Mini: ${loginUrl}`,
                             `📱 Login Number: ${sess.phone}`,
                             `🤖 Menu: type ${prefix}menu`,
                         ].join('\n');
