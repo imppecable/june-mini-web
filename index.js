@@ -233,6 +233,8 @@ function createApp(overrides = {}) {
             activeSessions: sessionManager.activeCount(),
             connectedSessions: sessionManager.connectedCount(),
             maxSessions: config.maxSessions,
+            usedSessions: sessionManager.occupiedCount ? sessionManager.occupiedCount() : sessionManager.activeCount(),
+            freeSlots: Math.max(0, config.maxSessions - (sessionManager.occupiedCount ? sessionManager.occupiedCount() : sessionManager.activeCount())),
             uptimeSec: Math.floor(process.uptime()),
         });
     });

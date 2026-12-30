@@ -264,7 +264,7 @@ async function loadStats() {
   $('dashView').style.display = '';
   const loc = d.local || {};
   $('kConnected').textContent = String(d.totalBots ?? d.totalSessions ?? loc.totalSessions ?? loc.activeSessions ?? 0);
-  $('kCapacity').textContent = `${loc.maxSessions || 0}`;
+  $('kCapacity').textContent = `${d.freeSlots ?? loc.freeSlots ?? Math.max(0,(loc.maxSessions||0)-(loc.usedSessions??loc.totalSessions??0))} free / ${loc.maxSessions || 0}`;
   $('kRam').textContent = `${loc.rssMB || 0} MB`;
   $('kUptime').textContent = `${fmtSec(loc.uptimeSec || 0)} · ${d.onlineNodes}/${d.totalNodes}`;
   $('maintChk').checked = Boolean(loc.maintenance);

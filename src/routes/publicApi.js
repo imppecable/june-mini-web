@@ -106,7 +106,9 @@ function createPublicRouter({ config, authStore, sessionManager, cluster }) {
                 });
             }
 
-            const target = await cluster.pickNodeForPairing();
+            // Existing local bot (even disconnected) already owns its slot:
+            // re-pair locally instead of being told full / sent to another node.
+            const target = existingLocal ? { local: true, ...cluster.localStats() } : await cluster.pickNodeForPairing();
             if (!target) {
                 return res.status(503).json({
                     ok: false,

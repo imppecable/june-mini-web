@@ -65,7 +65,10 @@ function createConfig(overrides = {}) {
         sessionsDir: path.join(dataDir, 'sessions'),
         runtimeFile,
 
-        maxSessions: overrides.maxSessions ?? saved.maxSessions ?? numEnv('MAX_SESSIONS', 100, 1),
+        // Explicit MAX_SESSIONS env wins over a stale saved runtime value
+        // (a once-saved small cap used to ignore the env forever and report
+        // the node full). Admin-saved value applies only when env is unset.
+        maxSessions: (() => { const v = overrides.maxSessions ?? (process.env.MAX_SESSIONS != null && process.env.MAX_SESSIONS !== '' ? numEnv('MAX_SESSIONS', 100, 1) : saved.maxSessions) ?? 100; const n = Math.floor(Number(v)); return Number.isFinite(n) && n >= 1 ? Math.min(2000, n) : 100; })(),
         maintenance: overrides.maintenance ?? Boolean(saved.maintenance),
         pairingTtlMs: (overrides.pairingTtlSec ?? numEnv('PAIRING_TTL_SEC', 120, 20)) * 1000,
 

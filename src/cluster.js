@@ -15,6 +15,7 @@ function createClusterManager({ config, sessionManager, fetchImpl }) {
         const active = sessionManager.activeCount();
         const connected = sessionManager.connectedCount();
         const total = sessionManager.totalCount ? sessionManager.totalCount() : active;
+        const used = sessionManager.occupiedCount ? sessionManager.occupiedCount() : Math.max(total, active);
         return {
             nodeId: config.nodeId,
             url: config.publicUrl || '',
@@ -26,7 +27,8 @@ function createClusterManager({ config, sessionManager, fetchImpl }) {
             totalSessions: total,
             totalBots: total,
             maxSessions: config.maxSessions,
-            freeSlots: Math.max(0, config.maxSessions - active),
+            usedSessions: used,
+            freeSlots: Math.max(0, config.maxSessions - used),
             memMB,
             uptimeSec: Math.floor(process.uptime()),
         };
@@ -48,6 +50,7 @@ function createClusterManager({ config, sessionManager, fetchImpl }) {
             const d = await r.json();
             const active = Number(d.activeSessions) || 0;
             const max = Number(d.maxSessions) || 0;
+            const used = Math.max(Number(d.usedSessions) || 0, Number(d.totalSessions ?? d.totalBots) || 0, active);
             return {
                 nodeId: d.nodeId || baseUrl,
                 url: d.url || baseUrl,
@@ -59,7 +62,8 @@ function createClusterManager({ config, sessionManager, fetchImpl }) {
                 totalSessions: Math.max(active, Number(d.totalSessions ?? d.totalBots) || 0),
                 totalBots: Math.max(active, Number(d.totalSessions ?? d.totalBots) || 0),
                 maxSessions: max,
-                freeSlots: Math.max(0, max - active),
+                usedSessions: used,
+                freeSlots: Math.max(0, max - used),
                 memMB: Number(d.memMB) || 0,
                 uptimeSec: Number(d.uptimeSec) || 0,
             };
@@ -93,9 +97,9 @@ function createClusterManager({ config, sessionManager, fetchImpl }) {
         // Dedupe: same node listed locally + in CLUSTER_NODES counts once.
         const seen = new Set();
         return list.filter((n) => {
-            const key = String(n.nodeId || n.url || '').trim().toLowerCase();
-            if (!key || seen.has(key)) return false;
-            seen.add(key); return true;
+            const keys = [n.nodeId, n.url].map((v) => String(v || '').trim().toLowerCase().replace(/\/+$/, '')).filter(Boolean);
+            if (!keys.length || keys.some((k) => seen.has(k))) return false;
+            keys.forEach((k) => seen.add(k)); return true;
         });
     }
 
@@ -106,6 +110,7 @@ function createClusterManager({ config, sessionManager, fetchImpl }) {
         const totalConnected = aliveNodes.reduce((s, n) => s + n.connectedSessions, 0);
         const totalCapacity = aliveNodes.reduce((s, n) => s + n.maxSessions, 0);
         const totalBots = nodes.reduce((s, n) => s + Math.max(n.activeSessions || 0, Number(n.totalSessions ?? n.totalBots) || 0), 0);
+        const totalUsed = aliveNodes.reduce((s, n) => s + Math.max(Number(n.usedSessions) || 0, Number(n.totalSessions ?? n.totalBots) || 0, n.activeSessions || 0), 0);
         return {
             brandName: config.brandName,
             currentNode: config.nodeId,
@@ -116,7 +121,8 @@ function createClusterManager({ config, sessionManager, fetchImpl }) {
             activeSessions: totalActive,
             connectedSessions: totalConnected,
             totalCapacity,
-            freeSlots: Math.max(0, totalCapacity - totalActive),
+            usedSessions: totalUsed,
+            freeSlots: Math.max(0, totalCapacity - totalUsed),
             onlineNodes: aliveNodes.length,
             totalNodes: nodes.length,
             nodes,

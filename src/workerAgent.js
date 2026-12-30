@@ -47,6 +47,8 @@ function createWorkerAgent({ config, sessionManager, updater, fetchImpl, log = c
             activeSessions: sessionManager.activeCount(),
             connectedSessions: sessionManager.connectedCount(),
             totalSessions: sessionManager.totalCount ? sessionManager.totalCount() : sessionManager.activeCount(),
+            usedSessions: sessionManager.occupiedCount ? sessionManager.occupiedCount() : sessionManager.activeCount(),
+            freeSlots: Math.max(0, (Number(config.maxSessions) || 0) - (sessionManager.occupiedCount ? sessionManager.occupiedCount() : sessionManager.activeCount())),
             maintenance: Boolean(config.maintenance),
             gitCommit: ver?.shortCommit || '',
             gitBranch: ver?.branch || '',

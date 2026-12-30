@@ -257,6 +257,15 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         return count;
     }
 
+    // Slots occupied: every saved bot (connected/connecting/disconnected/
+    // pairing) + QR pairings not yet promoted to a session. Disconnected
+    // bots keep their slot, so capacity is checked against this, not
+    // activeCount (connected-only counting over-admitted, then reported
+    // full once bots reconnected).
+    function occupiedCount() {
+        return sessions.size + qrPairings.size;
+    }
+
     function connectedCount() {
         let count = 0;
         for (const s of sessions.values()) {
@@ -822,8 +831,8 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             return { ok: true, phone, alreadyConnected: true, requireLogin: true, status: 'connected' };
         }
 
-        if (!existing && activeCount() >= config.maxSessions) {
-            const err = new Error(`This node is full (${config.maxSessions}/${config.maxSessions} active sessions).`);
+        if (!existing && occupiedCount() >= config.maxSessions) {
+            const err = new Error(`This node is full (${occupiedCount()}/${config.maxSessions} slots used).`);
             err.status = 503;
             throw err;
         }
@@ -925,8 +934,8 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             err.status = 503;
             throw err;
         }
-        if (activeCount() + qrPairings.size >= config.maxSessions) {
-            const err = new Error(`This node is full (${config.maxSessions}/${config.maxSessions} active sessions).`);
+        if (occupiedCount() >= config.maxSessions) {
+            const err = new Error(`This node is full (${occupiedCount()}/${config.maxSessions} slots used).`);
             err.status = 503;
             throw err;
         }
@@ -1199,6 +1208,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         getOrMountWebChat,
         listSessions,
         activeCount,
+        occupiedCount,
         totalCount,
         connectedCount,
         startPairingCode,
