@@ -1017,6 +1017,8 @@ function createMiniBot({
         const id = String(msg.key.id);
         const isGroup = jid.endsWith('@g.us');
         const sender = msg.key.participant || jid;
+        learnJidPairs(msg.key.participant, msg.key.participantAlt);
+        if (!isGroup) learnJidPairs(jid, msg.key.remoteJidAlt);
         const senderPn = resolvePhoneJid(
             msg.key.participantAlt,
             msg.key.participant,
@@ -1179,8 +1181,9 @@ function createMiniBot({
         if (key.fromMe) return true;
         const selfDigits = getSelfDigits(sock);
         if (!selfDigits) return false;
-        const actor = key.participant || key.remoteJid || '';
-        return digits(actor) === selfDigits;
+        const selfJid = `${selfDigits}@s.whatsapp.net`;
+        return [key.participantAlt, key.participant, key.remoteJidAlt, key.remoteJid]
+            .some((a) => a && sameUser(a, selfJid));
     }
 
     function isKnownContact(senderJid) {
@@ -1199,62 +1202,155 @@ function createMiniBot({
         return settings.autoStatusEmoji || '💙';
     }
 
+    // ── @lid identity resolution (whole bot) ─────────────────────────────
+    // A @lid user-part is NOT a phone number: never print it with a + or as
+    // a phone. Resolve PN from participantAlt/remoteJidAlt, jidMap, group
+    // participant phoneNumber, then Baileys lidMapping. Only when no PN is
+    // known do we fall back to a native @lid mention (WhatsApp renders the
+    // contact name for @<lid> + mentions:[lidJid]).
+    function cleanJid(v) {
+        if (!v || typeof v !== 'string') return '';
+        const clean = v.trim().replace(/:\d+(?=@)/, '');
+        return clean
+            .replace(/@c\.us$/i, '@s.whatsapp.net')
+            .replace(/@hosted$/i, '@s.whatsapp.net')
+            .replace(/@hosted\.lid$/i, '@lid');
+    }
+    const isLidJid = (v) => /@lid$/i.test(cleanJid(v));
+    const isPnJid = (v) => /@s\.whatsapp\.net$/i.test(cleanJid(v));
+
+    function learnJidPairs(...candidates) {
+        const list = candidates.map(cleanJid).filter(Boolean);
+        const lid = list.find(isLidJid);
+        const pn = list.find(isPnJid);
+        if (lid && pn) { try { jidMap?.link?.(lid, pn); } catch (_) {} }
+        return { lid: lid || '', pn: pn || '' };
+    }
+
     function resolvePhoneJid(candidate, ...alts) {
-        const list = [candidate, ...alts].filter(Boolean);
+        const list = [candidate, ...alts].map(cleanJid).filter(Boolean);
+        learnJidPairs(...list);
+        for (const v of list) if (isPnJid(v)) return v;
         for (const v of list) {
-            const clean = String(v).replace(/:\d+(?=@)/, '');
-            if (/@s\.whatsapp\.net$/i.test(clean)) return clean;
-        }
-        for (const v of list) {
+            try {
+                const pn = jidMap?.pnForLid?.(v);
+                if (pn && isPnJid(pn)) return cleanJid(pn);
+            } catch (_) {}
             if (jidMap?.related) {
                 for (const rel of jidMap.related(v) || []) {
-                    const clean = String(rel).replace(/:\d+(?=@)/, '');
-                    if (/@s\.whatsapp\.net$/i.test(clean)) return clean;
+                    const clean = cleanJid(rel);
+                    if (isPnJid(clean)) return clean;
                 }
             }
         }
         return '';
     }
 
-    async function resolveMentionTarget(sock, ...candidates) {
-        const cleaned = candidates
-            .filter(Boolean)
-            .map((v) => String(v).replace(/:\d+(?=@)/, '').trim())
-            .filter((v) => v && !v.endsWith('@g.us') && v !== 'status@broadcast');
+    function sameUser(a, b) {
+        const ca = cleanJid(a);
+        const cb = cleanJid(b);
+        if (!ca || !cb) return false;
+        if (ca === cb) return true;
+        const pa = resolvePhoneJid(ca);
+        const pb = resolvePhoneJid(cb);
+        if (pa && pb) return pa === pb;
+        try {
+            const relA = new Set((jidMap?.related?.(ca) || [ca]).map(cleanJid));
+            return (jidMap?.related?.(cb) || [cb]).some((r) => relA.has(cleanJid(r)));
+        } catch (_) { return false; }
+    }
 
-        // 1. Prefer a real phone JID (@s.whatsapp.net) directly or via jidMap
+    const lidMissCache = new Map(); // lid -> ts of last failed lidMapping lookup
+    async function resolveMentionTarget(sock, ...candidates) {
+        let groupJid = '';
+        let groupMeta = null;
+        const flat = [];
+        for (const c of candidates) {
+            if (!c) continue;
+            if (typeof c === 'object') {
+                if (c.groupJid) groupJid = c.groupJid;
+                if (c.groupMeta) groupMeta = c.groupMeta;
+                if (c.id || c.phoneNumber || c.lid) flat.push(c.phoneNumber, c.id, c.lid);
+                continue;
+            }
+            flat.push(c);
+        }
+        const cleaned = flat.map(cleanJid).filter((v) => v && !v.endsWith('@g.us') && v !== 'status@broadcast');
+        learnJidPairs(...cleaned);
+
+        // 1. Real phone JID directly / via jidMap (participantAlt lands here)
         const directPn = resolvePhoneJid(...cleaned);
-        if (directPn) {
-            return { jid: directPn, tag: digits(directPn) || directPn.split('@')[0] };
+        if (directPn) return { jid: directPn, tag: digits(directPn), isPhone: true };
+
+        const lid = cleaned.find(isLidJid) || '';
+
+        // 2. Group participant record: id=@lid + phoneNumber=@s.whatsapp.net
+        if (lid && (groupMeta || (groupJid && typeof sock?.groupMetadata === 'function'))) {
+            try {
+                const meta = groupMeta || await sock.groupMetadata(groupJid);
+                const parts = meta?.participants || [];
+                try { await jidMap?.enrich?.(parts, sock); } catch (_) {}
+                const part = parts.find((x) => sameUser(x.id, lid) || sameUser(x.lid, lid));
+                const pn = resolvePhoneJid(part?.phoneNumber, part?.id, lid);
+                if (pn) return { jid: pn, tag: digits(pn), isPhone: true };
+            } catch (_) {}
         }
 
-        // 2. Ask Baileys native lidMapping store for LID -> PN
-        const lidGetter = sock?.signalRepository?.lidMapping?.getPNForLID;
-        if (typeof lidGetter === 'function') {
-            for (const c of cleaned) {
-                if (!c.endsWith('@lid')) continue;
+        // 3. Baileys native lidMapping store LID -> PN (misses cached 5 min)
+        if (lid && Date.now() - (lidMissCache.get(lid) || 0) > 5 * 60 * 1000) {
+            try {
+                await jidMap?.enrich?.(lid, sock);
+                const pn = resolvePhoneJid(lid);
+                if (pn) return { jid: pn, tag: digits(pn), isPhone: true };
+            } catch (_) {}
+            const lidGetter = sock?.signalRepository?.lidMapping?.getPNForLID;
+            if (typeof lidGetter === 'function') {
                 try {
-                    const pn = await lidGetter.call(sock.signalRepository.lidMapping, c);
-                    if (pn) {
-                        const norm = String(pn).includes('@')
-                            ? String(pn).replace(/:\d+(?=@)/, '')
-                            : `${digits(pn)}@s.whatsapp.net`;
-                        if (/@s\.whatsapp\.net$/i.test(norm)) {
-                            try { jidMap?.link?.(c, norm); } catch (_) {}
-                            return { jid: norm, tag: digits(norm) || norm.split('@')[0] };
-                        }
+                    const pnRaw = await lidGetter.call(sock.signalRepository.lidMapping, lid);
+                    const pn = pnRaw
+                        ? (String(pnRaw).includes('@') ? cleanJid(pnRaw) : `${digits(pnRaw)}@s.whatsapp.net`)
+                        : '';
+                    if (pn && isPnJid(pn)) {
+                        learnJidPairs(lid, pn);
+                        return { jid: pn, tag: digits(pn), isPhone: true };
                     }
                 } catch (_) {}
             }
+            lidMissCache.set(lid, Date.now());
+            if (lidMissCache.size > 500) lidMissCache.delete(lidMissCache.keys().next().value);
         }
 
-        // 3. Fallback to the exact JID (including @lid) — passing it in `mentions`
-        //    makes WhatsApp render a native clickable `@ContactName` mention!
-        const fallback = cleaned[0] || '';
-        if (fallback) {
-            return { jid: fallback, tag: digits(fallback) || fallback.split('@')[0] };
+        // 4. No PN known: native @lid mention (renders contact name, never a
+        //    fake +phone). Tag must stay the lid user-part for WA to match it.
+        const fallback = lid || cleaned[0] || '';
+        if (fallback) return { jid: fallback, tag: fallback.split('@')[0], isPhone: false };
+        return { jid: '', tag: 'unknown', isPhone: false };
+    }
+
+    // Sender mention for a message: participantAlt (group) / remoteJidAlt
+    // (DM) carry the PN when the primary address is @lid.
+    async function senderMention(sock, msg, sender, jid, isGroup) {
+        return resolveMentionTarget(
+            sock,
+            msg?.key?.participantAlt,
+            !isGroup ? msg?.key?.remoteJidAlt : '',
+            sender,
+            !isGroup ? jid : '',
+            isGroup ? { groupJid: jid } : null
+        );
+    }
+
+    // Resolve a participant list (tagall/groupinfo/hidetag) to mentions.
+    async function participantMentions(sock, participants, groupMeta = null) {
+        try { await jidMap?.enrich?.(participants, sock); } catch (_) {}
+        const out = [];
+        for (let i = 0; i < participants.length; i += 20) {
+            const chunk = participants.slice(i, i + 20);
+            out.push(...await Promise.all(chunk.map((part) =>
+                resolveMentionTarget(sock, part?.phoneNumber, part?.id, part?.lid, groupMeta ? { groupMeta } : null)
+            )));
         }
-        return { jid: '', tag: 'unknown' };
+        return out;
     }
 
     async function formatChatLabel(sock, originChat, targetJid, mention) {
@@ -1511,7 +1607,7 @@ function createMiniBot({
         }).catch(() => {});
     }
 
-    async function revealViewOnceMedia(sock, targetJid, rawMsg, { quoted = null, prefixLabel = '🔓 Revealed view-once media.', ctx = null } = {}) {
+    async function revealViewOnceMedia(sock, targetJid, rawMsg, { quoted = null, prefixLabel = '🔓 Revealed view-once media.', ctx = null, mentions = [] } = {}) {
         // JuneX Ultra reveal fallbacks: try cached original (quoted copy may
         // have URL/directPath stripped), then quoted/raw payloads; per
         // candidate updateMediaMessage reupload request, then
@@ -1582,13 +1678,18 @@ function createMiniBot({
         if (buf.length > CAP) throw new Error('View-once media too large (max 64MB)');
 
         const cap = used.content.caption || '';
-        const styledCap = toSerifBoldItalic(cap || prefixLabel);
+        const styledCap = toSerifBoldItalic(cap ? `${prefixLabel}\n${cap}` : prefixLabel);
         const sendOpts = quoted ? { quoted } : {};
+        const mentionOpts = mentions.length ? { mentions } : {};
+        if ((used.mediaType === 'audio' || used.mediaType === 'sticker') && mentions.length) {
+            // No caption support: send the attribution header first.
+            await sock.sendMessage(targetJid, { text: toSerifBoldItalic(prefixLabel), mentions }, sendOpts).catch(() => {});
+        }
         if (used.mediaType === 'image') {
-            await sock.sendMessage(targetJid, { image: buf, caption: styledCap }, sendOpts);
+            await sock.sendMessage(targetJid, { image: buf, caption: styledCap, ...mentionOpts }, sendOpts);
         } else if (used.mediaType === 'video') {
             await sock.sendMessage(targetJid, {
-                video: buf, caption: styledCap,
+                video: buf, caption: styledCap, ...mentionOpts,
                 mimetype: used.content.mimetype || 'video/mp4',
                 gifPlayback: Boolean(used.content.gifPlayback),
             }, sendOpts);
@@ -1602,7 +1703,7 @@ function createMiniBot({
             await sock.sendMessage(targetJid, { sticker: buf }, sendOpts);
         } else {
             await sock.sendMessage(targetJid, {
-                document: buf, caption: styledCap,
+                document: buf, caption: styledCap, ...mentionOpts,
                 mimetype: used.content.mimetype || 'application/octet-stream',
                 fileName: used.content.fileName || 'viewonce.bin',
             }, sendOpts);
@@ -1661,16 +1762,14 @@ function createMiniBot({
 
                 if (settings.antiCallNotify !== false) {
                     const callMessage = settings.antiCallMessage || defaultMessage;
-                    const callerJid = [call.fromAlt, call.participantAlt, call.participant, call.caller, call.peerJid, call.from]
-                        .find((v) => typeof v === 'string' && v.endsWith('@s.whatsapp.net'))
-                        || call.participant || call.from;
-                    const tag = `@${String(callerJid).split('@')[0].split(':')[0]}`;
+                    const caller = await resolveMentionTarget(sock, call.fromAlt, call.participantAlt, call.participant, call.caller, call.peerJid, call.from);
+                    const tag = `@${caller.tag}`;
                     const taggedMessage = /\{user\}|\{tag\}|@user\b/i.test(callMessage)
                         ? callMessage.replace(/\{user\}|\{tag\}|@user\b/gi, tag)
                         : `${tag} ${callMessage}`;
                     await sock.sendMessage(call.from, {
                         text: toSerifBoldItalic(taggedMessage),
-                        mentions: [callerJid],
+                        mentions: caller.jid ? [caller.jid] : [],
                     }).catch(() => {});
                 }
 
@@ -1740,7 +1839,16 @@ function createMiniBot({
         const sender = msg.key.participant || jid;
         const fromMe = Boolean(msg.key.fromMe);
         const selfDigits = getSelfDigits(sock);
-        const isOwner = fromMe || digits(sender) === selfDigits;
+        learnJidPairs(msg.key.participant, msg.key.participantAlt);
+        if (!isGroup) learnJidPairs(jid, msg.key.remoteJidAlt);
+        const isOwner = fromMe
+            || sameUser(sender, `${selfDigits}@s.whatsapp.net`)
+            || sameUser(msg.key.participantAlt, `${selfDigits}@s.whatsapp.net`);
+        let senderMentionPromise = null;
+        const getSenderMention = () => {
+            if (!senderMentionPromise) senderMentionPromise = senderMention(sock, msg, sender, jid, isGroup);
+            return senderMentionPromise;
+        };
 
         // 2. Auto-read incoming messages
         if (!fromMe && !isNewsletter && settings.autoReadMode !== 'off') {
@@ -1817,13 +1925,14 @@ function createMiniBot({
                     trimSet(autoVvHandledIds, 400);
                 }
                 const targetJid = settings.autoVvMode === 'public' ? jid : getSelfJid(sock);
-                const senderNum = digits(sender) || sender;
+                const mention = settings.autoVvMode === 'public' ? null : await getSenderMention();
                 const label = settings.autoVvMode === 'public'
                     ? '🔓 Auto View-Once revealed.'
-                    : `🔓 Auto View-Once from +${senderNum}`;
+                    : `🔓 Auto View-Once from @${mention.tag}`;
                 await revealViewOnceMedia(sock, targetJid, msg, {
                     quoted: settings.autoVvMode === 'public' ? msg : null,
                     prefixLabel: label,
+                    mentions: mention?.jid ? [mention.jid] : [],
                 }).catch(() => {});
             }
         }
@@ -1833,9 +1942,10 @@ function createMiniBot({
             if (/https?:\/\/chat\.whatsapp\.com\/[A-Za-z0-9]+/i.test(rawBody)) {
                 try {
                     await sock.sendMessage(jid, { delete: msg.key });
+                    const mention = await getSenderMention();
                     await sock.sendMessage(jid, {
-                        text: toSerifBoldItalic(`🚫 @${digits(sender)} links are not allowed in this group!`),
-                        mentions: [sender],
+                        text: toSerifBoldItalic(`🚫 @${mention.tag} links are not allowed in this group!`),
+                        mentions: mention.jid ? [mention.jid] : [],
                     });
                 } catch (_) {}
                 return;
@@ -1941,7 +2051,8 @@ function createMiniBot({
                 }
 
                 const groupMeta = isGroup ? await sock.groupMetadata(jid).catch(() => null) : null;
-                const tag = digits(resolvePhoneJid(targetUser) || targetUser) || String(targetUser).split('@')[0];
+                const mention = await resolveMentionTarget(sock, targetUser, groupMeta ? { groupMeta } : null);
+                const tag = mention.tag;
 
                 let fetched;
                 try {
@@ -1950,19 +2061,19 @@ function createMiniBot({
                     const code = e?.output?.statusCode;
                     const m = String(e?.message || '').toLowerCase();
                     if (code === 401 || m.includes('forbidden') || m.includes('unauthorized')) {
-                        await reply(`❌ @${tag}'s profile picture is private.`, { mentions: [targetUser] });
+                        await reply(`❌ @${tag}'s profile picture is private.`, { mentions: mention.jid ? [mention.jid] : [] });
                         return;
                     }
                     if (code === 404 || code === 500 || m.includes('not found') || m.includes('item-not-found')) {
-                        await reply(`❌ No profile picture set for @${tag}.`, { mentions: [targetUser] });
+                        await reply(`❌ No profile picture set for @${tag}.`, { mentions: mention.jid ? [mention.jid] : [] });
                         return;
                     }
-                    await reply(`❌ Could not fetch profile picture for @${tag}.`, { mentions: [targetUser] });
+                    await reply(`❌ Could not fetch profile picture for @${tag}.`, { mentions: mention.jid ? [mention.jid] : [] });
                     return;
                 }
 
                 if (!fetched?.buffer) {
-                    await reply(`❌ No profile picture found for @${tag}.`, { mentions: [targetUser] });
+                    await reply(`❌ No profile picture found for @${tag}.`, { mentions: mention.jid ? [mention.jid] : [] });
                     return;
                 }
 
@@ -1971,7 +2082,7 @@ function createMiniBot({
                     {
                         image: fetched.buffer,
                         caption: toSerifBoldItalic(`👤 Profile picture of @${tag}`),
-                        mentions: [...new Set([targetUser, fetched.jid].filter(Boolean))],
+                        mentions: mention.jid ? [mention.jid] : [],
                     },
                     { quoted: msg }
                 );
@@ -2082,7 +2193,12 @@ function createMiniBot({
                 if (cmd === 'ownerinfo') { await reply(`👑 *Owner:* @${phone}\n🤖 *Bot:* ${settings.botName}\n🌐 https://minibot.junex.space`, { mentions: [`${phone}@s.whatsapp.net`] }); return; }
                 if (cmd === 'time') { await reply(`🕐 ${new Date().toLocaleTimeString('en-GB', { timeZone: 'Africa/Nairobi' })} (Africa/Nairobi)`); return; }
                 if (cmd === 'date') { await reply(`📅 ${new Date().toLocaleDateString('en-GB', { timeZone: 'Africa/Nairobi', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}`); return; }
-                if (cmd === 'myid') { await reply(`🆔 *You:* @${digits(sender)}\n💬 *Chat:* ${jid}`, { mentions: [sender] }); return; }
+                if (cmd === 'myid') {
+                    const mention = await getSenderMention();
+                    const chatLabel = isGroup ? jid : (mention.isPhone ? mention.jid : 'Private Chat');
+                    await reply(`🆔 *You:* @${mention.tag}\n💬 *Chat:* ${chatLabel}`, { mentions: mention.jid ? [mention.jid] : [] });
+                    return;
+                }
                 if (cmd === 'botinfo') { await reply(`🤖 *${settings.botName}*\n┃ Version: v${process.env.BOT_VERSION || '1.0.0'}\n┃ Commands: ${COMMAND_CATALOG.length}\n┃ Prefix: [ ${prefix || 'none'} ]\n┃ Mode: ${settings.mode}\n┃ Platform: ${detectPlatform()}\n🌐 https://minibot.junex.space`); return; }
                 if (cmd === 'memory') { const m = process.memoryUsage(); await reply(`💾 *Memory:* ${(m.rss/1048576).toFixed(1)} MB RSS · ${(m.heapUsed/1048576).toFixed(1)}/${(m.heapTotal/1048576).toFixed(1)} MB heap`); return; }
                 if (cmd === 'version') { await reply(`🤖 ${settings.botName} v${process.env.BOT_VERSION || '1.0.0'} · ${COMMAND_CATALOG.length} commands`); return; }
@@ -2255,7 +2371,7 @@ function createMiniBot({
                     const ctx = getQuotedContext(msg);
                     const emoji = extractEmojis(rawArg)[0];
                     if (!ctx?.stanzaId || !emoji) { await reply(`❌ Reply to a message: ${prefix}react ❤️`); return; }
-                    await sock.sendMessage(jid, { react: { text: emoji, key: { remoteJid: jid, id: ctx.stanzaId, participant: ctx.participant, fromMe: digits(ctx.participant || '') === phone } } });
+                    await sock.sendMessage(jid, { react: { text: emoji, key: { remoteJid: jid, id: ctx.stanzaId, participant: ctx.participant, fromMe: sameUser(ctx.participant, `${phone}@s.whatsapp.net`) } } });
                     return;
                 }
                 if (cmd === 'delete') {
@@ -2269,9 +2385,10 @@ function createMiniBot({
                 let target = ctx?.mentionedJid?.[0] || ctx?.participant || null;
                 if (!target && args[0]) { const n = digits(args[0]); if (n.length >= 6) target = `${n}@s.whatsapp.net`; }
                 if (!target && !isGroup) target = jid;
-                if (!target || digits(target) === phone) { await reply(`❌ Usage: ${prefix}${cmd} @user | reply | number`); return; }
-                await sock.updateBlockStatus(target, cmd === 'block' ? 'block' : 'unblock');
-                await reply(`${cmd === 'block' ? '🚫 Blocked' : '✅ Unblocked'} @${digits(target)}`, { mentions: [target] });
+                if (!target || sameUser(target, `${phone}@s.whatsapp.net`)) { await reply(`❌ Usage: ${prefix}${cmd} @user | reply | number`); return; }
+                const mention = await resolveMentionTarget(sock, target, isGroup ? { groupJid: jid } : null);
+                await sock.updateBlockStatus(mention.isPhone ? mention.jid : target, cmd === 'block' ? 'block' : 'unblock');
+                await reply(`${cmd === 'block' ? '🚫 Blocked' : '✅ Unblocked'} @${mention.tag}`, { mentions: mention.jid ? [mention.jid] : [] });
                 return;
             }
 
@@ -2319,7 +2436,7 @@ function createMiniBot({
                         await sock.sendMessage(jid, {
                             text: styledMenu,
                             footer,
-                            mentions: [sender],
+                            mentions: [(await getSenderMention()).jid].filter(Boolean),
                             nativeFlow: [
                                 { id: `${prefix}ping`, text: '📍 𝗣𝗶𝗻𝗴 𝗕𝗼𝘁' },
                                 {
@@ -2333,7 +2450,7 @@ function createMiniBot({
                         }, { quoted: msg });
                     } catch (_) {
                         // Fallback: plain text menu if buttons fail, never lose the menu
-                        await sock.sendMessage(jid, { text: `${styledMenu}\n\n${footer}`, mentions: [sender] }, { quoted: msg });
+                        await sock.sendMessage(jid, { text: `${styledMenu}\n\n${footer}`, mentions: [(await getSenderMention()).jid].filter(Boolean) }, { quoted: msg });
                     }
                     return;
                 }
@@ -2884,13 +3001,14 @@ function createMiniBot({
                         return;
                     }
                     const testMessage = settings.antiCallMessage || ANTICALL_PRESETS[0].message;
-                    const tag = `@${digits(sender) || String(sender).split('@')[0]}`;
+                    const mention = await getSenderMention();
+                    const tag = `@${mention.tag}`;
                     const taggedMessage = /\{user\}|\{tag\}|@user\b/i.test(testMessage)
                         ? testMessage.replace(/\{user\}|\{tag\}|@user\b/gi, tag)
                         : `${tag} ${testMessage}`;
                     await sock.sendMessage(jid, {
                         text: toSerifBoldItalic(`🧪 *Test Message Preview:*\n\n"${taggedMessage}"`),
-                        mentions: [sender],
+                        mentions: mention.jid ? [mention.jid] : [],
                     });
                     await reply('✅ Test message sent! Check the chat above.');
                     return;
@@ -3044,7 +3162,7 @@ function createMiniBot({
             let isGroupAdmin = false;
             if (isGroup && (cmd === 'clearchat' || cmd === 'deletechat')) {
                 const meta = await sock.groupMetadata(jid).catch(() => null);
-                const part = meta?.participants?.find((p) => digits(p.id) === digits(sender));
+                const part = meta?.participants?.find((p) => sameUser(p.id, sender) || sameUser(p.phoneNumber, sender));
                 isGroupAdmin = Boolean(part && (part.admin === 'admin' || part.admin === 'superadmin'));
             }
             const handledAppState = await handleAppStateCommand({
@@ -3071,7 +3189,7 @@ function createMiniBot({
                 const meta = await sock.groupMetadata(jid);
                 const participants = meta?.participants || [];
                 const admins = participants.filter((p) => p.admin === 'admin' || p.admin === 'superadmin');
-                const senderIsAdmin = isOwner || admins.some((p) => digits(p.id) === digits(sender));
+                const senderIsAdmin = isOwner || admins.some((p) => sameUser(p.id, sender) || sameUser(p.phoneNumber, sender));
 
                 if (cmd === 'groupinfo') {
                     const desc = meta.desc || 'No description';
@@ -3088,10 +3206,11 @@ function createMiniBot({
                     info += `📅 *Created:* ${createdDate}\n`;
                     info += `🔗 *Antilink:* ${antilinkOn ? 'ON' : 'OFF'}\n\n`;
                     info += `👑 *Admins List:*\n`;
-                    admins.forEach((a, i) => {
-                        info += `${i + 1}. @${digits(a.id)}\n`;
+                    const adminMentions = await participantMentions(sock, admins, meta);
+                    adminMentions.forEach((m, i) => {
+                        info += `${i + 1}. @${m.tag}\n`;
                     });
-                    await reply(info.trimEnd(), { mentions: admins.map((a) => a.id) });
+                    await reply(info.trimEnd(), { mentions: adminMentions.map((m) => m.jid).filter(Boolean) });
                     return;
                 }
 
@@ -3166,20 +3285,21 @@ function createMiniBot({
                 }
 
                 if (cmd === 'tagall') {
-                    const mentions = participants.map((p) => p.id);
+                    const resolved = await participantMentions(sock, participants, meta);
+                    const mentions = resolved.map((m) => m.jid).filter(Boolean);
                     const note = rawArg || 'Attention everyone!';
                     let out = `📢 *GROUP ANNOUNCEMENT*\n\n`;
                     out += `💬 *Message:* ${note}\n\n`;
                     out += `👥 *Tagged Members:*\n`;
-                    participants.forEach((p, i) => {
-                        out += `${i + 1}. @${digits(p.id)}\n`;
+                    resolved.forEach((m, i) => {
+                        out += `${i + 1}. @${m.tag}\n`;
                     });
                     await sock.sendMessage(jid, { text: toSerifBoldItalic(out.trimEnd()), mentions }, { quoted: msg });
                     return;
                 }
 
                 if (cmd === 'hidetag') {
-                    const mentions = participants.map((p) => p.id);
+                    const mentions = (await participantMentions(sock, participants, meta)).map((m) => m.jid).filter(Boolean);
                     const note = rawArg || 'Attention everyone!';
                     await sock.sendMessage(jid, { text: toSerifBoldItalic(note), mentions }, { quoted: msg });
                     return;
@@ -3197,7 +3317,8 @@ function createMiniBot({
                 const action = cmd === 'kick' ? 'remove' : cmd;
                 await sock.groupParticipantsUpdate(jid, targets, action);
                 const label = cmd === 'kick' ? 'removed from the group' : cmd === 'promote' ? 'promoted to admin' : 'demoted from admin';
-                await reply(`✅ ${targets.map((t) => `@${digits(t)}`).join(', ')} has been ${label}!`, { mentions: targets });
+                const targetMentions = await Promise.all(targets.map((t) => resolveMentionTarget(sock, t, { groupMeta: meta })));
+                await reply(`✅ ${targetMentions.map((m) => `@${m.tag}`).join(', ')} has been ${label}!`, { mentions: targetMentions.map((m) => m.jid).filter(Boolean) });
                 return;
             }
         } catch (err) {
