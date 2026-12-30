@@ -55,6 +55,9 @@ function createWorkerAgent({ config, sessionManager, updater, fetchImpl, log = c
             appVersion: ver?.appVersion || '',
             memMB: Math.round(mem.rss / 1024 / 1024),
             heapUsedMB: Math.round(mem.heapUsed / 1024 / 1024),
+            memLimitMb: config.memLimitMb || 0,
+            smallBox: Boolean(config.smallBox),
+            ramSafeSessions: config.memLimitMb > 0 ? Math.max(1, Math.floor((config.memLimitMb - 220) / 90)) : 0,
             uptimeSec: Math.floor(process.uptime()),
             phones: sessList.filter((s) => s.occupiesSlot !== false).map((s) => s.phone),
             sessions: sessList.map((s) => ({

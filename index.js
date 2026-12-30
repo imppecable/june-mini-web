@@ -322,6 +322,12 @@ function createApp(overrides = {}) {
             usedSessions: sessionManager.occupiedCount ? sessionManager.occupiedCount() : sessionManager.activeCount(),
             freeSlots: Math.max(0, config.maxSessions - (sessionManager.occupiedCount ? sessionManager.occupiedCount() : sessionManager.activeCount())),
             uptimeSec: Math.floor(process.uptime()),
+            // Capacity truth: the panel's cgroup limit, the profile it selected, and how
+            // many sessions actually fit there (~90 MB each once history is loaded).
+            memLimitMb: config.memLimitMb || 0,
+            smallBox: Boolean(config.smallBox),
+            rssMB: Math.round(process.memoryUsage().rss / 1024 / 1024),
+            ramSafeSessions: config.memLimitMb > 0 ? Math.max(1, Math.floor((config.memLimitMb - 220) / 90)) : 0,
         });
     });
 
