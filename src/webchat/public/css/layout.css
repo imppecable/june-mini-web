@@ -219,11 +219,12 @@
   display: flex;
   flex-direction: column;
   position: relative;
-  background-color: var(--bg-app);
+  background-color: var(--bg-chat, var(--bg-app));
 }
 
-/* Subtle official WhatsApp-style geometric chat doodle wallpaper */
+/* WhatsApp doodle wallpaper over chat background */ geometric chat doodle wallpaper */
 #chat-view {
+  background: var(--bg-chat, var(--bg-app));
   flex: 1;
   min-height: 0;
   display: flex;

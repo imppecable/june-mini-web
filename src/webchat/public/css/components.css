@@ -415,7 +415,7 @@
 
 .swipe-btn.more { background: #54656f; }
 .swipe-btn.archive { background: #2563eb; }
-.swipe-btn.unread { background: #3b82f6; }
+.swipe-btn.unread { background: #00a884; }
 .swipe-btn.pin { background: #54656f; }
 
 .list-section-head {
@@ -488,7 +488,7 @@
 }
 
 .status-ring.ch-add-ring {
-  border: 2px dashed rgba(59, 130, 246, 0.55);
+  border: 2px dashed rgba(0, 168, 132, 0.55);
 }
 
 .status-add-badge {
@@ -525,7 +525,7 @@
   width: 24px;
   height: 24px;
   border-radius: 50%;
-  border: 1px solid rgba(59, 130, 246, 0.4);
+  border: 1px solid rgba(0, 168, 132, 0.4);
   background: var(--accent-soft);
   color: var(--accent-text);
   display: inline-flex;
@@ -1152,8 +1152,8 @@
 }
 
 @keyframes callRingPulse {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.42); }
-  60% { box-shadow: 0 0 0 7px rgba(59, 130, 246, 0); }
+  0%, 100% { box-shadow: 0 0 0 0 rgba(0, 168, 132, 0.42); }
+  60% { box-shadow: 0 0 0 7px rgba(0, 168, 132, 0); }
 }
 
 .call-card-col {
@@ -1416,7 +1416,7 @@
 
 .jr-btn-approve {
   color: var(--accent-text);
-  border-color: rgba(59, 130, 246, 0.4);
+  border-color: rgba(0, 168, 132, 0.4);
 }
 .jr-btn-approve:hover:not(:disabled) { background: var(--accent-soft); }
 
@@ -2201,7 +2201,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(59, 130, 246, 0.15);
+  background: rgba(0, 168, 132, 0.15);
   color: var(--accent-text);
 }
 
@@ -2690,7 +2690,7 @@ html.kb-open .rec-bar {
 }
 
 .compose-input-wrap.has-live-fmt #send-text::selection {
-  background: rgba(59, 130, 246, 0.32);
+  background: rgba(0, 168, 132, 0.32);
   color: transparent;
   -webkit-text-fill-color: transparent;
 }
@@ -3466,7 +3466,7 @@ html.kb-open .rec-bar {
   text-align: center;
   white-space: pre-wrap;
   word-break: break-word;
-  background: linear-gradient(135deg, #172554, #050505);
+  background: linear-gradient(135deg, #005c4b, #050505);
 }
 .sv-audio-card {
   position: relative;
@@ -3479,7 +3479,7 @@ html.kb-open .rec-bar {
   justify-content: center;
   gap: 18px;
   padding: 28px;
-  background: linear-gradient(135deg, #172554, #050505);
+  background: linear-gradient(135deg, #005c4b, #050505);
 }
 .sv-audio-label { font-size: 1.05rem; font-weight: 600; color: rgba(255, 255, 255, 0.92); letter-spacing: 0.02em; }
 .sv-audio-card audio { width: min(320px, 86vw); }
@@ -3562,8 +3562,8 @@ html.kb-open .rec-bar {
   background: rgba(255, 255, 255, 0.12);
 }
 .sv-rx-btn.picked {
-  background: rgba(59, 130, 246, 0.28);
-  box-shadow: inset 0 0 0 1.5px rgba(59, 130, 246, 0.85);
+  background: rgba(0, 168, 132, 0.28);
+  box-shadow: inset 0 0 0 1.5px rgba(0, 168, 132, 0.85);
 }
 
 #sv-bar {
@@ -3591,7 +3591,7 @@ html.kb-open .rec-bar {
   border: 1px solid rgba(255, 255, 255, 0.13);
 }
 #sv-reply-pill:focus-within {
-  border-color: rgba(59, 130, 246, 0.72);
+  border-color: rgba(0, 168, 132, 0.72);
   background: rgba(31, 44, 51, 0.96);
 }
 #sv-reply-input {
@@ -3652,7 +3652,7 @@ html.kb-open .rec-bar {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--accent, #3b82f6);
+  background: var(--accent, #00a884);
   color: #000000;
   transition: transform 0.14s ease, opacity 0.14s ease;
 }
@@ -3680,7 +3680,7 @@ html.kb-open .rec-bar {
 .sv-circle-btn:active { transform: scale(0.9); }
 .sv-circle-btn:disabled { opacity: 0.55; }
 #sv-like-btn.liked {
-  color: #38bdf8;
+  color: #00a884;
   border-color: rgba(56, 189, 248, 0.48);
   background: rgba(56, 189, 248, 0.16);
 }
@@ -3691,7 +3691,7 @@ html.kb-open .rec-bar {
   100% { transform: scale(1); }
 }
 #sv-reshare-btn.reshared {
-  color: #38bdf8;
+  color: #00a884;
   border-color: rgba(56, 189, 248, 0.48);
 }
 #sv-bar.channel-only {
@@ -3710,7 +3710,7 @@ html.kb-open .rec-bar {
   transition: transform 0.14s ease, border-color 0.14s ease;
 }
 .ch-av-ring.unread {
-  border-color: #3b82f6;
+  border-color: #00a884;
 }
 .ch-av-ring:active {
   transform: scale(0.94);
@@ -5479,7 +5479,7 @@ html.kb-open .rec-bar {
   justify-content: center;
   padding: 7px 12px;
   border-radius: 10px;
-  background: rgba(59, 130, 246, 0.15);
+  background: rgba(0, 168, 132, 0.15);
   color: var(--accent-text);
   font-size: 0.82rem;
   font-weight: 600;
@@ -6524,7 +6524,7 @@ html.kb-open .rec-bar {
 [data-wallpaper="festive_pine"] .messages-wrap {
   background-color: #071e17;
   background-image:
-    radial-gradient(620px 380px at 18% 12%, rgba(59, 130, 246, 0.16), transparent 62%),
+    radial-gradient(620px 380px at 18% 12%, rgba(0, 168, 132, 0.16), transparent 62%),
     radial-gradient(480px 340px at 88% 88%, rgba(214, 48, 76, 0.12), transparent 62%),
     radial-gradient(360px 260px at 78% 14%, rgba(56, 189, 248, 0.08), transparent 60%);
 }
@@ -6532,9 +6532,9 @@ html.kb-open .rec-bar {
 [data-theme="light"][data-wallpaper="festive_pine"] .messages-wrap {
   background-color: #e3f2ec;
   background-image:
-    radial-gradient(600px 360px at 18% 12%, rgba(59, 130, 246, 0.12), transparent 62%),
+    radial-gradient(600px 360px at 18% 12%, rgba(0, 168, 132, 0.12), transparent 62%),
     radial-gradient(440px 320px at 88% 88%, rgba(37, 99, 235, 0.08), transparent 62%),
-    radial-gradient(360px 240px at 78% 14%, rgba(59, 130, 246, 0.1), transparent 60%);
+    radial-gradient(360px 240px at 78% 14%, rgba(0, 168, 132, 0.1), transparent 60%);
 }
 
 [data-wallpaper="winter_frost"] .messages-wrap {
@@ -6548,7 +6548,7 @@ html.kb-open .rec-bar {
   background-color: #e8f1f8;
   background-image:
     radial-gradient(640px 380px at 50% 0%, rgba(56, 189, 248, 0.12), transparent 60%),
-    radial-gradient(480px 320px at 90% 92%, rgba(59, 130, 246, 0.1), transparent 62%);
+    radial-gradient(480px 320px at 90% 92%, rgba(0, 168, 132, 0.1), transparent 62%);
 }
 
 /* ── Opt-in Christmas Festive Mode inside June Chat ─────────────────────── */
@@ -6561,13 +6561,13 @@ html.kb-open .rec-bar {
   height: 2.5px;
   z-index: 9998;
   pointer-events: none;
-  background: linear-gradient(90deg, #3b82f6 0%, #38bdf8 28%, #3b82f6 54%, #38bdf8 78%, #3b82f6 100%);
+  background: linear-gradient(90deg, #00a884 0%, #00a884 28%, #00a884 54%, #00a884 78%, #00a884 100%);
   box-shadow: 0 0 10px rgba(56, 189, 248, 0.45);
 }
 
 [data-festive="1"] #side-title::after {
   content: ' ❄';
-  color: #38bdf8;
+  color: #00a884;
   font-size: 0.85em;
   opacity: 0.92;
 }
@@ -6714,7 +6714,7 @@ html.kb-open .rec-bar {
   width: 22px;
   height: 22px;
   border-radius: 50%;
-  background: #38bdf8;
+  background: #00a884;
   color: #000000;
   display: inline-flex;
   align-items: center;
@@ -6958,7 +6958,7 @@ html.kb-open .rec-bar {
 .meta-ai-fab .mai-ring-ico svg {
   width: 28px;
   height: 28px;
-  filter: drop-shadow(0 0 8px rgba(59, 130, 246, 0.45));
+  filter: drop-shadow(0 0 8px rgba(0, 168, 132, 0.45));
 }
 
 @media (max-width: 768px) {
@@ -7161,7 +7161,7 @@ html.kb-open .rec-bar {
 }
 
 .mai-thread-row.active {
-  background: rgba(59, 130, 246, 0.14);
+  background: rgba(0, 168, 132, 0.14);
 }
 
 .mai-thread-ico {
@@ -7510,7 +7510,7 @@ html.kb-open .rec-bar {
   font-size: 0.72rem;
   padding: 3px 9px;
   border-radius: 999px;
-  background: rgba(59, 130, 246, 0.14);
+  background: rgba(0, 168, 132, 0.14);
   border: 1px solid rgba(96, 165, 250, 0.28);
   color: #93c5fd;
   text-decoration: none;
@@ -7578,7 +7578,7 @@ html.kb-open .rec-bar {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: linear-gradient(135deg, #38bdf8, #8b5cf6);
+  background: linear-gradient(135deg, #00a884, #8b5cf6);
   animation: maiPulseDot 1.1s infinite ease-in-out;
 }
 
@@ -7891,7 +7891,7 @@ html.kb-open .rec-bar {
 }
 
 .notif-send-btn:hover {
-  background: rgba(59, 130, 246, 0.12);
+  background: rgba(0, 168, 132, 0.12);
   border-color: var(--accent);
 }
 
@@ -8491,7 +8491,7 @@ html.kb-open .rec-bar {
 }
 
 .june-notif-banner.is-call {
-  border-color: rgba(59, 130, 246, 0.55);
+  border-color: rgba(0, 168, 132, 0.55);
 }
 
 .june-notif-banner.is-call .june-notif-banner-time {
@@ -8510,7 +8510,7 @@ html.kb-open .rec-bar {
   padding: 9px 12px;
   border-radius: 14px;
   background: var(--accent-soft);
-  border: 1px solid rgba(59, 130, 246, 0.3);
+  border: 1px solid rgba(0, 168, 132, 0.3);
 }
 .pwa-install-banner[hidden] { display: none; }
 .pwa-install-info {
@@ -8561,7 +8561,7 @@ html.kb-open .rec-bar {
   background: var(--accent);
   border-color: var(--accent);
   color: #ffffff;
-  box-shadow: 0 0 12px rgba(59, 130, 246, 0.5);
+  box-shadow: 0 0 12px rgba(0, 168, 132, 0.5);
 }
 
 /* ── Swipe-to-Reply Armed Haptic Ring ───────────────────────────────────── */
@@ -9045,7 +9045,7 @@ html.kb-open .rec-bar {
 .cap-target-pill {
   padding: 5px 12px;
   border-radius: 999px;
-  background: rgba(59, 130, 246, 0.9);
+  background: rgba(0, 168, 132, 0.9);
   color: #ffffff;
   font-size: 0.76rem;
   font-weight: 700;
@@ -9102,7 +9102,7 @@ button, .btn, .button, [class*="-btn"], [class*="btn-"], input[type="button"], i
   align-items: center;
 }
 button:focus-visible, .btn:focus-visible, a[class*="btn"]:focus-visible {
-  outline: 2px solid #38bdf8;
+  outline: 2px solid #00a884;
   outline-offset: 2px;
 }
 
