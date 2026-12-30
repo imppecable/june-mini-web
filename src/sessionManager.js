@@ -219,7 +219,8 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
     const notifyChange = () => { try { onSessionChange?.(); } catch (_) {} };
 
     const sessions = new Map();       // phone -> ActiveSession
-    const qrPairings = new Map();     // qrId -> { id, password, status, qr, qrDataUrl, phone, error, timer, sock, tempDir, createdAt }
+    const qrPairings = new Map();
+    const pairingLocks = new Map();   // phone -> in-flight startPairingCode promise     // qrId -> { id, password, status, qr, qrDataUrl, phone, error, timer, sock, tempDir, createdAt }
     let shuttingDown = false;
 
     // Periodic SQLite pruning so disk stays small across 100+ users.
@@ -253,10 +254,22 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
     // pairings. Disconnected/reconnecting bots still count as bots.
     // An archived chat mount (disconnected, no socket, no saved creds) is
     // not a paired bot and must not eat a slot / inflate totals.
+    // creds.json alone is NOT a paired bot: Baileys writes it before pairing
+    // completes, so every abandoned pairing attempt left a ghost session
+    // that restored at boot and ate a slot — one real bot + ghosts = false
+    // "node full" blocking the second number. Only registered creds count.
+    function hasRegisteredCreds(phone) {
+        try {
+            const raw = fs.readFileSync(path.join(sessionPaths(phone).authDir, 'creds.json'), 'utf8');
+            const creds = JSON.parse(raw);
+            return Boolean(creds && (creds.registered === true || creds.me?.id));
+        } catch (_) { return false; }
+    }
+
     function isRealBot(s) {
-        if (s.state !== 'disconnected') return true;
-        if (s.sock) return true;
-        try { return fs.existsSync(path.join(sessionPaths(s.phone).authDir, 'creds.json')); } catch (_) { return false; }
+        if (s.state === 'connected' || s.state === 'connecting') return true;
+        if (s.state === 'pairing') return true;
+        return hasRegisteredCreds(s.phone);
     }
 
     function totalCount() {
@@ -272,10 +285,19 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
     // full once bots reconnected).
     function occupiedCount() {
         let count = 0;
+        const now = Date.now();
         // A QR record lingers ~60s after pairing while its session is
         // already restored: counting both double-charges that bot's slot.
-        for (const rec of qrPairings.values()) if (!rec.phone || !sessions.has(rec.phone)) count++;
-        for (const s of sessions.values()) if (isRealBot(s)) count++;
+        // Expired QR/pairing ghosts never count.
+        for (const rec of qrPairings.values()) {
+            if (rec.status === 'connected' || rec.status === 'error' || rec.status === 'expired') continue;
+            if (now - (rec.createdAt || 0) > config.pairingTtlMs) continue;
+            if (!rec.phone || !sessions.has(rec.phone)) count++;
+        }
+        for (const s of sessions.values()) {
+            if (s.state === 'pairing' && now - (s.createdAt || 0) > config.pairingTtlMs && !s.pairPromise) continue;
+            if (isRealBot(s)) count++;
+        }
         return count;
     }
 
@@ -313,6 +335,15 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
 
     async function ensureWebChatMounted(sess) {
         if (sess.webChatRouter && sess.webChatHandle) return;
+        // Concurrent chat/API/socket mounts for the SAME number must share
+        // one mount: racing mounts created duplicate stores/routers/miniBots
+        // (split chat DB handles, duplicate command handlers).
+        if (sess.mountPromise) return sess.mountPromise;
+        sess.mountPromise = mountWebChat(sess).finally(() => { sess.mountPromise = null; });
+        return sess.mountPromise;
+    }
+
+    async function mountWebChat(sess) {
         const paths = sessionPaths(sess.phone);
         fs.mkdirSync(paths.root, { recursive: true });
 
@@ -480,8 +511,9 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
 
                 // 401 loggedOut / device removed -> clean up session & auth completely.
                 if (statusCode === 401 || statusCode === 405) {
-                    log(`[mini] Session ${sess.phone} logged out (${statusCode}) — cleaning up.`);
-                    await removeSession(sess.phone, { deleteFiles: true, deleteUser: false });
+                    log(`[mini] Session ${sess.phone} logged out (${statusCode}) — cleaning up auth (chat history kept).`);
+                    await removeSession(sess.phone, { deleteFiles: false, deleteUser: false });
+                    try { fs.rmSync(sessionPaths(sess.phone).authDir, { recursive: true, force: true }); } catch (_) {}
                     return;
                 }
 
@@ -498,12 +530,12 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
 
                 sess.state = 'connecting';
                 sess.reconnectAttempts = (sess.reconnectAttempts || 0) + 1;
-                if (sess.reconnectAttempts > 12) {
-                    sess.state = 'disconnected';
-                    sess.webChatHandle?.notifyStatus?.('disconnected');
-                    return;
-                }
-                const backoff = Math.min(60000, 2000 * Math.pow(1.6, sess.reconnectAttempts - 1) + Math.floor(Math.random() * 1000));
+                // Never give up on a paired bot: fast backoff first, then a
+                // slow 5-minute retry forever (giving up after 12 left bots
+                // dead until a manual restart). 401 logout above is final.
+                const backoff = sess.reconnectAttempts > 12
+                    ? 5 * 60 * 1000
+                    : Math.min(60000, 2000 * Math.pow(1.6, sess.reconnectAttempts - 1) + Math.floor(Math.random() * 1000));
                 scheduleReconnect(sess, backoff, { isFreshPair });
             }
         });
@@ -774,9 +806,22 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         sess.reconnectTimer.unref?.();
     }
 
-    async function connectSessionSocket(sess, { isFreshPair = false } = {}) {
+    async function connectSessionSocket(sess, opts = {}) {
         if (sess.destroyed || shuttingDown) return null;
+        // One socket connect per number at a time: reconnect timer, boot
+        // restore and pairing retry racing each other created TWO live
+        // sockets for one number (duplicate messages/commands, WA conflict).
+        if (sess.connectPromise) return sess.connectPromise;
+        sess.connectPromise = doConnectSessionSocket(sess, opts)
+            .finally(() => { sess.connectPromise = null; });
+        return sess.connectPromise;
+    }
+
+    async function doConnectSessionSocket(sess, { isFreshPair = false } = {}) {
+        if (sess.destroyed || shuttingDown) return null;
+        if (sess.reconnectTimer) { clearTimeout(sess.reconnectTimer); sess.reconnectTimer = null; }
         await ensureWebChatMounted(sess);
+        if (sess.destroyed || shuttingDown) return null;
 
         if (sess.sock) {
             try { sess.sock.end?.(); } catch (_) {}
@@ -810,12 +855,31 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             };
             sock.__juneWrappedSend = true;
         }
+        if (sess.destroyed || shuttingDown) {
+            // Removed while connecting: never resurrect a live socket for a
+            // session that is no longer in the map.
+            try { sock?.end?.(); } catch (_) {}
+            try { sock?.ws?.close?.(); } catch (_) {}
+            return null;
+        }
         sess.sock = sock;
         wireSocketEvents(sess, sock, saveCreds, { isFreshPair });
         return { sock, state, saveCreds };
     }
 
     async function startPairingCode(rawPhone, password) {
+        // Serialize pairing per number: two concurrent requests for the same
+        // number (double-tap, hub retry, two browsers) must not both tear
+        // down/create sessions and race two sockets for one number.
+        const lockPhone = normalizePhone(rawPhone);
+        if (pairingLocks.has(lockPhone)) return pairingLocks.get(lockPhone);
+        const run = doStartPairingCode(rawPhone, password)
+            .finally(() => { pairingLocks.delete(lockPhone); });
+        pairingLocks.set(lockPhone, run);
+        return run;
+    }
+
+    async function doStartPairingCode(rawPhone, password) {
         if (config.maintenance) {
             const err = new Error('Server is currently in maintenance mode. Please try again shortly.');
             err.status = 503;
@@ -847,15 +911,32 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             return { ok: true, phone, alreadyConnected: true, requireLogin: true, status: 'connected' };
         }
 
+        // A saved bot that is merely connecting/disconnected (reconnecting,
+        // node restart, WA hiccup) is still paired: pairing again must NEVER
+        // wipe its auth/chat DB or reset its password. Nudge reconnect and
+        // send the user to password login. (401 device-removal deletes creds
+        // first, so a truly unlinked number still pairs fresh below.)
+        const hasSavedCreds = hasRegisteredCreds(phone);
+        if (existing && existing.state !== 'pairing' && existing.state !== 'connected' && (isRealBot(existing) || hasSavedCreds)) {
+            if (!existing.sock && !existing.reconnectTimer) scheduleReconnect(existing, 500, {});
+            return { ok: true, phone, alreadyConnected: true, requireLogin: true, status: existing.state };
+        }
+        if (!existing && hasSavedCreds) {
+            restoreSavedSession(phone).catch(() => {});
+            return { ok: true, phone, alreadyConnected: true, requireLogin: true, status: 'connecting' };
+        }
+
         if (!existing && occupiedCount() >= config.maxSessions) {
             const err = new Error(`This node is full (${occupiedCount()}/${config.maxSessions} slots used).`);
             err.status = 503;
             throw err;
         }
 
-        // Clean any stale unfinished session for this phone so pairing starts fresh.
+        // Clean any stale unfinished session for this phone so pairing starts
+        // fresh — auth only, never the chat DB/history of that number.
         if (existing) {
-            await removeSession(phone, { deleteFiles: true, deleteUser: false });
+            await removeSession(phone, { deleteFiles: false, deleteUser: false });
+            try { fs.rmSync(sessionPaths(phone).authDir, { recursive: true, force: true }); } catch (_) {}
         }
 
         const sess = {
@@ -886,7 +967,9 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         // Enforce pairing TTL so abandoned requests never leak RAM/files.
         sess.pairTimer = setTimeout(() => {
             if (sess.state !== 'connected') {
-                removeSession(phone, { deleteFiles: true, deleteUser: false }).catch(() => {});
+                removeSession(phone, { deleteFiles: false, deleteUser: false })
+                    .then(() => { try { fs.rmSync(sessionPaths(phone).authDir, { recursive: true, force: true }); } catch (_) {} })
+                    .catch(() => {});
             }
         }, config.pairingTtlMs);
         sess.pairTimer.unref?.();
@@ -936,7 +1019,8 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         try {
             return await sess.pairPromise;
         } catch (err) {
-            await removeSession(phone, { deleteFiles: true, deleteUser: false });
+            await removeSession(phone, { deleteFiles: false, deleteUser: false });
+            try { fs.rmSync(sessionPaths(phone).authDir, { recursive: true, force: true }); } catch (_) {}
             const e = new Error(err?.message || 'Failed to generate WhatsApp pairing code');
             e.status = 500;
             throw e;
@@ -1018,6 +1102,17 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                             if (!isValidPhone(pairedPhone)) {
                                 rec.status = 'error';
                                 rec.error = 'Could not read paired WhatsApp number';
+                                cleanupQr(true);
+                                return;
+                            }
+                            // QR scan of an ALREADY paired number must not
+                            // replace its auth or reset its password.
+                            const priorSess = sessions.get(pairedPhone);
+                            const priorCreds = hasRegisteredCreds(pairedPhone);
+                            if ((priorSess && priorSess.state !== 'pairing' && isRealBot(priorSess)) || (!priorSess && priorCreds)) {
+                                rec.status = 'error';
+                                rec.error = 'This number is already paired. Please login with your password.';
+                                rec.phone = pairedPhone;
                                 cleanupQr(true);
                                 return;
                             }
@@ -1111,7 +1206,16 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             reconnectTimer: null,
         };
         sessions.set(clean, sess);
-        await connectSessionSocket(sess, { isFreshPair });
+        try {
+            await connectSessionSocket(sess, { isFreshPair });
+        } catch (e) {
+            // A failed restore must retry, not sit 'connecting' forever.
+            if (!sess.destroyed && !shuttingDown) {
+                sess.state = 'connecting';
+                scheduleReconnect(sess, 5000, { isFreshPair });
+            }
+            throw e;
+        }
         return sess;
     }
 
@@ -1123,10 +1227,29 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             entries = fs.readdirSync(config.sessionsDir, { withFileTypes: true })
                 .filter((d) => d.isDirectory() && isValidPhone(d.name))
                 .map((d) => d.name)
-                .filter((phone) => fs.existsSync(path.join(config.sessionsDir, phone, 'auth', 'creds.json')));
+                // Unregistered ghost dirs (abandoned pairing attempts) must
+                // not restore or eat slots.
+                .filter((phone) => hasRegisteredCreds(phone));
         } catch (_) {}
 
         if (!entries.length) return 0;
+        const cap = Math.max(1, Number(config.maxSessions) || 100);
+        if (entries.length > cap) {
+            const excess = entries.slice(cap);
+            entries = entries.slice(0, cap);
+            log(`[mini] ${excess.length} saved session(s) over MAX_SESSIONS=${cap} — kept disconnected (slots/chat preserved), raise MAX_SESSIONS to connect them.`);
+            for (const phone of excess) {
+                if (!sessions.has(phone)) {
+                    sessions.set(phone, {
+                        phone, state: 'disconnected', pairingCode: null, displayName: '',
+                        createdAt: Date.now(), connectedAt: null, reconnectAttempts: 0,
+                        welcomeSent: true, destroyed: false, sock: null, chatStore: null,
+                        store: null, jidMap: null, webChatRouter: null, webChatHandle: null,
+                        miniBot: null, pairTimer: null, reconnectTimer: null,
+                    });
+                }
+            }
+        }
         log(`[mini] Restoring ${entries.length} saved session(s) in batches of ${config.bootBatchSize}...`);
 
         let booted = 0;
