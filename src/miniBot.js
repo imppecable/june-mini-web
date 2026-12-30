@@ -658,40 +658,77 @@ function extractEditedInner(rawMessage) {
     return null;
 }
 
+// ffmpeg candidates: bundled ffmpeg-static first, system ffmpeg as fallback
+// (and vice versa if the first one fails to run on the host, e.g. Panel).
 let cachedFfmpegPath = null;
-function getFfmpegPath() {
-    if (cachedFfmpegPath !== null) return cachedFfmpegPath;
+function ffmpegCandidates() {
+    const list = [];
+    if (cachedFfmpegPath) list.push(cachedFfmpegPath);
     try {
         const p = require('ffmpeg-static');
-        if (p && fs.existsSync(p)) { cachedFfmpegPath = p; return p; }
+        if (typeof p === 'string' && p && !list.includes(p)) {
+            try { fs.accessSync(p, fs.constants.X_OK); list.push(p); } catch (_) {}
+        }
     } catch (_) {}
-    cachedFfmpegPath = 'ffmpeg';
-    return cachedFfmpegPath;
+    if (!list.includes('ffmpeg')) list.push('ffmpeg');
+    return list;
 }
 
-function imageBufferToWebp(buf, { animated = false, crop = false } = {}) {
+// Short, user-safe ffmpeg error: last real stderr line only, never the
+// version/configuration banner dump.
+function shortFfmpegError(stderr, code) {
+    const lines = String(stderr || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+        .filter((l) => !/^(ffmpeg version|built with|configuration:|lib(av|sw|postproc)|Copyright)/i.test(l));
+    const last = lines.length ? lines[lines.length - 1].replace(/\s+/g, ' ').slice(0, 140) : '';
+    return new Error(last ? `sticker conversion failed: ${last}` : `sticker conversion failed (ffmpeg exited ${code})`);
+}
+
+function runFfmpegWebp(bin, args, buf) {
     return new Promise((resolve, reject) => {
-        const vf = crop
-            ? 'crop=min(iw\,ih):min(iw\,ih),scale=512:512'
-            : 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
-        const args = ['-y', '-i', 'pipe:0'];
-        if (animated) args.push('-t', '6', '-vf', `fps=10,${vf}`, '-loop', '0', '-an');
-        else args.push('-frames:v', '1', '-vf', vf);
-        args.push('-c:v', 'libwebp', '-lossless', '0', '-q:v', '70', '-f', 'webp', 'pipe:1');
-        const ff = spawn(getFfmpegPath(), args, { stdio: ['pipe', 'pipe', 'pipe'] });
+        let ff;
+        try { ff = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] }); }
+        catch (err) { reject(err); return; }
         const chunks = [];
         let stderr = '';
-        const timer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch (_) {} reject(new Error('ffmpeg timeout')); }, 30000);
+        let settled = false;
+        const done = (fn, val) => { if (!settled) { settled = true; clearTimeout(timer); fn(val); } };
+        const timer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch (_) {} done(reject, new Error('sticker conversion timed out')); }, 30000);
         ff.stdout.on('data', (c) => chunks.push(c));
-        ff.stderr.on('data', (c) => { if (stderr.length < 600) stderr += c.toString(); });
-        ff.on('error', (err) => { clearTimeout(timer); reject(err); });
+        // Keep the TAIL of stderr (the actual error), not the banner head.
+        ff.stderr.on('data', (c) => { stderr = (stderr + c.toString()).slice(-2000); });
+        ff.on('error', (err) => done(reject, err));
         ff.on('close', (code) => {
-            clearTimeout(timer);
-            if (code === 0 && chunks.length) resolve(Buffer.concat(chunks));
-            else reject(new Error(stderr || `ffmpeg exited ${code}`));
+            if (code === 0 && chunks.length) done(resolve, Buffer.concat(chunks));
+            else done(reject, shortFfmpegError(stderr, code));
         });
+        ff.stdin.on('error', () => {});
         ff.stdin.end(buf);
     });
+}
+
+async function imageBufferToWebp(buf, { animated = false, crop = false } = {}) {
+    const vf = crop
+        ? 'crop=min(iw\\,ih):min(iw\\,ih),scale=512:512'
+        : 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
+    // -hide_banner/-loglevel error: no version dump in stderr or user errors.
+    const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-i', 'pipe:0'];
+    if (animated) args.push('-t', '6', '-vf', `fps=10,${vf}`, '-loop', '0', '-an');
+    else args.push('-frames:v', '1', '-vf', vf);
+    args.push('-c:v', 'libwebp', '-lossless', '0', '-q:v', '70', '-f', 'webp', 'pipe:1');
+    let lastErr = null;
+    for (const bin of ffmpegCandidates()) {
+        try {
+            const out = await runFfmpegWebp(bin, args, buf);
+            cachedFfmpegPath = bin;
+            return out;
+        } catch (err) {
+            lastErr = err;
+            // Binary missing/not runnable on this host: try the next candidate.
+            // A real conversion error from a working binary is final.
+            if (!['ENOENT', 'EACCES', 'ENOEXEC'].includes(err?.code)) throw err;
+        }
+    }
+    throw lastErr || new Error('sticker conversion failed: ffmpeg not found');
 }
 
 // Light WebP EXIF pack/author (no extra deps): insert EXIF chunk, wrap VP8X if needed.
@@ -2757,7 +2794,7 @@ function createMiniBot({
                 return;
             }
         } catch (err) {
-            await reply(`❌ Error: ${err?.message || 'command failed'}`).catch(() => {});
+            await reply(`❌ Error: ${String(err?.message || 'command failed').split('\n')[0].slice(0, 180)}`).catch(() => {});
         }
     }
 

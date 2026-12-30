@@ -338,30 +338,52 @@ const MAX_VOICE_BYTES = 10 * 1024 * 1024;
 // Run ffmpeg with stdin input and return its stdout. The binary is resolved
 // by utils/ffmpegPath.js (system ffmpeg first, then the runtime-provisioned one).
 function runFfmpeg(args, input) {
-    return new Promise((resolve, reject) => {
-        let bin = 'ffmpeg';
-        try {
-            const ffmpegStatic = require('ffmpeg-static');
-            if (typeof ffmpegStatic === 'string' && fs.existsSync(ffmpegStatic)) bin = ffmpegStatic;
-        } catch (_) {}
-        const child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    // No version/configuration banner dump in stderr or user-facing errors.
+    const quiet = args.includes('-hide_banner') ? args : ['-hide_banner', '-loglevel', 'error', '-nostdin', ...args];
+    const candidates = [];
+    try {
+        const ffmpegStatic = require('ffmpeg-static');
+        if (typeof ffmpegStatic === 'string' && ffmpegStatic) {
+            try { fs.accessSync(ffmpegStatic, fs.constants.X_OK); candidates.push(ffmpegStatic); } catch (_) {}
+        }
+    } catch (_) {}
+    candidates.push('ffmpeg');
+    const attempt = (bin) => new Promise((resolve, reject) => {
+        let child;
+        try { child = spawn(bin, quiet, { stdio: ['pipe', 'pipe', 'pipe'] }); }
+        catch (e) { reject(e); return; }
         const out = [];
         let errText = '';
+        let settled = false;
+        const done = (fn, val) => { if (!settled) { settled = true; clearTimeout(timer); fn(val); } };
         const timer = setTimeout(() => {
             try { child.kill('SIGKILL'); } catch (_) {}
-            reject(new Error('audio conversion timed out'));
+            done(reject, new Error('audio conversion timed out'));
         }, 30000);
         child.stdout.on('data', (d) => out.push(d));
-        child.stderr.on('data', (d) => { if (errText.length < 2000) errText += d.toString(); });
-        child.on('error', (e) => { clearTimeout(timer); reject(e); });
+        child.stderr.on('data', (d) => { errText = (errText + d.toString()).slice(-2000); });
+        child.on('error', (e) => done(reject, e));
         child.on('close', (code) => {
-            clearTimeout(timer);
-            if (code === 0) resolve(Buffer.concat(out));
-            else reject(new Error('ffmpeg failed: ' + errText.slice(-200)));
+            if (code === 0) { done(resolve, Buffer.concat(out)); return; }
+            const lines = errText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+                .filter((l) => !/^(ffmpeg version|built with|configuration:|lib(av|sw|postproc)|Copyright)/i.test(l));
+            const last = lines.length ? lines[lines.length - 1].slice(0, 140) : `ffmpeg exited ${code}`;
+            done(reject, new Error('ffmpeg failed: ' + last));
         });
         child.stdin.on('error', () => {});
         child.stdin.end(input);
     });
+    return (async () => {
+        let lastErr = null;
+        for (const bin of candidates) {
+            try { return await attempt(bin); }
+            catch (e) {
+                lastErr = e;
+                if (!['ENOENT', 'EACCES', 'ENOEXEC'].includes(e?.code)) throw e;
+            }
+        }
+        throw lastErr || new Error('ffmpeg failed: not found');
+    })();
 }
 
 // Browser recording (webm/opus, mp4, ...) -> WhatsApp voice format (mono OGG/Opus)
