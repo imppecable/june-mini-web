@@ -161,7 +161,7 @@ function createApp(overrides = {}) {
         // Chat shell/JS/CSS require a signed-in password session (or the
         // hub's trusted proxy headers); icons/manifest/SW/login stay public.
         app.use('/webchat-assets', (req, res, next) => {
-            if (/\.(png|ico|svg|webmanifest)$/i.test(req.path) || req.path === '/sw.js' || req.path === '/login.html') return next();
+            if (/\.(png|ico|svg|jpe?g|webmanifest)$/i.test(req.path) || req.path === '/sw.js' || req.path === '/login.html') return next();
             if (authStore.readUserSession(req)) return next();
             const hdrPhone = normalizePhone(req.headers['x-tenant-phone']);
             if (hdrPhone && config.clusterSecret && safeEqual(req.headers['x-cluster-secret'], config.clusterSecret)) return next();
@@ -193,17 +193,17 @@ function createApp(overrides = {}) {
             setHeaders: (res) => res.setHeader('Cache-Control', 'no-cache, must-revalidate'),
         }));
         const ROOT_ICON_FILES = new Map([
-            ['/favicon.ico', ['favicon.ico', 'image/x-icon']],
-            ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
-            ['/favicon-32x32.png', ['favicon-32x32.png', 'image/png']],
-            ['/apple-touch-icon.png', ['apple-touch-icon.png', 'image/png']],
-            ['/icon-192.png', ['icon-192.png', 'image/png']],
-            ['/icon-512.png', ['icon-512.png', 'image/png']],
-            ['/badge-96.png', ['badge-96.png', 'image/png']],
+            ['/favicon.ico', ['logo.jpg', 'image/jpeg']],
+            ['/favicon.svg', ['logo.jpg', 'image/jpeg']],
+            ['/favicon-32x32.png', ['logo.jpg', 'image/jpeg']],
+            ['/apple-touch-icon.png', ['logo.jpg', 'image/jpeg']],
+            ['/icon-192.png', ['logo.jpg', 'image/jpeg']],
+            ['/icon-512.png', ['logo.jpg', 'image/jpeg']],
+            ['/badge-96.png', ['logo.jpg', 'image/jpeg']],
             ['/manifest.webmanifest', ['manifest.webmanifest', 'application/manifest+json']],
         ]);
         for (const [routePath, [fileName, contentType]] of ROOT_ICON_FILES.entries()) {
-            const fullPath = path.join(WEBCHAT_ASSETS_DIR, fileName);
+            const fullPath = fileName === 'logo.jpg' ? path.join(PUBLIC_PAGES_DIR, fileName) : path.join(WEBCHAT_ASSETS_DIR, fileName);
             if (!fs.existsSync(fullPath)) continue;
             app.get(routePath, (_req, res) => {
                 res.setHeader('Content-Type', contentType);
@@ -262,7 +262,7 @@ function createApp(overrides = {}) {
     // Public pages & hub routes:
     // - In Worker Mode (COORDINATOR_URL set): redirect public visitors to Render Hub and lock down raw /api/hub/*
     // - In Standalone Mode: serve full public pairing, login, and admin UIs directly.
-    app.get('/logo.jpg', (req, res) => { res.setHeader('Cache-Control', 'public, max-age=86400'); res.sendFile(path.join(PUBLIC_PAGES_DIR, 'logo.jpg')); });
+    app.get(['/logo.jpg', '/logo.jpeg', '/favicon.jpg'], (req, res) => { res.setHeader('Content-Type', 'image/jpeg'); res.setHeader('Cache-Control', 'public, max-age=86400'); res.sendFile(path.join(PUBLIC_PAGES_DIR, 'logo.jpg')); });
     const publicRouter = createPublicRouter({ config, authStore, sessionManager, cluster });
     const adminRouter = createAdminRouter({ config, authStore, sessionManager, cluster, updater });
 
