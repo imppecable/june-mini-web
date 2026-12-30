@@ -152,6 +152,20 @@ const COMMAND_CATALOG = [
         desc: 'Download audio from YouTube',
     },
     {
+        name: 'ytaudio',
+        aliases: ['youtubeaudio'],
+        category: 'media',
+        usage: '{p}ytaudio <song name or YouTube URL>',
+        desc: 'YouTube audio as a playable MP3 + document copy',
+    },
+    {
+        name: 'ytvideo',
+        aliases: ['youtubevideo'],
+        category: 'media',
+        usage: '{p}ytvideo <video name or YouTube URL>',
+        desc: 'YouTube video as a playable MP4 with its title',
+    },
+    {
         name: 'vv',
         aliases: ['viewonce', 'vo', 'rvo'],
         category: 'media',
@@ -1661,8 +1675,8 @@ function createMiniBot({
                 return;
             }
 
-            // ── .play (June-X Ultra exact style) ─────────────────────────────
-            if (cmd === 'play') {
+            // ── .play / .ytaudio (June-X Ultra exact style) ──────────────────
+            if (cmd === 'play' || cmd === 'ytaudio') {
                 const searchQuery = String(rawArg || '').trim();
                 if (!searchQuery) {
                     await reply('🎵 Please provide a song name or YouTube URL.');
@@ -1686,6 +1700,31 @@ function createMiniBot({
                     } catch (_) {}
                 } catch (err) {
                     await reply(err?.userText || '❌ Download failed. Please try again later.');
+                }
+                return;
+            }
+
+            // ── .ytvideo — playable MP4 captioned with the video title ──────
+            if (cmd === 'ytvideo') {
+                const input = String(rawArg || '').trim();
+                if (!input) { await reply('🎬 Please provide a video name or YouTube URL.'); return; }
+                react('🎬');
+                try {
+                    const r = await resolveVideo(input, { fetchImpl });
+                    // strip Junex's trailing " (240p, h264)" technical suffix
+                    const title = String(r.title || r.caption || '').split('\n')[0]
+                        .replace(/\s*\(\d{3,4}p(?:\s*,\s*[a-z0-9.]+)*\)\s*$/i, '')
+                        .trim() || 'Unknown Title';
+                    const video = r.media.find((m) => m.type === 'video');
+                    if (!video) { await reply('❌ No video stream found for that link.'); return; }
+                    await sock.sendMessage(jid, {
+                        video: { url: video.url },
+                        mimetype: 'video/mp4',
+                        fileName: `${safePlayTitle(title)}.mp4`,
+                        caption: `_${title.slice(0, 200)}_`,
+                    }, { quoted: msg });
+                } catch (err) {
+                    await reply(err?.userText || '❌ Video download failed. Please try again later.');
                 }
                 return;
             }
