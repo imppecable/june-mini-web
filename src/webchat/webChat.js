@@ -4030,10 +4030,14 @@ function attachChatUI(app, deps) {
 
         if (!force) {
             // 1. Hot RAM cache (sub-millisecond)
+            const isNewsletter = canon.endsWith('@newsletter');
             const mem = avatarCache.get(memKey);
             if (mem) {
                 if (mem.missing) {
-                    if (now - mem.ts < AVATAR_MISSING_TTL_MS) return null;
+                    // A channel picture can be published at any moment and its metadata
+                    // is often cold on first look, so a cached "no avatar" must never
+                    // pin a channel to coloured initials for 6h. Re-ask.
+                    if (!isNewsletter && now - mem.ts < AVATAR_MISSING_TTL_MS) return null;
                 } else if (mem.buf && mem.buf.length) {
                     if (now - mem.ts >= AVATAR_CACHE_TTL_MS) {
                         // Stale-while-revalidate: serve immediately, refresh quietly in background.
@@ -4056,7 +4060,10 @@ function attachChatUI(app, deps) {
                 }
                 if (stored) {
                     if (stored.missing) {
-                        if (now - stored.ts < AVATAR_MISSING_TTL_MS) {
+                        if (isNewsletter) {
+                            // Purge the stale negative row so the next lookup really retries.
+                            try { chatStore.deleteAvatar?.(canon); } catch (_) {}
+                        } else if (now - stored.ts < AVATAR_MISSING_TTL_MS) {
                             putAvatarMem(memKey, stored);
                             return null;
                         }
@@ -6168,7 +6175,7 @@ function attachChatUI(app, deps) {
         // soon, so a channel that publishes/updates its photo stops showing
         // coloured initials forever.
         const fullyCached = cached?.name && cached?.role && cached?.pictureUrl;
-        const ttl = fullyCached ? (60 * 60 * 1000) : ((cached?.name && cached?.role) ? (2 * 60 * 1000) : 15000);
+        const ttl = fullyCached ? (60 * 60 * 1000) : ((cached?.name && cached?.role) ? (10 * 60 * 1000) : 15000);
         if (!force && cached && cached.ts > 0 && Date.now() - cached.ts < ttl) return cached;
         if (channelMetaInFlight.has(jid)) return channelMetaInFlight.get(jid);
 
@@ -6217,6 +6224,7 @@ function attachChatUI(app, deps) {
                 entry.role !== (cached?.role || '') ||
                 entry.name !== (cached?.name || '') ||
                 entry.subscribers !== (cached?.subscribers || 0);
+            const prevPicture = cached?.pictureUrl || '';
             channelMeta.set(jid, entry);
             if (entry.name || entry.role || entry.subscribers > 0 || entry.pictureUrl) {
                 chatStore.setChannelMeta?.(jid, { ...entry, unreadCount: undefined });
@@ -6224,6 +6232,13 @@ function attachChatUI(app, deps) {
             if (changed) {
                 emitEvent('message', { jid });
                 emitEvent('updates', { jid });
+            }
+            // The picture is usually absent on the first metadata answer and shows up
+            // later: flush any cached "no avatar" bytes + notify the UI, and warm the
+            // bytes now so the bubble paints on first paint instead of after a retry.
+            if (entry.pictureUrl && entry.pictureUrl !== prevPicture) {
+                invalidateAvatar(jid);
+                fetchAndStoreAvatar(jid, { emitOnChange: true }).catch(() => {});
             }
             return entry;
         })().finally(() => {
@@ -6237,11 +6252,13 @@ function attachChatUI(app, deps) {
     function prewarmChannelMetas() {
         try {
             syncSubscribedChannels().then(() => {
-                const list = chatStore.channelList(40);
+                // Warm metadata + pictures for the channels the list shows first, but never
+                // in one burst: 24 IQs spaced 400ms apart keeps the WhatsApp socket free.
+                const list = chatStore.channelList(24);
                 list.forEach((c, idx) => {
                     const cached = getCachedChannelMeta(c.jid);
-                    if (cached?.name && cached?.role && Date.now() - cached.ts < 30 * 60 * 1000) return;
-                    const t = setTimeout(() => { loadChannelMeta(c.jid).catch(() => {}); }, 250 * idx);
+                    if (cached?.name && cached?.role && cached?.pictureUrl && Date.now() - cached.ts < 30 * 60 * 1000) return;
+                    const t = setTimeout(() => { loadChannelMeta(c.jid).catch(() => {}); }, 400 * idx);
                     t.unref?.();
                 });
                 syncChannelStatuses(list.slice(0, 30).map((c) => c.jid)).catch(() => {});
@@ -7075,7 +7092,7 @@ function attachChatUI(app, deps) {
         // Sync hidden/muted status list from WhatsApp's `regular_high` app-state collection.
         // On first load, await briefly so hidden contacts are already filtered out on initial render.
         if (!statusMutesSyncedAt) {
-            await withTimeout(syncStatusMutesFromWhatsApp(), 2200).catch(() => {});
+            await withTimeout(syncStatusMutesFromWhatsApp(), 600).catch(() => {});
         } else {
             syncStatusMutesFromWhatsApp().catch(() => {});
         }
@@ -7083,7 +7100,7 @@ function attachChatUI(app, deps) {
         // Discover subscribed/owned/admin channels (e.g. brand-new channels with no posts yet like "Test 400").
         // On the very first load, await up to 2.5s so missing channels appear immediately; afterwards refresh in background.
         if (!subscribedChannelsSyncedAt) {
-            await withTimeout(syncSubscribedChannels(), 2500).catch(() => {});
+            await withTimeout(syncSubscribedChannels(), 900).catch(() => {});
         } else {
             syncSubscribedChannels().catch(() => {});
         }
@@ -7091,19 +7108,46 @@ function attachChatUI(app, deps) {
         const chanJids = rawChans.map((c) => c.jid);
         const anyUnfetchedStatus = chanJids.some((j) => !channelStatusSyncAt.has(j));
         if (anyUnfetchedStatus) {
-            await withTimeout(syncChannelStatuses(chanJids.slice(0, 30)), 1800).catch(() => {});
+            await withTimeout(syncChannelStatuses(chanJids.slice(0, 30)), 600).catch(() => {});
         } else {
             syncChannelStatuses(chanJids.slice(0, 30)).catch(() => {});
         }
         const chStatusMap = chatStore.channelStatusSummary?.(since) || new Map();
 
+        // WhatsApp Web prefetches the feed of channels you actually have waiting, which is
+        // why tapping one is instant there. Do the same in the background (never blocking
+        // this response): the 20s feed throttle then makes the /api/messages call skip its
+        // network round-trip entirely.
+        try {
+            const warm = rawChans
+                .map((c) => {
+                    const meta = getCachedChannelMeta(c.jid) || {};
+                    const unread = chatStore.countSince([c.jid], chatStore.getRead(c.jid)) + Math.max(0, Number(meta.unreadCount) || 0);
+                    return { jid: c.jid, unread, lastTs: c.lastTs || 0 };
+                })
+                .sort((a, b) => (b.unread - a.unread) || (b.lastTs - a.lastTs))
+                .slice(0, 4);
+            warm.forEach((c, idx) => {
+                const t = setTimeout(() => {
+                    loadChannelMeta(c.jid).catch(() => {});
+                    syncChannelFeed(c.jid).catch(() => {});
+                }, 400 + idx * 700);
+                t.unref?.();
+            });
+        } catch (_) {}
+
+        let metaRefreshesScheduled = 0;
         const channels = rawChans.map((c) => {
             const last = chatStore.pageBefore([c.jid], Number.MAX_SAFE_INTEGER, 1)[0];
             const meta = getCachedChannelMeta(c.jid);
-            // Refresh stale/missing channel metadata asynchronously without ever stalling /api/updates!
-            const ttl = (meta.name && meta.role) ? (60 * 60 * 1000) : 15000;
-            if (!meta.ts || Date.now() - meta.ts >= ttl) {
-                loadChannelMeta(c.jid).catch(() => {});
+            // Refresh stale/missing channel metadata asynchronously without ever stalling
+            // /api/updates. Capped + staggered: refreshing all 40 channels at once flooded
+            // the socket and made everything (including opening a channel) feel slow.
+            const ttl = (meta.name && meta.role && meta.pictureUrl) ? (60 * 60 * 1000) : ((meta.name && meta.role) ? (10 * 60 * 1000) : 15000);
+            if ((!meta.ts || Date.now() - meta.ts >= ttl) && metaRefreshesScheduled < 12) {
+                const idx = metaRefreshesScheduled++;
+                const t = setTimeout(() => { loadChannelMeta(c.jid).catch(() => {}); }, 120 + idx * 180);
+                t.unref?.();
             }
             const name = meta.name || channelNames.get(c.jid) || c.jid.split('@')[0];
             const chStatuses = chStatusMap.get(c.jid) || [];
@@ -9085,7 +9129,7 @@ function attachChatUI(app, deps) {
                     new Promise((resolve) => setTimeout(resolve, 200)),
                 ]);
             } else {
-                const waitBudget = hasLocalChan ? 350 : 1400;
+                const waitBudget = hasLocalChan ? 300 : 900;
                 const [cm] = await Promise.all([
                     Promise.race([metaTask, new Promise((resolve) => setTimeout(() => resolve(cachedCm), waitBudget))]),
                     Promise.race([feedTask, new Promise((resolve) => setTimeout(resolve, waitBudget))]),
