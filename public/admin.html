@@ -200,8 +200,8 @@ button:focus-visible, .btn:focus-visible, a[class*="btn"]:focus-visible {
 
   <div id="dashView" style="display:none">
     <div class="head">
-      <h1>June Mini Web · Admin</h1>
-      <div style="display:flex;gap:8px">
+      <div><h1>June Mini Web · Admin</h1><p class="admin-sub">Sessions and node settings in one place.</p></div>
+      <div class="head-actions">
         <a class="btn" href="/">Pairing Page</a>
         <button class="btn" id="refreshBtn" type="button">Refresh</button>
         <button class="btn danger" id="logoutBtn" type="button">Sign Out</button>
@@ -395,6 +395,86 @@ button:hover,.btn:hover,.submit-btn:hover,.pill-link:hover,.channel-link:hover{t
 input,select,textarea{background:var(--input)!important;color:var(--text)!important;border:1px solid var(--border)!important;box-shadow:none!important}
 a{color:var(--sky)}
 .credit-footer{color:var(--sub)!important;text-shadow:none!important}
+</style>
+
+<style id="june-mini-admin-shape">
+/* Admin dashboard shaped properly: clean official, simple flat colors,
+   floating centre plate, one theme toggle, round padded buttons. */
+body{padding:28px 18px 40px!important;font-size:15px;line-height:1.5}
+.official-strip{max-width:1120px!important;margin:0 auto 18px!important;padding:4px 6px!important;display:flex!important;align-items:center!important;gap:12px!important;flex-wrap:wrap!important;letter-spacing:.12em;text-transform:uppercase;font-size:.72rem}
+.official-strip strong{font-size:.85rem;letter-spacing:.24em;color:var(--text)!important;text-shadow:none!important}
+.official-strip span{display:inline!important;color:var(--sub)!important}
+.theme-toggle{margin-left:auto!important;width:auto!important;min-height:42px!important;padding:10px 18px!important;font-size:.72rem!important;letter-spacing:.06em;text-transform:uppercase;cursor:pointer}
+.wrap{max-width:1120px!important;width:min(1120px,100%)!important;margin:0 auto 28px!important;padding:28px!important;border-radius:24px!important;background:var(--card-solid)!important;border:1px solid var(--border)!important;box-shadow:0 18px 44px rgba(0,0,0,.22)!important;transform:none!important}
+[data-theme="light"] .wrap{box-shadow:0 18px 40px rgba(37,99,235,.12)!important}
+/* header: plain inside the plate, no nested box */
+.head{padding:2px 2px 20px!important;margin:0 0 20px!important;background:transparent!important;border:0!important;border-bottom:1px solid var(--border-soft)!important;box-shadow:none!important;display:flex!important;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px}
+.head h1{font-size:1.45rem!important;font-weight:800;letter-spacing:-.02em!important;line-height:1.2!important}
+.admin-sub{color:var(--sub)!important;font-size:.86rem;margin-top:4px;text-transform:none;letter-spacing:0}
+.head-actions{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+/* stats */
+.grid{display:grid!important;grid-template-columns:repeat(4,minmax(0,1fr))!important;gap:14px!important;margin:0 0 16px!important}
+.kpi{position:relative;padding:18px!important;border-radius:16px!important;background:var(--surface)!important;border:1px solid var(--border-soft)!important;border-top:3px solid var(--accent)!important;box-shadow:none!important;overflow:hidden}
+.kpi::after,.card::before{display:none!important;content:none!important}
+.kpi-val{font-size:1.55rem!important;font-weight:800!important;letter-spacing:-.02em;color:var(--text)!important;text-shadow:none!important;overflow-wrap:anywhere;line-height:1.25}
+.kpi-lbl{font-size:.7rem!important;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--sub)!important;margin-top:6px}
+/* section cards */
+.card{position:relative;padding:22px!important;margin:0 0 16px!important;border-radius:18px!important;background:var(--surface)!important;border:1px solid var(--border-soft)!important;box-shadow:none!important}
+.card:last-child{margin-bottom:0!important}
+.card h2{font-size:1rem!important;font-weight:800;letter-spacing:-.01em;margin-bottom:6px}
+.card p{color:var(--sub)!important;line-height:1.55}
+.login-box{max-width:420px!important;margin:36px auto!important;padding:28px!important}
+.login-box h1{font-size:1.35rem!important;font-weight:800;margin-bottom:6px}
+.login-box input{margin:16px 0 14px!important}
+/* buttons: round, padded, organised */
+button,.btn,a.btn,input[type="button"],input[type="submit"]{border-radius:999px!important;min-height:46px!important;min-width:0!important;padding:12px 24px!important;display:inline-flex!important;align-items:center!important;justify-content:center!important;gap:8px;font-size:.88rem!important;font-weight:700!important;letter-spacing:.01em;text-transform:none!important;box-shadow:none!important;cursor:pointer;text-decoration:none;white-space:nowrap}
+.btn.primary,.primary,button[type="submit"]{background:var(--accent)!important;border:1px solid var(--accent)!important;color:#fff!important}
+.btn.danger{background:rgba(220,38,38,.12)!important;border:1px solid rgba(220,38,38,.45)!important;color:#f87171!important}
+[data-theme="light"] .btn.danger{color:#b91c1c!important;background:rgba(220,38,38,.08)!important}
+.btn.sky{background:rgba(37,99,235,.14)!important;border:1px solid rgba(37,99,235,.45)!important;color:var(--sky)!important}
+button:disabled,.btn:disabled{opacity:.5;cursor:not-allowed}
+button:focus-visible,.btn:focus-visible,input:focus-visible{outline:2px solid var(--accent)!important;outline-offset:2px}
+/* inputs: checkbox/switch never get text-input padding */
+input[type="text"],input[type="password"],input[type="url"],input[type="number"],input:not([type]),select,textarea{min-height:48px;padding:12px 16px!important;border-radius:14px!important;font-size:.92rem}
+input[type="checkbox"]{width:18px!important;height:18px!important;min-height:0!important;padding:0!important;margin:0 6px 0 0;vertical-align:-3px;accent-color:var(--accent);cursor:pointer}
+.switch input[type="checkbox"]{width:0!important;height:0!important;margin:0}
+label{font-size:.9rem;letter-spacing:0;text-transform:none;color:var(--text)}
+.controls,.ctrl-group,.switch-row{gap:14px!important}
+/* tables */
+.table-wrap{overflow-x:auto!important;border:1px solid var(--border-soft)!important;border-radius:14px!important;background:transparent!important;box-shadow:none!important;margin-top:12px}
+table{width:100%;min-width:680px;border-collapse:collapse!important;font-size:.88rem}
+th,td{padding:12px 14px!important;text-align:left;vertical-align:middle;border-bottom:1px solid var(--border-soft)!important}
+th{background:transparent!important;color:var(--sub)!important;font-size:.7rem!important;font-weight:700;letter-spacing:.1em;text-transform:uppercase;white-space:nowrap}
+tbody tr:last-child td{border-bottom:0!important}
+tr:hover td{background:rgba(37,99,235,.06)!important}
+td .btn,td button{min-height:38px!important;padding:8px 16px!important;font-size:.8rem!important;margin:2px 4px 2px 0}
+td[style*="display:flex"]{display:table-cell!important;white-space:nowrap}
+.badge{display:inline-block;padding:4px 11px!important;border-radius:999px!important;font-size:.72rem!important;font-weight:700;letter-spacing:.04em;text-transform:uppercase;white-space:nowrap}
+.badge.online,.badge.connected{background:rgba(22,163,74,.16)!important;color:#4ade80!important}
+[data-theme="light"] .badge.online,[data-theme="light"] .badge.connected{color:#15803d!important}
+.badge.offline,.badge.disconnected{background:rgba(220,38,38,.14)!important;color:#f87171!important}
+[data-theme="light"] .badge.offline,[data-theme="light"] .badge.disconnected{color:#b91c1c!important}
+.badge.proxy,.badge.direct{background:rgba(37,99,235,.15)!important;color:var(--sky)!important}
+.badge.pairing,.badge.connecting{background:rgba(217,119,6,.16)!important;color:#fbbf24!important}
+[data-theme="light"] .badge.pairing,[data-theme="light"] .badge.connecting{color:#b45309!important}
+.badge.ver{background:var(--border-soft)!important;color:var(--sub)!important;text-transform:none}
+.info-banner{border-radius:14px!important;padding:14px 16px!important;margin-top:14px}
+.credit-footer{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace!important;text-align:center;color:var(--sub)!important;font-size:.78rem;margin:4px auto 0!important}
+@media(max-width:860px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}}
+@media(max-width:640px){
+  body{padding:18px 12px 30px!important}
+  .wrap{padding:18px!important;border-radius:20px!important}
+  .official-strip{justify-content:flex-start!important;text-align:left!important}
+  .official-strip span:last-of-type{display:none!important}
+  .theme-toggle{margin-left:auto!important}
+  .head{flex-direction:column;align-items:stretch}
+  .head-actions{display:flex}
+  .head-actions .btn{flex:1}
+  .card{padding:18px!important}
+  .login-box{margin:18px auto!important;padding:22px!important}
+  button,.btn{padding:12px 20px!important}
+}
+@media(max-width:420px){.grid{grid-template-columns:minmax(0,1fr)!important}}
 </style>
 </body>
 </html>
