@@ -9636,28 +9636,89 @@ test('48. In-Chat Deleted Message & Sticker Recovery: preserves raw sticker/text
         const pageRows = dbStore.pageBefore([jid], Number.MAX_SAFE_INTEGER, 10);
         const textRow = pageRows.find((r) => r.id === '3EB0TEXT0000002');
         assert.strictEqual(textRow?.text, 'Secret message before delete', 'Revoke stub text never overwrites captured original text');
+        assert.ok(dbStore.getRawByMsgId('3EB0STICKER0001')?.message?.stickerMessage, 'getRawByMsgId finds deleted sticker across LID/PN aliases');
         dbStore.close();
 
-        // 3. Frontend helpers: hasRecoverableDeletedContent, deletedRecoveryLabel, live delete preservation & fixed /api/media?id= download link
-        const msgJs = fs.readFileSync(path.join(__dirname, '../src/webchat/public/js/messages.js'), 'utf8');
-        const fn1 = msgJs.match(/export function hasRecoverableDeletedContent\(m\)[\s\S]*?\n\}/);
-        const fn2 = msgJs.match(/export function deletedRecoveryLabel\(m\)[\s\S]*?\n\}/);
-        assert.ok(fn1 && fn2, 'messages.js exports recovery helpers');
-        const sb = {};
-        vm.runInNewContext(
-            `${fn1[0].replace(/^export\s+/, '')}\n${fn2[0].replace(/^export\s+/, '')}\nthis.hasRecoverableDeletedContent = hasRecoverableDeletedContent; this.deletedRecoveryLabel = deletedRecoveryLabel;`,
-            sb
-        );
+        // 3. Full HTTP GET /api/messages integration test (including enrichQuotedNames + post-restart SQLite reload!)
+        const srvDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-recover-http-'));
+        const mock = createMockSocketFactory();
+        const phone = '2348099887766';
+        const srv = await startServer({
+            port: 0,
+            host: '127.0.0.1',
+            dataDir: srvDir,
+            maxSessions: 5,
+            socketFactory: mock.factory,
+            silent: true,
+        });
+        try {
+            const base = `http://127.0.0.1:${srv.port}`;
+            const pairRes = await reqJson(base, '/api/hub/pair', {
+                method: 'POST',
+                body: { phone, password: 'test-password-48' },
+            });
+            assert.strictEqual(pairRes.status, 200);
+            const sock = mock.sockets.get(phone);
+            sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
+            sock.ev.emit('connection.update', { connection: 'open' });
+            const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pairRes.json.pairToken } });
+            const cookie = claim.cookie;
+            await new Promise((r) => setTimeout(r, 60));
+            const peerJid = '2348011112222@s.whatsapp.net';
 
-        assert.strictEqual(sb.hasRecoverableDeletedContent(dto), true, 'Deleted sticker with saved media is recoverable');
-        assert.strictEqual(sb.deletedRecoveryLabel(dto), 'Recover sticker');
-        assert.strictEqual(sb.hasRecoverableDeletedContent({ deleted: true, text: 'Secret message before delete' }), true, 'Deleted captured text is recoverable');
-        assert.strictEqual(sb.deletedRecoveryLabel({ deleted: true, text: 'Secret message before delete' }), 'Recover message');
-        assert.strictEqual(sb.hasRecoverableDeletedContent({ deleted: true, text: 'This message was deleted' }), false, 'Uncaptured revoke-only stub is not flagged recoverable');
-        assert.strictEqual(sb.hasRecoverableDeletedContent({ deleted: false, text: 'Normal' }), false);
+            sock.ev.emit('messages.upsert', {
+                type: 'notify',
+                messages: [
+                    { ...stickerMsg, key: { ...stickerMsg.key, remoteJid: peerJid } },
+                    { ...textMsg, key: { ...textMsg.key, remoteJid: peerJid } },
+                ],
+            });
+            await new Promise((r) => setTimeout(r, 80));
+            // Revoke both for everyone
+            sock.ev.emit('messages.update', [
+                { key: { remoteJid: peerJid, id: '3EB0STICKER0001', fromMe: false }, update: { message: null, messageStubType: 1 } },
+                { key: { remoteJid: peerJid, id: '3EB0TEXT0000002', fromMe: false }, update: { message: null, messageStubType: 1 } },
+            ]);
+            await new Promise((r) => setTimeout(r, 80));
+            // Clear RAM store to simulate a full VPS restart (served strictly from SQLite webchat_raw + webchat_messages!)
+            srv.sessionManager.getSession(phone)?.store?.clear?.();
 
-        assert.ok(!/m\.deleted = true;\s*m\.text = '';\s*m\.media = null;/.test(msgJs), 'applyLiveMessageDelete keeps captured text/media intact for immediate recovery');
-        assert.ok(msgJs.includes('&id=${encodeURIComponent(m.id)}&download=1'), 'Download context action uses /api/media?jid=...&id=...&download=1');
+            const res = await reqJson(base, `/api/messages?jid=${encodeURIComponent(peerJid)}&limit=50`, { cookie });
+            assert.strictEqual(res.status, 200);
+            const apiSticker = (res.json.messages || []).find((m) => m.id === '3EB0STICKER0001');
+            const apiText = (res.json.messages || []).find((m) => m.id === '3EB0TEXT0000002');
+            assert.strictEqual(apiSticker?.deleted, true);
+            assert.strictEqual(apiSticker?.text, 'This message was deleted', 'Top-level deleted text remains masked by default');
+            assert.strictEqual(apiSticker?.media, null, 'Top-level deleted media remains masked by default');
+            assert.strictEqual(apiSticker?.recovered?.media?.kind, 'sticker', 'GET /api/messages preserves deleted sticker in dto.recovered');
+            assert.strictEqual(apiText?.deleted, true);
+            assert.strictEqual(apiText?.text, 'This message was deleted');
+            assert.strictEqual(apiText?.recovered?.text, 'Secret message before delete', 'GET /api/messages preserves deleted text in dto.recovered');
+
+            // 4. Frontend helpers on the ACTUAL HTTP DTO returned by /api/messages
+            const msgJs = fs.readFileSync(path.join(__dirname, '../src/webchat/public/js/messages.js'), 'utf8');
+            const fn1 = msgJs.match(/export function hasRecoverableDeletedContent\(m\)[\s\S]*?\n\}/);
+            const fn2 = msgJs.match(/export function deletedRecoveryLabel\(m\)[\s\S]*?\n\}/);
+            assert.ok(fn1 && fn2, 'messages.js exports recovery helpers');
+            const sb = {};
+            vm.runInNewContext(
+                `${fn1[0].replace(/^export\s+/, '')}\n${fn2[0].replace(/^export\s+/, '')}\nthis.hasRecoverableDeletedContent = hasRecoverableDeletedContent; this.deletedRecoveryLabel = deletedRecoveryLabel;`,
+                sb
+            );
+
+            assert.strictEqual(sb.hasRecoverableDeletedContent(apiSticker), true, 'HTTP deleted sticker DTO is recoverable');
+            assert.strictEqual(sb.deletedRecoveryLabel(apiSticker), 'Recover sticker');
+            assert.strictEqual(sb.hasRecoverableDeletedContent(apiText), true, 'HTTP deleted text DTO is recoverable');
+            assert.strictEqual(sb.deletedRecoveryLabel(apiText), 'Recover message');
+            assert.strictEqual(sb.hasRecoverableDeletedContent({ deleted: true, text: 'This message was deleted' }), false, 'Uncaptured revoke-only stub is not flagged recoverable');
+            assert.strictEqual(sb.hasRecoverableDeletedContent({ deleted: false, text: 'Normal' }), false);
+
+            assert.ok(msgJs.includes('m.recovered = {'), 'applyLiveMessageDelete snapshots captured content into m.recovered');
+            assert.ok(msgJs.includes('&id=${encodeURIComponent(actM.id)}&download=1'), 'Download context action uses /api/media?jid=...&id=...&download=1');
+        } finally {
+            await srv.stop().catch(() => {});
+            fs.rmSync(srvDir, { recursive: true, force: true });
+        }
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }

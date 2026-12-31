@@ -899,6 +899,9 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     const getRawStmt = db.prepare(
         'SELECT body FROM webchat_raw WHERE chat_jid = ? AND msg_id = ?'
     );
+    const getRawByMsgIdStmt = db.prepare(
+        'SELECT chat_jid, body FROM webchat_raw WHERE msg_id = ? LIMIT 1'
+    );
     const getIndexedStmt = db.prepare(
         'SELECT chat_jid, msg_id, from_me, sender, text, ts FROM webchat_messages WHERE chat_jid = ? AND msg_id = ? AND deleted = 0'
     );
@@ -918,6 +921,12 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     function getRaw(chatJid, msgId) {
         try {
             const row = getRawStmt.get(String(chatJid), String(msgId));
+            return row ? JSON.parse(row.body, rawReviver) : null;
+        } catch (_) { return null; }
+    }
+    function getRawByMsgId(msgId) {
+        try {
+            const row = getRawByMsgIdStmt.get(String(msgId));
             return row ? JSON.parse(row.body, rawReviver) : null;
         } catch (_) { return null; }
     }
@@ -2598,6 +2607,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         getIndexed,
         saveRaw,
         getRaw,
+        getRawByMsgId,
         statusPosters,
         statusItems,
         countStatusesSince,

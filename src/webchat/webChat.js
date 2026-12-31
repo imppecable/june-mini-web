@@ -4471,6 +4471,13 @@ function attachChatUI(app, deps) {
                 if (raw) { msg = raw; foundJid = cj; break; }
             }
         }
+        if (!msg && typeof chatStore.getRawByMsgId === 'function') {
+            const raw = chatStore.getRawByMsgId(msgId);
+            if (raw) {
+                msg = raw;
+                foundJid = raw?.key?.remoteJid || jid;
+            }
+        }
         if (!msg) return { error: 404, message: 'message not in recent store (media expired)' };
         let media = extractMedia(unwrapMessage(msg.message || {}));
         if (!media) return { error: 400, message: 'not a media message' };
@@ -9285,6 +9292,9 @@ function attachChatUI(app, deps) {
                 if (raw) break;
             }
         }
+        if (!raw && r.id && typeof chatStore.getRawByMsgId === 'function') {
+            raw = chatStore.getRawByMsgId(r.id);
+        }
         if (raw) {
             const dto = slimMessage(raw, meta, mine, { resolveName: resolveStubActorName });
             if (!dto.ts && r.ts) dto.ts = r.ts;
@@ -10039,7 +10049,44 @@ function attachChatUI(app, deps) {
                     d.question = { ...d.question, targetMsgId: targetId };
                 }
             }
-            if (d.deleted) { d.text = 'This message was deleted'; d.media = null; d.viewOnce = null; d.poll = null; }
+            if (d.deleted) {
+                const origText = typeof d.text === 'string' ? d.text.trim() : '';
+                const isPlaceholderText = !origText || /^(this message was deleted|you deleted this message|message deleted|· unsupported message ·)$/i.test(origText);
+                const hasRecoverable = Boolean(
+                    d.media ||
+                    d.viewOnce ||
+                    d.poll ||
+                    d.event ||
+                    (Array.isArray(d.contacts) && d.contacts.length) ||
+                    d.callLog ||
+                    d.groupInvite ||
+                    d.statusMention ||
+                    !isPlaceholderText
+                );
+                if (hasRecoverable) {
+                    d.recovered = {
+                        text: isPlaceholderText ? '' : (d.text || ''),
+                        media: d.media || null,
+                        viewOnce: d.viewOnce || null,
+                        poll: d.poll || null,
+                        event: d.event || null,
+                        contacts: d.contacts || null,
+                        quoted: d.quoted || null,
+                        linkPreview: d.linkPreview || null,
+                        groupInvite: d.groupInvite || null,
+                        statusMention: d.statusMention || null,
+                        callLog: d.callLog || null,
+                        mentions: Array.isArray(d.mentions) ? d.mentions : [],
+                        mentionMap: d.mentionMap || null,
+                        forwarded: !!d.forwarded,
+                        channel: d.channel || null,
+                    };
+                }
+                d.text = 'This message was deleted';
+                d.media = null;
+                d.viewOnce = null;
+                d.poll = null;
+            }
         }
     }
 
