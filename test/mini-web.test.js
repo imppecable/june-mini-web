@@ -8534,6 +8534,268 @@ test('42. Saved Contact Name Priority over @username + Boot Auto-Heal + Status Q
     }
 });
 
+test('43. VoIP Relay Transport Fix: Android plain-UDP auto-routing, isolated events proxy (no premature onClose), ack-without-relay diagnostics & WhatsApp relay SDP parity', async () => {
+    const EventEmitter = require('events');
+    const vm = require('vm');
+    const {
+        createVoipBridge,
+        createJuneVoipHost,
+        detectRelayAuthToken,
+        isAndroidSession,
+        dialWithIsolatedEvents,
+        formatVoipErrorMessage,
+    } = require('../src/webchat/voipBridge');
+
+    // 1) detectRelayAuthToken classifies Android (no <auth_token>) vs Desktop/Web (<auth_token>) vs no <relay>
+    assert.equal(
+        detectRelayAuthToken({
+            tag: 'ack',
+            attrs: { class: 'call', id: 'c1' },
+            content: [{ tag: 'relay', attrs: {}, content: [{ tag: 'te', attrs: {}, content: Buffer.from([1]) }, { tag: 'token', attrs: {}, content: Buffer.from([2]) }] }],
+        }),
+        false,
+        'Android <relay> without <auth_token> detected as plain-UDP (false)'
+    );
+    assert.equal(
+        detectRelayAuthToken({
+            tag: 'ack',
+            attrs: { class: 'call', id: 'c2' },
+            content: [{ tag: 'relay', attrs: {}, content: [{ tag: 'te', attrs: {} }, { tag: 'auth_token', attrs: {}, content: Buffer.from('tok') }] }],
+        }),
+        true,
+        'Web/Desktop <relay> with <auth_token> detected as DataChannel (true)'
+    );
+    assert.equal(
+        detectRelayAuthToken({ tag: 'ack', attrs: { class: 'call', id: 'c3', error: '475' }, content: [] }),
+        null,
+        'Call <ack> without <relay> returns null'
+    );
+
+    // 2) isAndroidSession detects Browsers.android('13') vs Browsers.macOS('Chrome')
+    assert.equal(isAndroidSession({ ws: { config: { browser: ['13', 'Android', ''] } } }), true);
+    assert.equal(isAndroidSession({ ws: { config: { browser: ['Mac OS', 'Chrome', '14.4.1'] } } }), false);
+
+    // 3) dialWithIsolatedEvents suppresses pre-open onClose (openRelay failure leak) and forwards post-open events
+    let wasmClosedBeforeOpen = false;
+    await assert.rejects(
+        () => dialWithIsolatedEvents(
+            (_ep, ev) => {
+                ev.onClose('Timed out opening the relay channel');
+                return Promise.reject(new Error('Timed out opening the relay channel'));
+            },
+            { ip: '157.240.1.1', port: 3478, iceUfrag: 'u', icePwd: 'p' },
+            { onPacket: () => {}, onClose: () => { wasmClosedBeforeOpen = true; } }
+        ),
+        /Timed out opening/
+    );
+    assert.equal(wasmClosedBeforeOpen, false, 'Pre-open onClose from failed nodeDialer must NOT fire WASM events.onClose');
+
+    let rxPkt = null;
+    let closeReason = null;
+    let capturedProxyEv = null;
+    const okChan = await dialWithIsolatedEvents(
+        (_ep, ev) => {
+            capturedProxyEv = ev;
+            return Promise.resolve({ send: () => {}, close: () => {} });
+        },
+        { ip: '157.240.1.1', port: 3478, iceUfrag: 'u', icePwd: 'p' },
+        {
+            onPacket: (p) => { rxPkt = p; },
+            onClose: (r) => { closeReason = r; },
+        }
+    );
+    assert.ok(okChan);
+    capturedProxyEv.onPacket(new Uint8Array([9, 8, 7]));
+    capturedProxyEv.onClose('peer_closed');
+    assert.deepEqual([...rxPkt], [9, 8, 7], 'Post-open packets forwarded to WASM');
+    assert.equal(closeReason, 'peer_closed', 'Post-open onClose forwarded to WASM');
+
+    // 4) createJuneVoipHost watchAck calls onRelayObserved & onCallAckWithoutRelay accurately
+    const fakeWs = new EventEmitter();
+    fakeWs.isOpen = true;
+    const fakeEv = new EventEmitter();
+    const observed = [];
+    const missingRelays = [];
+    const host = createJuneVoipHost(
+        {
+            authState: { creds: { me: { id: '2348000000000:1@s.whatsapp.net' } } },
+            ws: fakeWs,
+            ev: fakeEv,
+            signalRepository: {},
+        },
+        { encodeBinaryNode: (n) => Buffer.from(JSON.stringify(n)) },
+        async () => {},
+        {
+            onRelayObserved: (hasAuth) => observed.push(hasAuth),
+            onCallAckWithoutRelay: (id, node) => missingRelays.push({ id, error: node.attrs?.error }),
+        }
+    );
+    const w1 = host.watchAck('REQ_UDP');
+    fakeWs.emit('TAG:REQ_UDP', {
+        tag: 'ack',
+        attrs: { class: 'call', id: 'REQ_UDP' },
+        content: [{ tag: 'relay', attrs: {}, content: [{ tag: 'te', attrs: {} }] }],
+    });
+    await w1.promise;
+    const w2 = host.watchAck('REQ_NORELAY');
+    fakeWs.emit('TAG:REQ_NORELAY', {
+        tag: 'ack',
+        attrs: { class: 'call', id: 'REQ_NORELAY', error: '429' },
+        content: [],
+    });
+    await w2.promise;
+    assert.deepEqual(observed, [false], 'watchAck observed Android no-auth_token <relay>');
+    assert.deepEqual(missingRelays, [{ id: 'REQ_NORELAY', error: '429' }], 'watchAck logged call ack missing <relay>');
+    assert.match(
+        formatVoipErrorMessage(new Error('call media failed: mediaSetupFailed (the server acked the offer but carried no relay)')),
+        /did not return a media relay/i,
+        'formatVoipErrorMessage makes no-relay ack error actionable'
+    );
+
+    // 5) Full createVoipBridge routing: Android session uses UDP; Desktop session falls back from nodeDialer to browser without leaking onClose
+    let dialRelayFn = null;
+    let udpCalls = 0;
+    let nodeCalls = 0;
+    let browserRelayOpenCalled = 0;
+    const makeFakeRuntime = () => ({
+        wasm: {
+            VoipEngine: class {
+                constructor(h) { dialRelayFn = h.dialRelay; }
+                disconnect() {}
+            },
+        },
+        Call: EventEmitter,
+        CallStatus: { Offering: 'offering', Ringing: 'ringing', Active: 'active', Ended: 'ended' },
+        AudioResource: class { constructor() {} },
+        createAudioPlayer: () => ({ play() {}, stop() {} }),
+        hasNodeDatachannel: true,
+        createUdpDialer: () => async () => {
+            udpCalls++;
+            return { send() {}, close() {} };
+        },
+        createNodeDatachannelDialer: () => async (_ep, ev) => {
+            nodeCalls++;
+            // Simulate baileys-voip openRelay unconditionally firing onClose on timeout!
+            ev.onClose('Timed out opening the relay channel');
+            throw new Error('Timed out opening the relay channel');
+        },
+        openRelay: (events, _opts, start) => {
+            browserRelayOpenCalled++;
+            return new Promise((resolve) => {
+                start({
+                    open: () => {},
+                    packet: (p) => events.onPacket?.(p),
+                    fail: () => {},
+                    close: () => events.onClose?.(),
+                });
+                resolve({ send() {}, close() {} });
+            });
+        },
+        baileysMod: { encodeBinaryNode: (n) => Buffer.from(JSON.stringify(n)) },
+    });
+
+    // 5a) Android socket -> dials plain UDP directly (zero node-datachannel calls!)
+    const androidSock = {
+        ws: Object.assign(new EventEmitter(), { isOpen: true, config: { browser: ['13', 'Android', ''] } }),
+        ev: new EventEmitter(),
+        authState: { creds: { me: { id: '2348000000000:1@s.whatsapp.net' } } },
+        signalRepository: {},
+        setCallStanzaHandler: () => {},
+    };
+    const bridgeAndroid = createVoipBridge({
+        getSock: () => androidSock,
+        voipRuntimeOverride: makeFakeRuntime,
+        log: () => {},
+    });
+    await bridgeAndroid.attachSocket(androidSock);
+    assert.equal(bridgeAndroid.snapshotState().hasServerRelay, true, 'hasServerRelay true when UDP dialer available');
+    let androidWasmClosed = false;
+    await dialRelayFn(
+        { ip: '157.240.10.2', port: 3478, iceUfrag: 'tok', icePwd: 'pwd' },
+        { onPacket: () => {}, onClose: () => { androidWasmClosed = true; } }
+    );
+    assert.equal(udpCalls, 1, 'Android session dialed plain UDP immediately');
+    assert.equal(nodeCalls, 0, 'Android session did NOT waste time on DTLS node-datachannel');
+    assert.equal(androidWasmClosed, false);
+    await bridgeAndroid.destroy();
+
+    // 5b) Desktop socket with <relay><auth_token> -> nodeDialer fails & fires onClose, suppressed, browser relay succeeds!
+    const desktopSock = {
+        ws: Object.assign(new EventEmitter(), { isOpen: true, config: { browser: ['Mac OS', 'Chrome', '14.4.1'] } }),
+        ev: new EventEmitter(),
+        authState: { creds: { me: { id: '2348000000000:1@s.whatsapp.net' } } },
+        signalRepository: {},
+        setCallStanzaHandler: () => {},
+    };
+    const bridgeDesktop = createVoipBridge({
+        getSock: () => desktopSock,
+        voipRuntimeOverride: makeFakeRuntime,
+        log: () => {},
+    });
+    await bridgeDesktop.attachSocket(desktopSock);
+    // Attach a mock browser WS client so browser relay fallback is eligible
+    const mockBrowserWs = new EventEmitter();
+    mockBrowserWs.readyState = 1;
+    mockBrowserWs._juneSupportsBrowserRelay = true;
+    mockBrowserWs.send = () => {};
+    mockBrowserWs.close = () => {};
+    bridgeDesktop.attachWs(mockBrowserWs);
+
+    let desktopWasmClosed = false;
+    await dialRelayFn(
+        { ip: '157.240.10.3', port: 3478, iceUfrag: 'u1', icePwd: 'p1' },
+        { onPacket: () => {}, onClose: () => { desktopWasmClosed = true; } }
+    );
+    assert.equal(nodeCalls, 1, 'Desktop session tried node-datachannel first');
+    assert.equal(browserRelayOpenCalled, 1, 'Desktop session fell back to browser relay after nodeDialer timeout');
+    assert.equal(desktopWasmClosed, false, 'nodeDialer failure did NOT leak onClose into Rust WASM before browser fallback');
+    await bridgeDesktop.destroy();
+
+    // 6) Verify public/js/voip.js buildRelayAnswerSdp matches baileys-voip/dist/relay/sdp.js exactly
+    const voipJsSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'webchat', 'public', 'js', 'voip.js'), 'utf8');
+    assert.match(voipJsSrc, /const RELAY_CHANNEL_LABEL = 'pre-negotiated';/, 'Browser relay uses WhatsApp pre-negotiated DataChannel label');
+    const sdpBlockMatch = voipJsSrc.match(/const RELAY_FINGERPRINT =[\s\S]*?function buildRelayAnswerSdp[\s\S]*?\n\}/);
+    assert.ok(sdpBlockMatch, 'Found buildRelayAnswerSdp in public/js/voip.js');
+    const sandbox = {};
+    vm.runInNewContext(`${sdpBlockMatch[0]}; this.buildRelayAnswerSdp = buildRelayAnswerSdp;`, sandbox);
+    const sampleOffer = [
+        'v=0',
+        'o=- 123 2 IN IP4 127.0.0.1',
+        's=-',
+        't=0 0',
+        'a=group:BUNDLE 0',
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+        'c=IN IP4 0.0.0.0',
+        'a=ice-ufrag:localufrag',
+        'a=ice-pwd:localpassword1234567890',
+        'a=ice-options:trickle',
+        'a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00',
+        'a=setup:actpass',
+        'a=mid:0',
+        'a=sctp-port:5000',
+        'a=max-message-size:262144',
+        'a=candidate:1 1 udp 2122260223 192.168.1.2 54321 typ host',
+        'a=end-of-candidates',
+        '',
+    ].join('\r\n');
+    const ans = sandbox.buildRelayAnswerSdp(sampleOffer, {
+        ip: '157.240.22.53',
+        port: 3478,
+        iceUfrag: 'relayUfrag',
+        icePwd: 'relayPwdSecret123456',
+    });
+    assert.match(ans, /a=fingerprint:sha-256 F9:CA:0C:98:A3:CC:71:D6:42:CE:5A:E2:53:D2:15:20:D3:1B:BA:D8:57:A4:F0:AF:BE:0B:FB:F3:6B:0C:A0:68/, 'Uses WhatsApp fixed relay SHA-256 fingerprint');
+    assert.doesNotMatch(ans, /11:22:33:44/, 'Never echoes browser local offer fingerprint');
+    assert.match(ans, /\r\na=setup:passive\r\n/, 'Uses a=setup:passive matching WhatsApp relay DTLS role');
+    assert.doesNotMatch(ans, /a=setup:active/, 'Never sets a=setup:active');
+    assert.match(ans, /\r\na=max-message-size:1500\r\n/, 'Rewrites max-message-size to 1500');
+    assert.doesNotMatch(ans, /a=ice-options:/, 'Strips a=ice-options:');
+    assert.doesNotMatch(ans, /192\.168\.1\.2/, 'Strips browser local candidates');
+    assert.match(ans, /a=candidate:2 1 udp 2122262783 157\.240\.22\.53 3478 typ host generation 0 network-cost 5/, 'Includes advertised relay port candidate');
+    assert.match(ans, /a=candidate:3 1 udp 2122262782 157\.240\.22\.53 3480 typ host generation 0 network-cost 5/, 'Includes port 3480 fallback candidate');
+});
+
+
 
 
 

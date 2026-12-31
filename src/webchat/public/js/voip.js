@@ -76,43 +76,44 @@ let activeTimer = null;
 // Browser WebRTC relay connections (relayId -> { pc, dc })
 const browserRelays = new Map();
 
-/* ── WhatsApp Relay Answer SDP (mirrors baileys-voip dist/relay/sdp.js) ─── */
+/* ── WhatsApp Relay Answer SDP (matches baileys-voip dist/relay/sdp.js) ─── */
+const RELAY_FINGERPRINT = 'F9:CA:0C:98:A3:CC:71:D6:42:CE:5A:E2:53:D2:15:20:D3:1B:BA:D8:57:A4:F0:AF:BE:0B:FB:F3:6B:0C:A0:68';
+const WEB_CLIENT_RELAY_PORT = 3480;
+const RELAY_CHANNEL_LABEL = 'pre-negotiated';
+
 function buildRelayAnswerSdp(offerSdp, endpoint) {
-  const lines = String(offerSdp || '').split(/\r?\n/);
-  const setupLine = lines.find((l) => l.startsWith('a=setup:')) || '';
-  const setup = setupLine.includes('actpass') ? 'active' : 'passive';
-  const fp = lines.find((l) => l.startsWith('a=fingerprint:')) || '';
-  const midLine = lines.find((l) => l.startsWith('a=mid:')) || 'a=mid:0';
-  const sctpLine = lines.find((l) => l.startsWith('a=sctp-port:')) || 'a=sctp-port:5000';
-  const maxMsgLine = lines.find((l) => l.startsWith('a=max-message-size:'));
-  const family = String(endpoint.ip || '').includes(':') ? 'IP6' : 'IP4';
-  const basePort = Number(endpoint.port) || 3478;
-  const ports = [basePort, 3480].filter((p, i, a) => p > 0 && a.indexOf(p) === i);
-  const candidates = ports.map(
-    (p, idx) => `a=candidate:${idx + 1} 1 udp ${2130706431 - idx} ${endpoint.ip} ${p} typ host`
-  );
-  const out = [
-    'v=0',
-    `o=- 0 0 IN ${family} ${endpoint.ip}`,
-    's=-',
-    't=0 0',
-    `a=group:BUNDLE ${midLine.slice(6)}`,
-    'a=msid-semantic: WMS',
-    'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
-    `c=IN ${family} ${endpoint.ip}`,
-    `a=ice-ufrag:${endpoint.iceUfrag}`,
-    `a=ice-pwd:${endpoint.icePwd}`,
-    'a=ice-options:trickle',
-    fp,
-    `a=setup:${setup}`,
-    midLine,
-    sctpLine,
-    ...(maxMsgLine ? [maxMsgLine] : []),
-    ...candidates,
-    'a=end-of-candidates',
-    '',
-  ];
-  return out.join('\r\n');
+  const ip = String(endpoint?.ip || '');
+  const port = Number(endpoint?.port);
+  const iceUfrag = String(endpoint?.iceUfrag || '');
+  const icePwd = String(endpoint?.icePwd || '');
+  if (!/^[\da-f:.]+$/i.test(ip) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('Invalid relay address');
+  }
+  if (!/^\S+$/.test(iceUfrag) || !/^\S+$/.test(icePwd)) {
+    throw new Error('Invalid relay ICE credentials');
+  }
+  const ports = port === WEB_CLIENT_RELAY_PORT ? [port] : [port, WEB_CLIENT_RELAY_PORT];
+  return String(offerSdp || '')
+    .trimEnd()
+    .split(/\r?\n/)
+    .filter((line) => !/^a=(?:candidate:|end-of-candidates$|ice-options:)/.test(line))
+    .map((line) => {
+      if (line === 'a=setup:actpass') return 'a=setup:passive';
+      if (line.startsWith('a=ice-ufrag:')) return `a=ice-ufrag:${iceUfrag}`;
+      if (line.startsWith('a=ice-pwd:')) return `a=ice-pwd:${icePwd}`;
+      if (line.startsWith('a=fingerprint:')) return `a=fingerprint:sha-256 ${RELAY_FINGERPRINT}`;
+      if (line.startsWith('a=max-message-size:')) return 'a=max-message-size:1500';
+      return line;
+    })
+    .concat(
+      ...ports.map(
+        (candidatePort, index) =>
+          `a=candidate:${index + 2} 1 udp ${2122262783 - index} ${ip} ${candidatePort} typ host generation 0 network-cost 5`
+      ),
+      'a=end-of-candidates',
+      ''
+    )
+    .join('\r\n');
 }
 
 function openBrowserRelay(relayId, endpoint) {
@@ -121,8 +122,8 @@ function openBrowserRelay(relayId, endpoint) {
     wsSendJson({ type: 'relay_closed', relayId, reason: 'RTCPeerConnection unavailable in browser' });
     return;
   }
-  const pc = new RTCPeerConnection({ iceServers: [] });
-  const dc = pc.createDataChannel('whatsapp-relay', {
+  const pc = new RTCPeerConnection();
+  const dc = pc.createDataChannel(RELAY_CHANNEL_LABEL, {
     negotiated: true,
     id: 0,
     ordered: false,
@@ -147,6 +148,7 @@ function openBrowserRelay(relayId, endpoint) {
   };
   dc.onmessage = (ev) => {
     if (entry.closed || !wsReady || !ws) return;
+    if (!(ev.data instanceof ArrayBuffer)) return;
     const pkt = new Uint8Array(ev.data);
     const idBytes = new TextEncoder().encode(relayId);
     const frame = new Uint8Array(2 + idBytes.length + pkt.length);
@@ -157,17 +159,24 @@ function openBrowserRelay(relayId, endpoint) {
     try { ws.send(frame); } catch (_) {}
   };
   dc.onclose = () => notifyClosed();
-  dc.onerror = () => notifyClosed('DataChannel error');
+  dc.onerror = () => notifyClosed('Relay data channel failed');
   pc.onconnectionstatechange = () => {
-    if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-      notifyClosed(`ICE ${pc.connectionState}`);
-    }
+    if (pc.connectionState === 'failed') notifyClosed('Relay peer connection failed');
+    if (pc.connectionState === 'closed') notifyClosed();
+  };
+  pc.oniceconnectionstatechange = () => {
+    if (pc.iceConnectionState === 'failed') notifyClosed('Relay ICE connection failed');
   };
 
   pc.createOffer()
-    .then((offer) => pc.setLocalDescription(offer).then(() => offer))
     .then((offer) => {
-      const answerSdp = buildRelayAnswerSdp(pc.localDescription?.sdp || offer.sdp, endpoint);
+      if (entry.closed) return null;
+      if (!offer?.sdp) throw new Error('Missing relay offer SDP');
+      return pc.setLocalDescription(offer).then(() => offer);
+    })
+    .then((offer) => {
+      if (!offer || entry.closed) return;
+      const answerSdp = buildRelayAnswerSdp(offer.sdp, endpoint);
       return pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
     })
     .catch((err) => notifyClosed(err?.message || 'Relay handshake failed'));

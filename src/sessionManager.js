@@ -418,7 +418,11 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                 authStore.revokeUserCookie(req, res);
                 res.json({ ok: true });
             },
-            log: () => {},
+            log: (msg) => {
+                if (typeof msg === 'string' && msg.startsWith('[voip]')) {
+                    console.log(msg);
+                }
+            },
         });
 
         const miniBot = createMiniBot({

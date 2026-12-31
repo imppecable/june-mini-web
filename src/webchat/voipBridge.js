@@ -114,6 +114,7 @@ async function loadVoipModules() {
             videoPlayerMod,
             annexbMod,
             relayNodeMod,
+            relayUdpMod,
             relayConnMod,
         ] = await Promise.all([
             imp('wasm.js'),
@@ -125,21 +126,26 @@ async function loadVoipModules() {
             imp('video-player.js'),
             imp('annexb.js'),
             imp('relay/node.js'),
+            imp('relay/udp.js').catch(() => null),
             imp('relay/connection.js'),
         ]);
 
         const wasm = await wasmMod.loadEngine();
         const baileysMod = await loadBaileysModule();
 
-        // Check whether node-datachannel is loadable so we know whether server-side relay works.
+        // Check whether node-datachannel is loadable so we know whether server-side DTLS relay works.
         let hasNodeDatachannel = false;
         try {
             const ndcEntry = resolvePackageEntry('node-datachannel');
             if (ndcEntry) {
-                const ndcUrl = fs.statSync(ndcEntry).isDirectory()
-                    ? pathToFileURL(path.join(ndcEntry, 'dist', 'esm', 'index.mjs')).href
-                    : pathToFileURL(ndcEntry).href;
-                await import(ndcUrl).catch(() => import('node-datachannel'));
+                if (fs.statSync(ndcEntry).isDirectory()) {
+                    const esmLib = path.join(ndcEntry, 'dist', 'esm', 'lib', 'index.mjs');
+                    const esmRoot = path.join(ndcEntry, 'dist', 'esm', 'index.mjs');
+                    const target = fs.existsSync(esmLib) ? esmLib : esmRoot;
+                    await import(pathToFileURL(target).href).catch(() => import('node-datachannel'));
+                } else {
+                    await import(pathToFileURL(ndcEntry).href).catch(() => import('node-datachannel'));
+                }
                 hasNodeDatachannel = true;
             } else {
                 await import('node-datachannel');
@@ -165,6 +171,7 @@ async function loadVoipModules() {
             nalType: annexbMod.nalType,
             splitNalUnits: annexbMod.splitNalUnits,
             createNodeDatachannelDialer: relayNodeMod.createNodeDatachannelDialer,
+            createUdpDialer: relayUdpMod?.createUdpDialer || null,
             openRelay: relayConnMod.openRelay,
             baileysMod,
             hasNodeDatachannel,
@@ -180,10 +187,105 @@ async function loadVoipModules() {
 const installedCallHandlers = new WeakMap();
 
 /**
+ * Inspects a decoded WhatsApp binary node (<ack> or <call>) for a <relay> child
+ * and reports whether it carries WebRTC DataChannel credentials (<auth_token>).
+ *
+ * Returns:
+ *   - true  : <relay> carries <auth_token> (Web/Desktop DTLS DataChannel relay)
+ *   - false : <relay> carries NO <auth_token> (Android login -> plain UDP relay)
+ *   - null  : no <relay> subtree present in this stanza
+ */
+function detectRelayAuthToken(node) {
+    if (!node || typeof node !== 'object') return null;
+    const stack = [node];
+    let foundRelay = false;
+    let hasAuthToken = false;
+    while (stack.length) {
+        const cur = stack.pop();
+        if (!cur || typeof cur !== 'object') continue;
+        if (cur.tag === 'relay') {
+            foundRelay = true;
+            const inner = [cur];
+            while (inner.length) {
+                const sub = inner.pop();
+                if (!sub || typeof sub !== 'object') continue;
+                if (sub.tag === 'auth_token' || sub.tag === 'auth_tokens') {
+                    hasAuthToken = true;
+                }
+                if (Array.isArray(sub.content)) {
+                    for (const child of sub.content) inner.push(child);
+                }
+            }
+            continue;
+        }
+        if (Array.isArray(cur.content)) {
+            for (const child of cur.content) stack.push(child);
+        }
+    }
+    return foundRelay ? hasAuthToken : null;
+}
+
+/**
+ * Returns true when the Baileys socket is connected with an Android UserAgent
+ * (e.g. Browsers.android('13')), for which WhatsApp sends plain-UDP <relay>
+ * stanzas without <auth_token>.
+ */
+function isAndroidSession(sock) {
+    if (!sock || typeof sock !== 'object') return false;
+    const browser = sock?.ws?.config?.browser || sock?.config?.browser;
+    if (Array.isArray(browser) && typeof browser[1] === 'string' && /android/i.test(browser[1])) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Isolates a dialer's `events` callbacks behind a gate until the dialer resolves
+ * as opened. In baileys-voip's `openRelay`, any pre-open failure or timeout calls
+ * `events.onClose(reason)` unconditionally — passing the live WASM `events` directly
+ * to a first-choice dialer would abort the WASM call before a fallback dialer runs.
+ */
+function dialWithIsolatedEvents(dialer, endpoint, events) {
+    let live = false;
+    const proxyEvents = {
+        onPacket(packet) {
+            if (live) events?.onPacket?.(packet);
+        },
+        onClose(reason) {
+            if (live) events?.onClose?.(reason);
+        },
+    };
+    return Promise.resolve()
+        .then(() => dialer(endpoint, proxyEvents))
+        .then((channel) => {
+            live = true;
+            return channel;
+        });
+}
+
+function summarizeNodeForLog(node) {
+    if (!node || typeof node !== 'object') return 'null';
+    const attrs = node.attrs && typeof node.attrs === 'object' ? JSON.stringify(node.attrs) : '{}';
+    const children = Array.isArray(node.content)
+        ? node.content.map((c) => c?.tag || typeof c).slice(0, 12).join(',')
+        : '';
+    return `tag=${node.tag || '?'} attrs=${attrs} children=[${children}]`;
+}
+
+function formatVoipErrorMessage(err) {
+    const raw = String(err?.message || err || 'Call media error');
+    if (/carried no relay/i.test(raw)) {
+        return 'WhatsApp did not return a media relay for this call — please wait a few seconds and try again.';
+    }
+    return raw;
+}
+
+/**
  * Custom VoipHost built directly against @whiskeysockets/baileys (JuneX-baileys),
  * avoiding baileys-voip's static import of unscoped `'baileys'`.
  */
-function createJuneVoipHost(sock, baileysMod, dialRelay) {
+function createJuneVoipHost(sock, baileysMod, dialRelay, hooks = {}) {
+    const { onRelayObserved, onCallAckWithoutRelay } = hooks || {};
     const {
         assertMeId,
         decodeBinaryNode,
@@ -358,6 +460,12 @@ function createJuneVoipHost(sock, baileysMod, dialRelay) {
                 const onResponse = (node) => {
                     if (node.tag !== 'ack' && node.tag !== 'receipt' && node.tag !== 'iq') return;
                     try {
+                        const relayAuth = detectRelayAuthToken(node);
+                        if (relayAuth !== null) {
+                            try { onRelayObserved?.(relayAuth, node); } catch (_) {}
+                        } else if (node.tag === 'ack' && node.attrs?.class === 'call') {
+                            try { onCallAckWithoutRelay?.(id, node); } catch (_) {}
+                        }
                         const encoded = encodeBinaryNode(node);
                         cleanup();
                         resolve(encoded);
@@ -385,13 +493,14 @@ function createJuneVoipHost(sock, baileysMod, dialRelay) {
     };
 }
 
-function tapCallStanzas(sock, encodeBinaryNode, onNode) {
+function tapCallStanzas(sock, encodeBinaryNode, onNode, onRawNode) {
     const report = (err) =>
         sock.onUnexpectedError?.(err instanceof Error ? err : new Error(String(err)), 'forwarding a call stanza');
 
     if (typeof sock.setCallStanzaHandler === 'function') {
         const handler = async (node) => {
             try {
+                try { onRawNode?.(node); } catch (_) {}
                 const decision = await onNode(encodeBinaryNode(node));
                 return { ack: decision === 'handled' ? 'handled' : 'baileys' };
             } catch (err) {
@@ -409,6 +518,7 @@ function tapCallStanzas(sock, encodeBinaryNode, onNode) {
     }
 
     const onRaw = (node) => {
+        try { onRawNode?.(node); } catch (_) {}
         Promise.resolve(onNode(encodeBinaryNode(node))).catch(report);
     };
     sock.ws?.on?.('CB:call', onRaw);
@@ -444,6 +554,8 @@ function createVoipBridge(opts = {}) {
     const ringing = new Map(); // callId -> { id, incoming, peerJid, rawFrom, caller, name, isVideo, isGroup, groupJid, ts }
     const browserRelays = new Map(); // relayId -> { connection, ws }
     let relaySeq = 1;
+    // Last observed <relay> transport hint from WhatsApp (<auth_token> present => true, absent => false, unknown => null)
+    let lastRelayHasAuthToken = null;
 
     let mods = null;
     let available = false;
@@ -524,7 +636,7 @@ function createVoipBridge(opts = {}) {
         return null;
     }
 
-    function createBrowserWsRelayDialer(openRelayFn) {
+    function createBrowserWsRelayDialer(openRelayFn, timeoutMs = 5000) {
         return (endpoint, events) => {
             const ws = pickRelayBrowserClient();
             if (!ws) {
@@ -533,7 +645,7 @@ function createVoipBridge(opts = {}) {
             const relayId = `r${relaySeq++}`;
             return openRelayFn(
                 events,
-                { timeoutMs: 12000 },
+                { timeoutMs },
                 async (connection) => {
                     browserRelays.set(relayId, { connection, ws });
                     wsSendJson(ws, {
@@ -558,32 +670,47 @@ function createVoipBridge(opts = {}) {
         };
     }
 
-    function createSmartRelayDialer(m) {
+    function createSmartRelayDialer(m, sockRef) {
+        const udpDialer = typeof m.createUdpDialer === 'function'
+            ? m.createUdpDialer({ timeoutMs: 5000 })
+            : null;
         const nodeDialer = m.hasNodeDatachannel && typeof m.createNodeDatachannelDialer === 'function'
-            ? m.createNodeDatachannelDialer({ timeoutMs: 7000 })
+            ? m.createNodeDatachannelDialer({ timeoutMs: 4500 })
             : null;
         const browserDialer = typeof m.openRelay === 'function'
-            ? createBrowserWsRelayDialer(m.openRelay)
+            ? createBrowserWsRelayDialer(m.openRelay, 5000)
             : null;
 
         return async (endpoint, events) => {
-            if (nodeDialer) {
-                let firstErr = null;
+            const currentSock = sockRef || attachedSock || getSock?.();
+            const preferPlainUdp = lastRelayHasAuthToken === false
+                || (lastRelayHasAuthToken === null && isAndroidSession(currentSock));
+
+            if (preferPlainUdp && udpDialer) {
+                log(`[voip] Dialing relay ${endpoint?.ip}:${endpoint?.port} via plain UDP (Android / no auth_token)`);
                 try {
-                    return await nodeDialer(endpoint, events);
+                    return await dialWithIsolatedEvents(udpDialer, endpoint, events);
                 } catch (err) {
-                    firstErr = err;
+                    log(`[voip] Plain UDP relay dial failed (${err?.message || err}); trying DataChannel fallback`);
+                }
+            }
+
+            if (nodeDialer) {
+                try {
+                    return await dialWithIsolatedEvents(nodeDialer, endpoint, events);
+                } catch (err) {
                     if (!browserDialer || !pickRelayBrowserClient()) throw err;
                     log(`[voip] Server node-datachannel relay failed (${err?.message}); falling back to browser RTCPeerConnection relay`);
                 }
-                if (firstErr && browserDialer) {
-                    return browserDialer(endpoint, events);
-                }
             }
             if (browserDialer) {
-                return browserDialer(endpoint, events);
+                return dialWithIsolatedEvents(browserDialer, endpoint, events);
             }
-            throw new Error('No VoIP relay dialer available (install node-datachannel or keep June Web call tab open)');
+            if (udpDialer) {
+                log(`[voip] Dialing relay ${endpoint?.ip}:${endpoint?.port} via plain UDP fallback`);
+                return dialWithIsolatedEvents(udpDialer, endpoint, events);
+            }
+            throw new Error('No VoIP relay dialer available (install baileys-voip/node-datachannel or keep June Web call tab open)');
         };
     }
 
@@ -699,7 +826,7 @@ function createVoipBridge(opts = {}) {
         return {
             available,
             reason: available ? null : unavailableReason,
-            hasServerRelay: Boolean(mods?.hasNodeDatachannel),
+            hasServerRelay: Boolean(mods?.createUdpDialer || mods?.hasNodeDatachannel),
             ringing: ringList,
             active: activeSnap,
         };
@@ -841,14 +968,29 @@ function createVoipBridge(opts = {}) {
         });
 
         call.on('error', (err) => {
-            log(`[voip] Call ${rec.id} error: ${err?.message || err}`);
-            broadcastJson({ type: 'voip_error', callId: rec.id, error: err?.message || 'Call media error' });
+            const rawMsg = err?.message || String(err || 'Call media error');
+            log(`[voip] Call ${rec.id} error: ${rawMsg}`);
+            broadcastJson({ type: 'voip_error', callId: rec.id, error: formatVoipErrorMessage(err) });
+            if (/mediaSetupFailed|relayAllocateFailed|relayAllocateTimedOut|relayReconnectTimedOut/i.test(rawMsg)) {
+                setTimeout(() => {
+                    if (active === rec && !rec.finalized) {
+                        Promise.resolve(rec.call.hangup?.()).catch(() => {}).finally(() => {
+                            finalizeActiveCall(rec, 'media_failed');
+                        });
+                    }
+                }, 1500).unref?.();
+            }
         });
 
         if (rec.status === 'active' || rec.status === mods?.CallStatus?.Active) {
             markActive();
         }
         try { call.refresh?.(); } catch (_) {}
+        rec.status = call.status || rec.status;
+        if (rec.status === 'ended' || rec.status === mods?.CallStatus?.Ended) {
+            finalizeActiveCall(rec, call.state?.reason || call.state?.endReason || 'ended');
+            return rec;
+        }
         emitState();
         return rec;
     }
@@ -1018,10 +1160,20 @@ function createVoipBridge(opts = {}) {
 
         try {
             ensurePlayers(mods);
-            const dialRelay = createSmartRelayDialer(mods);
+            lastRelayHasAuthToken = null;
+            const observeRelay = (hasAuth) => {
+                lastRelayHasAuthToken = hasAuth;
+                log(`[voip] Observed <relay> (${hasAuth ? 'has auth_token -> DataChannel' : 'no auth_token -> plain UDP'})`);
+            };
+            const dialRelay = createSmartRelayDialer(mods, sock);
             const host = mods.createHostOverride
                 ? mods.createHostOverride(sock, dialRelay)
-                : createJuneVoipHost(sock, mods.baileysMod, dialRelay);
+                : createJuneVoipHost(sock, mods.baileysMod, dialRelay, {
+                    onRelayObserved: observeRelay,
+                    onCallAckWithoutRelay: (id, node) => {
+                        log(`[voip] Call ack ${id} carried no <relay> (${summarizeNodeForLog(node)})`);
+                    },
+                });
 
             if (typeof mods.wasmMod?.forwardEngineLogs === 'function') {
                 try { mods.wasmMod.forwardEngineLogs(mods.wasm, null); } catch (_) {}
@@ -1039,6 +1191,9 @@ function createVoipBridge(opts = {}) {
                     });
                 ingestQueue = settled;
                 return settled;
+            }, (rawNode) => {
+                const relayAuth = detectRelayAuthToken(rawNode);
+                if (relayAuth !== null) observeRelay(relayAuth);
             });
 
             onConnClose = ({ connection } = {}) => {
@@ -1153,9 +1308,9 @@ function createVoipBridge(opts = {}) {
         if (!jid || typeof jid !== 'string') throw new Error('Invalid call recipient');
         if (active) throw new Error('Another call is already in progress');
         const target = canonicalChat(jid);
+        lastRelayHasAuthToken = null;
         const wasmCall = await engine.call(target, !!video, fps);
         const call = new mods.Call(wasmCall, 'outgoing', { kind: 'direct', video: !!video });
-        call.refresh?.();
         bindActiveCall(call, {
             peerJid: target,
             name: displayNameFor(target),
@@ -1390,4 +1545,8 @@ module.exports = {
     createVoipBridge,
     loadVoipModules,
     createJuneVoipHost,
+    detectRelayAuthToken,
+    isAndroidSession,
+    dialWithIsolatedEvents,
+    formatVoipErrorMessage,
 };
