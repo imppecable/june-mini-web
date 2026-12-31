@@ -8931,6 +8931,8 @@ test('44. Official WhatsApp Voice Note Parity: real audio-synced tiny waveform (
         assert.match(msgJs, /\/api\/waveform\?jid=/, 'Voice note falls back to /api/waveform when browser cannot decode OGG');
         assert.match(compCss, /background:\s*var\(--bg-bubble-me\)/, 'Outgoing mic halo blends cleanly with --bg-bubble-me');
         assert.match(compCss, /background:\s*var\(--bg-bubble-them\)/, 'Incoming mic halo blends cleanly with --bg-bubble-them');
+        assert.match(compCss, /:not\(\.voice-speed-btn\)/, 'Global button[class*="-btn"] padding rule excludes .voice-speed-btn');
+        assert.match(compCss, /\.voice-speed-btn\s*\{[^}]*white-space:\s*nowrap/s, '.voice-speed-btn keeps 1x/1.5x/2x on a single horizontal line');
         assert.match(composerJs, /resamplePeaksToWaveform/, 'Composer samples live mic peaks for instant optimistic waveform');
 
         const fnMatch = msgJs.match(/function computeVoiceBarHeightsPx[\s\S]*?\n\}/);

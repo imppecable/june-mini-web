@@ -2137,28 +2137,45 @@
 
 .voice-speed-btn {
   position: absolute;
-  inset: 0;
-  margin: auto;
+  top: 50%;
+  left: 50%;
   height: 25px;
-  min-width: 42px;
+  min-height: 25px;
+  min-width: 40px;
+  width: auto;
   padding: 0 8px;
   border-radius: 999px;
   background: rgba(134, 150, 160, 0.28);
   color: var(--text-primary);
   font-size: 0.72rem;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
   letter-spacing: 0.01em;
+  white-space: nowrap;
+  word-break: keep-all;
+  overflow-wrap: normal;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 0;
   opacity: 0;
   pointer-events: none;
-  transform: scale(0.84);
+  transform: translate(-50%, -50%) scale(0.84);
   transition: opacity 0.16s ease, transform 0.16s ease, background-color 0.14s ease;
 }
 
 .voice-speed-btn:hover {
   background: rgba(134, 150, 160, 0.42);
+}
+
+[data-theme="light"] .voice-speed-btn {
+  background: rgba(11, 20, 26, 0.10);
+  color: #3b4a54;
+}
+
+[data-theme="light"] .voice-speed-btn:hover {
+  background: rgba(11, 20, 26, 0.16);
 }
 
 .voice-player.is-playing .avatar.vn-av,
@@ -2172,7 +2189,7 @@
 .voice-player.is-playing .voice-speed-btn {
   opacity: 1;
   pointer-events: auto;
-  transform: scale(1);
+  transform: translate(-50%, -50%) scale(1);
 }
 
 .voice-play-btn {
@@ -10126,6 +10143,6 @@ button:focus-visible, .btn:focus-visible, a[class*="btn"]:focus-visible {
 
 /* June Mini padded round buttons + light/black polish */
 .btn,.button,.settings-btn,.modal-btn,.dialog-btn,.primary-btn,.secondary-btn,a[class*="btn"]:not(.icon-btn){border-radius:999px!important;padding:13px 24px!important;min-height:48px!important;display:inline-flex!important;align-items:center!important;justify-content:center!important;gap:8px!important;box-sizing:border-box!important}
-button[class*="-btn"]:not(.icon-btn):not(.rail-btn):not(.back-btn):not(.chat-item):not(.emoji-btn):not(.sticker-btn):not(.channel-icon-btn):not(.channel-fwd-btn):not(.voice-play-btn):not(.bubble-hover-btn):not(.sticker-fwd-btn):not(.scroll-bottom-btn):not(.comp-btn):not(.ci-circle-btn):not(.sv-circle-btn):not(.sv-rx-btn):not(.sv-del-btn):not(.sv-hide-btn):not(.sv-send-btn):not(.fwd-send-btn):not(.ptv-play-btn):not(.ptv-mute-btn):not(.lb-btn):not(.cap-btn):not(.cap-vo-btn):not(.voip-btn):not(.voip-ctrl-btn):not(.mai-send-btn):not(.notif-send-btn):not(.pin-btn):not(.del-btn):not(.swipe-btn):not(.ch-add-status-btn):not(.call-type-btn):not(.sc-voice-rec-btn){border-radius:999px!important;padding:11px 20px!important;min-height:44px}
+button[class*="-btn"]:not(.icon-btn):not(.rail-btn):not(.back-btn):not(.chat-item):not(.emoji-btn):not(.sticker-btn):not(.channel-icon-btn):not(.channel-fwd-btn):not(.voice-play-btn):not(.voice-speed-btn):not(.bubble-hover-btn):not(.sticker-fwd-btn):not(.scroll-bottom-btn):not(.comp-btn):not(.ci-circle-btn):not(.sv-circle-btn):not(.sv-rx-btn):not(.sv-del-btn):not(.sv-hide-btn):not(.sv-send-btn):not(.fwd-send-btn):not(.ptv-play-btn):not(.ptv-mute-btn):not(.lb-btn):not(.cap-btn):not(.cap-vo-btn):not(.voip-btn):not(.voip-ctrl-btn):not(.mai-send-btn):not(.notif-send-btn):not(.pin-btn):not(.del-btn):not(.swipe-btn):not(.ch-add-status-btn):not(.call-type-btn):not(.sc-voice-rec-btn){border-radius:999px!important;padding:11px 20px!important;min-height:44px}
 [data-theme="light"] .btn,[data-theme="light"] .settings-btn,[data-theme="light"] .secondary-btn{background:#fff!important;color:#075985!important;border:1px solid rgba(37,99,235,.32)!important}
 [data-theme="dark"] .btn,[data-theme="dark"] .settings-btn,[data-theme="dark"] .secondary-btn{background:#0a0a0a!important;color:#e0f2fe!important;border:1px solid rgba(56,189,248,.34)!important}
