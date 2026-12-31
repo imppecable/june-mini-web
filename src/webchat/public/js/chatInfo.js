@@ -1,5 +1,5 @@
 // Chat Header 3-Dot Menu & Right-Hand Contact Info / Group Info Drawer
-import { $, el, fmtTime, fmtBytes, createAvatar, toast } from './dom.js';
+import { $, el, fmtTime, fmtBytes, createAvatar, applyAvatarStatusRing, toast } from './dom.js';
 import { api, postJson } from './api.js';
 import { state, isTouchDevice } from './state.js';
 import { iconHtml } from './icons.js';
@@ -703,8 +703,13 @@ function renderInfoBody() {
   const avWrap = el('div', 'ci-hero-avatar');
   const av = createAvatar(d.jid, d.name, 'xl');
   if (!d.isGroup && !d.isChannel && d.hasStatus) {
-    av.classList.add('has-status');
-    if (d.statusViewed) av.classList.add('status-viewed');
+    applyAvatarStatusRing(av, {
+      hasStatus: true,
+      count: d.statusCount,
+      unread: d.statusUnread,
+      viewed: !!d.statusViewed,
+      segments: d.statusSegments,
+    });
     av.title = `View ${d.name || d.jid}'s status`;
   }
   av.addEventListener('click', () => {
@@ -984,8 +989,13 @@ function renderMembersList(container, d, allMembers) {
 
     const av = createAvatar(m.jid, m.name, 'sm');
     if (m.hasStatus) {
-      av.classList.add('has-status');
-      if (m.statusViewed) av.classList.add('status-viewed');
+      applyAvatarStatusRing(av, {
+        hasStatus: true,
+        count: m.statusCount,
+        unread: m.statusUnread,
+        viewed: !!m.statusViewed,
+        segments: m.statusSegments,
+      });
       av.title = `View ${m.name}'s status`;
       av.addEventListener('click', (e) => {
         e.stopPropagation();

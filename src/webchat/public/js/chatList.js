@@ -1,7 +1,7 @@
 // Keyed Chat List, Search, Filter Pills, Swipe Actions, Calls & Updates Tabs
 
 import { api, postJson } from './api.js';
-import { $, el, fmtChatTime, fmtTime, fmtCallTime, createAvatar, updateAvatar, preloadAvatar, preloadAvatarsBatch, toast } from './dom.js';
+import { $, el, fmtChatTime, fmtTime, fmtCallTime, createAvatar, updateAvatar, applyAvatarStatusRing, preloadAvatar, preloadAvatarsBatch, toast } from './dom.js';
 import { iconHtml } from './icons.js';
 import { setFormattedSingleLine } from './format.js';
 import { state } from './state.js';
@@ -12,6 +12,8 @@ let callbacks = {
   onOpenStatus: () => {},
   onAddStatus: () => {},
   onChatsUpdated: () => {},
+  onChatsLoaded: () => {},
+  onPrefetchChat: () => {},
 };
 
 export function initChatList(cbs) {
@@ -83,6 +85,11 @@ function buildChatRow(c) {
     ev.stopPropagation();
     callbacks.onOpenStatus({ sender: cur.jid, name: cur.name || cur.number });
   });
+
+  item.addEventListener('pointerdown', () => {
+    const cur = entry.data;
+    if (cur?.jid) callbacks.onPrefetchChat?.(cur.jid);
+  }, { passive: true });
 
   item.addEventListener('click', () => {
     if (wrap.classList.contains('open-left') || wrap.classList.contains('open-right')) {
@@ -216,8 +223,13 @@ function patchChatRow(entry, c) {
   const hasVisibleName = rawName.replace(INVISIBLE_NAME_RE, '').length > 0;
   const displayName = hasVisibleName ? rawName : (c.number || c.jid.split('@')[0]);
   updateAvatar(entry.av, c.jid, displayName);
-  entry.av.classList.toggle('has-status', !!c.hasStatus);
-  entry.av.classList.toggle('status-viewed', !!(c.hasStatus && c.statusViewed));
+  applyAvatarStatusRing(entry.av, {
+    hasStatus: !!c.hasStatus,
+    count: c.statusCount,
+    unread: c.statusUnread,
+    viewed: !!c.statusViewed,
+    segments: c.statusSegments,
+  });
   if (c.hasStatus) {
     entry.av.setAttribute('role', 'button');
     entry.av.setAttribute('aria-label', `View ${displayName}'s status`);
@@ -409,6 +421,75 @@ export function applyLiveChatStatus(jid, msgId, nextStatus) {
   return true;
 }
 
+// 0ms ZERO-ROUND-TRIP live chat list row update directly from SSE message payload!
+export function applyLiveChatPatch(patch) {
+  if (!patch || !patch.jid || !Array.isArray(state.chats)) return false;
+  const jid = String(patch.jid);
+  const existing = state.chats.find((x) => x.jid === jid);
+  const isViewing = state.currentJid === jid && !document.hidden;
+  const nextTs = Number(patch.lastTs) || Date.now();
+  if (existing) {
+    // Never overwrite a newer message with an older out-of-order replay.
+    if (existing.lastTs && nextTs < existing.lastTs && existing.lastMsgId && existing.lastMsgId !== patch.lastMsgId) {
+      return false;
+    }
+    const isDup = Boolean(patch.lastMsgId && existing.lastMsgId && existing.lastMsgId === patch.lastMsgId);
+    if (patch.name && (!existing.name || existing.name === existing.number)) existing.name = patch.name;
+    if (typeof patch.preview === 'string' && patch.preview) existing.preview = patch.preview;
+    existing.lastTs = Math.max(existing.lastTs || 0, nextTs);
+    if (patch.lastMsgId) existing.lastMsgId = patch.lastMsgId;
+    existing.lastFromMe = !!patch.lastFromMe;
+    existing.lastStatus = patch.lastFromMe ? (patch.lastStatus ?? existing.lastStatus) : null;
+    existing.lastMediaKind = patch.lastMediaKind ?? null;
+    existing.lastSender = patch.lastSender ?? null;
+    existing.isReactionPreview = !!patch.isReactionPreview;
+    if (patch.clearUnread || isViewing) {
+      existing.unread = 0;
+      existing.manualUnread = false;
+    } else if (!isDup && Number(patch.unreadDelta) > 0) {
+      existing.unread = (Number(existing.unread) || 0) + Number(patch.unreadDelta);
+    }
+  } else {
+    state.chats.unshift({
+      jid,
+      isGroup: !!patch.isGroup,
+      name: patch.name || patch.number || jid.split('@')[0],
+      number: patch.number || jid.split('@')[0],
+      preview: patch.preview || '',
+      lastTs: nextTs,
+      lastMsgId: patch.lastMsgId || '',
+      lastFromMe: !!patch.lastFromMe,
+      lastStatus: patch.lastFromMe ? (patch.lastStatus ?? null) : null,
+      lastMediaKind: patch.lastMediaKind ?? null,
+      lastSender: patch.lastSender ?? null,
+      isReactionPreview: !!patch.isReactionPreview,
+      blocked: false,
+      isBusiness: false,
+      suspended: false,
+      hasStatus: false,
+      statusViewed: false,
+      statusCount: 0,
+      statusUnread: 0,
+      statusSegments: null,
+      unreadMentions: 0,
+      count: 1,
+      muted: false,
+      archived: false,
+      pinned: false,
+      favorite: false,
+      manualUnread: false,
+      unread: (patch.clearUnread || isViewing) ? 0 : Math.max(0, Number(patch.unreadDelta) || 0),
+    });
+  }
+  state.chats.sort((a, b) => (Number(!!b.pinned) - Number(!!a.pinned)) || ((b.lastTs || 0) - (a.lastTs || 0)));
+  updateTotalUnreadBadge();
+  lastChatsSig = '';
+  if (!state.searchQuery.trim() && !state.swiping && !document.querySelector('.swipe-wrap.open-left, .swipe-wrap.open-right')) {
+    renderChats();
+  }
+  return true;
+}
+
 export async function loadChats(force = false) {
   if (loadChatsInFlight) {
     queuedChatsReload = true;
@@ -433,6 +514,7 @@ export async function loadChats(force = false) {
         ...next.filter((c) => c.archived && c.jid).map((c) => c.jid),
       ];
       if (warmOrder.length) preloadAvatarsBatch(warmOrder, { concurrency: 6 });
+      callbacks.onChatsLoaded?.(next);
       if (!changed && !force) return;
       lastChatsSig = sig;
       state.chatsDirty = true;
@@ -800,9 +882,17 @@ function renderHiddenUpdatesModal() {
   }
   for (const s of hidden) {
     const row = el('div', 'hu-row');
-    const ring = el('span', 'hu-ring' + ((s.unread || 0) > 0 ? ' unread' : ''));
+    const ring = el('span', 'hu-ring has-wa-ring' + ((s.unread || 0) > 0 ? ' unread' : ''));
     const displayName = s.name || s.sender.split('@')[0];
-    ring.appendChild(createAvatar(s.sender, displayName));
+    const av = createAvatar(s.sender, displayName);
+    applyAvatarStatusRing(av, {
+      hasStatus: true,
+      count: s.count,
+      unread: s.unread,
+      viewed: (Number(s.unread) || 0) === 0,
+      segments: s.segments,
+    });
+    ring.appendChild(av);
     const meta = el('div', 'hu-meta');
     meta.append(
       el('div', 'hu-name', displayName),
@@ -849,10 +939,10 @@ export function renderUpdates(force = false) {
   const sig = JSON.stringify([
     state.currentJid || '',
     data.me?.jid || '',
-    data.myStatus ? [data.myStatus.sender, data.myStatus.count, data.myStatus.lastTs] : null,
-    (data.statuses || []).map((s) => [s.sender, s.name, s.unread, s.lastTs, s.count, s.fromMe]),
-    (data.hiddenStatuses || []).map((s) => [s.sender, s.name, s.unread, s.lastTs, s.count]),
-    (data.channels || []).map((c) => [c.jid, c.name, c.lastTs, c.preview, c.unread, c.canPost, c.statusCount || 0, c.statusUnread || 0]),
+    data.myStatus ? [data.myStatus.sender, data.myStatus.count, data.myStatus.lastTs, data.myStatus.segments] : null,
+    (data.statuses || []).map((s) => [s.sender, s.name, s.unread, s.lastTs, s.count, s.fromMe, s.segments]),
+    (data.hiddenStatuses || []).map((s) => [s.sender, s.name, s.unread, s.lastTs, s.count, s.segments]),
+    (data.channels || []).map((c) => [c.jid, c.name, c.lastTs, c.preview, c.unread, c.canPost, c.statusCount || 0, c.statusUnread || 0, c.statusSegments]),
   ]);
   if (!force && sig === lastUpdatesSig && box.childNodes.length > 0) {
     return; // Nothing changed — zero flicker and zero scroll jump!
@@ -886,8 +976,18 @@ export function renderUpdates(force = false) {
     myTile.tabIndex = 0;
     myTile.title = myStatus ? 'View my status (tap + to add another)' : 'Add status update';
 
-    const ring = el('span', 'status-ring' + (myStatus ? ' own-active' : ' own-empty'));
-    ring.appendChild(createAvatar(meJid, meName));
+    const ring = el('span', 'status-ring' + (myStatus ? ' own-active has-wa-ring' : ' own-empty'));
+    const myAv = createAvatar(meJid, meName);
+    if (myStatus) {
+      applyAvatarStatusRing(myAv, {
+        hasStatus: true,
+        count: myStatus.count,
+        unread: myStatus.count,
+        segments: myStatus.segments,
+        own: true,
+      });
+    }
+    ring.appendChild(myAv);
     const plusBadge = el('button', 'status-add-badge');
     plusBadge.type = 'button';
     plusBadge.title = 'Add status update';
@@ -935,8 +1035,16 @@ export function renderUpdates(force = false) {
   for (const s of otherStatuses) {
     const btn = el('button', 'status-item' + (s.unread > 0 ? ' unread' : ''));
     btn.type = 'button';
-    const ring = el('span', 'status-ring');
-    ring.appendChild(createAvatar(s.sender, s.name || s.sender.split('@')[0]));
+    const ring = el('span', 'status-ring has-wa-ring');
+    const av = createAvatar(s.sender, s.name || s.sender.split('@')[0]);
+    applyAvatarStatusRing(av, {
+      hasStatus: true,
+      count: s.count,
+      unread: s.unread,
+      viewed: (Number(s.unread) || 0) === 0,
+      segments: s.segments,
+    });
+    ring.appendChild(av);
     btn.append(ring, el('span', 'status-name', s.name || s.sender.split('@')[0]));
     btn.addEventListener('click', () => callbacks.onOpenStatus(s));
     strip.appendChild(btn);
@@ -971,10 +1079,17 @@ export function renderUpdates(force = false) {
       const av = createAvatar(ch.jid, ch.name || ch.jid.split('@')[0]);
       let avNode = av;
       if ((Number(ch.statusCount) || 0) > 0) {
-        const ringBtn = el('button', 'ch-av-ring' + ((Number(ch.statusUnread) || 0) > 0 ? ' unread' : ''));
+        const ringBtn = el('button', 'ch-av-ring has-wa-ring' + ((Number(ch.statusUnread) || 0) > 0 ? ' unread' : ''));
         ringBtn.type = 'button';
         ringBtn.title = 'View channel status';
         ringBtn.setAttribute('aria-label', `View ${ch.name || 'channel'} status`);
+        applyAvatarStatusRing(av, {
+          hasStatus: true,
+          count: ch.statusCount,
+          unread: ch.statusUnread,
+          viewed: (Number(ch.statusUnread) || 0) === 0,
+          segments: ch.statusSegments,
+        });
         ringBtn.appendChild(av);
         ringBtn.addEventListener('click', (ev) => {
           ev.stopPropagation();

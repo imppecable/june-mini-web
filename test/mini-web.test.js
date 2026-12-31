@@ -8948,6 +8948,201 @@ test('44. Official WhatsApp Voice Note Parity: real audio-synced tiny waveform (
     }
 });
 
+test('45. Instant 0ms SSE Live Messages (liveMsg + chatPatch), All-Chat Preloader (/api/chats/preload) & Official WhatsApp Web Segmented Status Ring', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-live-preload-ring-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        maxSessions: 5,
+        socketFactory: mock.factory,
+        silent: true,
+    });
+    try {
+        const base = `http://127.0.0.1:${srv.port}`;
+        const phone = '2348099988845';
+        const israel = '2348011122233@s.whatsapp.net';
+        const wifey = '2348022233344@s.whatsapp.net';
+        const lord = '2348033344455@s.whatsapp.net';
+
+        const pairRes = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'test-password-45' },
+        });
+        assert.equal(pairRes.status, 200);
+        const sock = mock.sockets.get(phone);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'impeccable✌️😎' };
+        sock.ev.emit('connection.update', { connection: 'open' });
+        const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pairRes.json.pairToken } });
+        const cookie = claim.cookie;
+        await new Promise((r) => setTimeout(r, 60));
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        // Seed initial messages across 3 chats
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [
+                { key: { id: 'MSG_ISRAEL_1', remoteJid: israel, fromMe: false }, pushName: 'Israel', messageTimestamp: nowSec - 120, message: { conversation: 'Hi' } },
+                { key: { id: 'MSG_WIFEY_1', remoteJid: wifey, fromMe: false }, pushName: 'Wifey', messageTimestamp: nowSec - 90, message: { conversation: 'Okay' } },
+                { key: { id: 'MSG_LORD_1', remoteJid: lord, fromMe: false }, pushName: '☆supreme Lord', messageTimestamp: nowSec - 60, message: { conversation: 'okay' } },
+            ],
+        });
+        await new Promise((r) => setTimeout(r, 60));
+
+        // 1) Open live SSE stream, warm /api/chats cache, then emit a brand-new live message ("Ok na")
+        const http = require('http');
+        const sseEvents = [];
+        const sseReq = await new Promise((resolve, reject) => {
+            const req = http.get(`${base}/api/events`, { headers: { Cookie: cookie } }, (res) => {
+                let buf = '';
+                res.setEncoding('utf8');
+                res.on('data', (chunk) => {
+                    buf += chunk;
+                    let idx;
+                    while ((idx = buf.indexOf('\n\n')) !== -1) {
+                        const raw = buf.slice(0, idx);
+                        buf = buf.slice(idx + 2);
+                        const evLine = raw.split('\n').find((l) => l.startsWith('event: '));
+                        const dataLine = raw.split('\n').find((l) => l.startsWith('data: '));
+                        if (evLine && dataLine) {
+                            try { sseEvents.push({ type: evLine.slice(7).trim(), data: JSON.parse(dataLine.slice(6)) }); } catch (_) {}
+                        }
+                    }
+                });
+                resolve({ req, res });
+            });
+            req.on('error', reject);
+        });
+
+        try {
+            // Prime /api/chats right before emitting live message (verifies stale-250ms chatsCache bug is fixed!)
+            const beforeChats = await reqJson(base, '/api/chats?limit=50', { cookie });
+            assert.equal(beforeChats.status, 200);
+            assert.equal(beforeChats.json.chats.find((c) => c.jid === israel)?.preview, 'Hi');
+
+            sock.ev.emit('messages.upsert', {
+                type: 'notify',
+                messages: [
+                    { key: { id: 'MSG_ISRAEL_2', remoteJid: israel, fromMe: false }, pushName: 'Israel', messageTimestamp: nowSec - 2, message: { conversation: 'Ok na' } },
+                ],
+            });
+            await new Promise((r) => setTimeout(r, 80));
+
+            const liveEv = sseEvents.find((e) => e.type === 'message' && e.data?.jid === israel && e.data?.liveMsg?.id === 'MSG_ISRAEL_2');
+            assert.ok(liveEv, 'SSE event: message immediately delivers liveMsg DTO with zero HTTP round-trip');
+            assert.equal(liveEv.data.liveMsg.text, 'Ok na');
+            assert.equal(liveEv.data.liveMsg.fromMe, false);
+            assert.ok(liveEv.data.chatPatch, 'SSE event: message also delivers instant chatPatch for chat list row');
+            assert.equal(liveEv.data.chatPatch.jid, israel);
+            assert.equal(liveEv.data.chatPatch.preview, 'Ok na');
+            assert.equal(liveEv.data.chatPatch.unreadDelta, 1);
+
+            // Immediate /api/chats (<250ms after prior call) must NEVER return stale 'Hi'
+            const afterChats = await reqJson(base, '/api/chats?limit=50', { cookie });
+            assert.equal(afterChats.status, 200);
+            assert.equal(afterChats.json.chats.find((c) => c.jid === israel)?.preview, 'Ok na', '/api/chats never returns stale cached preview after storeVersion bump');
+
+            // 2) Batch preloader GET /api/chats/preload warms ALL chats in ONE call without marking them read!
+            const preloadAuto = await reqJson(base, '/api/chats/preload?limit=35', { cookie });
+            assert.equal(preloadAuto.status, 200);
+            assert.equal(preloadAuto.json.ok, true);
+            assert.ok(preloadAuto.json.threads[israel], 'Preloader includes Israel thread');
+            assert.ok(preloadAuto.json.threads[wifey], 'Preloader includes Wifey thread');
+            assert.ok(preloadAuto.json.threads[lord], 'Preloader includes ☆supreme Lord thread');
+            assert.equal(preloadAuto.json.threads[israel].messages.some((m) => m.id === 'MSG_ISRAEL_2' && m.text === 'Ok na'), true);
+
+            const unreadAfterPreload = await reqJson(base, '/api/chats?limit=50', { cookie });
+            assert.ok((unreadAfterPreload.json.chats.find((c) => c.jid === israel)?.unread || 0) >= 2, 'Preloading chats NEVER clears unread count or sends read receipts');
+
+            // Lightweight POST /api/chat/read clears unread count cleanly
+            const readRes = await reqJson(base, '/api/chat/read', { method: 'POST', cookie, body: { jid: israel } });
+            assert.equal(readRes.status, 200);
+            assert.equal(readRes.json.ok, true);
+            const afterReadChats = await reqJson(base, '/api/chats?limit=50', { cookie });
+            assert.equal(afterReadChats.json.chats.find((c) => c.jid === israel)?.unread, 0, 'POST /api/chat/read clears unread badge');
+
+            // 3) Official WhatsApp Web Segmented Status Ring: 4 statuses (3 viewed + 1 unviewed -> [0,0,0,1])
+            const inst = srv.sessionManager.getSession(phone);
+            for (let i = 0; i < 3; i++) {
+                sock.ev.emit('messages.upsert', {
+                    type: 'notify',
+                    messages: [{
+                        key: { id: `ST_LORD_${i + 1}`, remoteJid: 'status@broadcast', participant: lord, fromMe: false },
+                        pushName: '☆supreme Lord',
+                        messageTimestamp: nowSec - 300 + i * 20,
+                        message: { conversation: `Status ${i + 1}` },
+                    }],
+                });
+            }
+            await new Promise((r) => setTimeout(r, 40));
+            // Mark first 3 statuses viewed up to timestamp of ST_LORD_3
+            inst.chatStore.setRead('status:' + lord, (nowSec - 300 + 40) * 1000);
+            // Post 4th unviewed status
+            sock.ev.emit('messages.upsert', {
+                type: 'notify',
+                messages: [{
+                    key: { id: 'ST_LORD_4', remoteJid: 'status@broadcast', participant: lord, fromMe: false },
+                    pushName: '☆supreme Lord',
+                    messageTimestamp: nowSec - 5,
+                    message: { conversation: 'Status 4 new!' },
+                }],
+            });
+            await new Promise((r) => setTimeout(r, 50));
+
+            const ringChats = await reqJson(base, '/api/chats?limit=50', { cookie });
+            const lordChat = ringChats.json.chats.find((c) => c.jid === lord);
+            assert.ok(lordChat, 'Found ☆supreme Lord in /api/chats');
+            assert.equal(lordChat.hasStatus, true);
+            assert.equal(lordChat.statusViewed, false);
+            assert.equal(lordChat.statusCount, 4);
+            assert.equal(lordChat.statusUnread, 1);
+            assert.deepStrictEqual(lordChat.statusSegments, [0, 0, 0, 1], 'Exact 4-segment ring [viewed, viewed, viewed, unviewed]');
+
+            const ringUpdates = await reqJson(base, '/api/updates', { cookie });
+            const lordSt = (ringUpdates.json.statuses || []).find((s) => s.sender === lord);
+            assert.ok(lordSt, 'Found ☆supreme Lord in /api/updates');
+            assert.equal(lordSt.count, 4);
+            assert.equal(lordSt.unread, 1);
+            assert.deepStrictEqual(lordSt.segments, [0, 0, 0, 1], '/api/updates exposes exact segments array');
+
+            // 4) Verify frontend modules & segmented SVG math
+            const domJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'webchat', 'public', 'js', 'dom.js'), 'utf8');
+            const msgJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'webchat', 'public', 'js', 'messages.js'), 'utf8');
+            const chatListJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'webchat', 'public', 'js', 'chatList.js'), 'utf8');
+            const appJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'webchat', 'public', 'js', 'app.js'), 'utf8');
+            const compCss = fs.readFileSync(path.join(__dirname, '..', 'src', 'webchat', 'public', 'css', 'components.css'), 'utf8');
+
+            assert.match(domJs, /export function applyAvatarStatusRing/, 'dom.js exports applyAvatarStatusRing');
+            assert.match(domJs, /wa-status-ring-svg/, 'dom.js builds segmented SVG ring');
+            assert.match(compCss, /\.wa-status-ring-svg/, 'CSS styles segmented WhatsApp status ring');
+            assert.match(compCss, /\.wa-ring-seg\.unread/, 'CSS styles green unviewed ring segments');
+            assert.match(compCss, /\.wa-ring-seg\.viewed/, 'CSS styles muted gray viewed ring segments');
+            assert.match(msgJs, /export function applyLiveMessage/, 'messages.js applies SSE liveMsg in 0ms');
+            assert.match(msgJs, /export function preloadAllChatThreads/, 'messages.js batch-preloads all chats');
+            assert.match(msgJs, /june_web_threads_v1/, 'messages.js persists preloaded threads in IndexedDB');
+            assert.match(chatListJs, /export function applyLiveChatPatch/, 'chatList.js applies SSE chatPatch in 0ms');
+            assert.match(appJs, /applyLiveChatPatch\(payload\.chatPatch\)/, 'app.js wires instant chatPatch on SSE message');
+            assert.match(appJs, /applyLiveMessage\(payload\.jid, payload\.liveMsg\)/, 'app.js wires instant liveMsg on SSE message');
+
+            const normFnMatch = domJs.match(/export function normalizeStatusRingSegments[\s\S]*?\n\}/);
+            assert.ok(normFnMatch, 'Found normalizeStatusRingSegments');
+            const vm = require('vm');
+            const sb = {};
+            vm.runInNewContext(`${normFnMatch[0].replace(/^export\s+/, '')}; this.normalizeStatusRingSegments = normalizeStatusRingSegments;`, sb);
+            assert.deepStrictEqual(Array.from(sb.normalizeStatusRingSegments({ segments: [0, 0, 0, 1] })), [0, 0, 0, 1]);
+            assert.deepStrictEqual(Array.from(sb.normalizeStatusRingSegments({ count: 4, unread: 1 })), [0, 0, 0, 1]);
+            assert.deepStrictEqual(Array.from(sb.normalizeStatusRingSegments({ count: 3, own: true })), [1, 1, 1]);
+            assert.equal(sb.normalizeStatusRingSegments({ count: 50, unread: 5 }).length, 28, 'Caps ultra-long status rings at 28 legible segments');
+        } finally {
+            try { sseReq.req.destroy(); } catch (_) {}
+        }
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

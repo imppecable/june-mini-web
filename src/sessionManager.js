@@ -762,10 +762,12 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                             delete msgForLog.key.remoteJidAlt;
                         }
                     }
-                    sess.webChatHandle?.logMessage?.(msgForLog);
+                    // Populate RAM store BEFORE logMessage so synchronous live SSE DTOs & fast
+                    // /api/messages or /api/chats reads immediately see the new message with zero race.
                     if (msgForLog?.key?.remoteJid) {
                         sess.store?.storeMessage(msgForLog.key.remoteJid, msgForLog, sess.jidMap?.related?.(msgForLog.key.remoteJid));
                     }
+                    sess.webChatHandle?.logMessage?.(msgForLog);
                     Promise.resolve(sess.miniBot?.onMessage?.(msgForLog)).catch(() => {});
                 } catch (_) {}
             }

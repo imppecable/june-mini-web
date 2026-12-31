@@ -314,6 +314,7 @@ export function updateAvatar(box, jid, name) {
   if (box.dataset.jid === key && box.dataset.label === label && box.dataset.isGroup === (isGroup ? '1' : '0')) {
     return; // Already rendered identically — zero DOM churn!
   }
+  const existingRing = box.querySelector(':scope > .wa-status-ring-svg');
   box.dataset.jid = key;
   box.dataset.label = label;
   box.dataset.isGroup = isGroup ? '1' : '0';
@@ -329,26 +330,126 @@ export function updateAvatar(box, jid, name) {
     box.appendChild(ic);
   }
 
-  if (!key || avatarFailed(key)) return;
-
-  const img = document.createElement('img');
-  img.alt = '';
-  img.decoding = 'async';
-  if (loadedAvatars.has(key)) img.classList.add('loaded');
-  img.onload = () => {
-    loadedAvatars.add(key);
-    img.classList.add('loaded');
-  };
-  img.onerror = () => {
-    markAvatarFailed(key);
-    img.remove();
-  };
-  img.src = avatarUrl(key);
-  if (img.complete && img.naturalWidth > 0) {
-    loadedAvatars.add(key);
-    img.classList.add('loaded');
+  if (key && !avatarFailed(key)) {
+    const img = document.createElement('img');
+    img.alt = '';
+    img.decoding = 'async';
+    if (loadedAvatars.has(key)) img.classList.add('loaded');
+    img.onload = () => {
+      loadedAvatars.add(key);
+      img.classList.add('loaded');
+    };
+    img.onerror = () => {
+      markAvatarFailed(key);
+      img.remove();
+    };
+    img.src = avatarUrl(key);
+    if (img.complete && img.naturalWidth > 0) {
+      loadedAvatars.add(key);
+      img.classList.add('loaded');
+    }
+    box.appendChild(img);
   }
-  box.appendChild(img);
+  if (existingRing) box.appendChild(existingRing);
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+// Normalize per-status viewed/unviewed segments (0 = viewed gray, 1 = unviewed green)
+// in chronological order starting at 12 o'clock clockwise — matching official WhatsApp Web.
+export function normalizeStatusRingSegments(info = {}) {
+  const MAX_SEGS = 28;
+  let segs = null;
+  if (Array.isArray(info.segments) && info.segments.length > 0) {
+    segs = info.segments.map((v) => (v ? 1 : 0));
+  } else {
+    const count = Math.max(1, Number(info.count) || 1);
+    const unread = info.own
+      ? count
+      : (typeof info.unread === 'number'
+        ? Math.max(0, Math.min(count, info.unread))
+        : (info.viewed ? 0 : count));
+    const viewedCount = Math.max(0, count - unread);
+    segs = [];
+    for (let i = 0; i < viewedCount; i++) segs.push(0);
+    for (let i = 0; i < count - viewedCount; i++) segs.push(1);
+  }
+  if (info.own) segs = segs.map(() => 1);
+  if (segs.length <= MAX_SEGS) return segs;
+  // Downsample proportionally when a contact has >28 active statuses so gaps stay sharp.
+  const out = [];
+  for (let i = 0; i < MAX_SEGS; i++) {
+    const start = Math.floor((i * segs.length) / MAX_SEGS);
+    const end = Math.max(start + 1, Math.floor(((i + 1) * segs.length) / MAX_SEGS));
+    let hasUnread = 0;
+    for (let j = start; j < end; j++) {
+      if (segs[j]) { hasUnread = 1; break; }
+    }
+    out.push(hasUnread);
+  }
+  return out;
+}
+
+export function buildStatusRingSvg(segs) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', 'wa-status-ring-svg');
+  svg.setAttribute('viewBox', '0 0 64 64');
+  svg.setAttribute('aria-hidden', 'true');
+  const cx = 32;
+  const cy = 32;
+  const r = 29.8;
+  const n = segs.length;
+  if (n <= 1) {
+    const c = document.createElementNS(SVG_NS, 'circle');
+    c.setAttribute('class', `wa-ring-seg ${segs[0] ? 'unread' : 'viewed'}`);
+    c.setAttribute('cx', String(cx));
+    c.setAttribute('cy', String(cy));
+    c.setAttribute('r', String(r));
+    svg.appendChild(c);
+    return svg;
+  }
+  const step = 360 / n;
+  const gapDeg = n <= 3 ? 11 : (n <= 6 ? 9 : (n <= 12 ? 7 : (n <= 20 ? 5.5 : 4.5)));
+  const arcSpan = Math.max(2, step - gapDeg);
+  const largeArc = arcSpan > 180 ? 1 : 0;
+  for (let i = 0; i < n; i++) {
+    const a0 = (-90 + i * step + gapDeg / 2) * (Math.PI / 180);
+    const a1 = (-90 + (i + 1) * step - gapDeg / 2) * (Math.PI / 180);
+    const x0 = cx + r * Math.cos(a0);
+    const y0 = cy + r * Math.sin(a0);
+    const x1 = cx + r * Math.cos(a1);
+    const y1 = cy + r * Math.sin(a1);
+    const p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('class', `wa-ring-seg ${segs[i] ? 'unread' : 'viewed'}`);
+    p.setAttribute('d', `M ${x0.toFixed(2)} ${y0.toFixed(2)} A ${r} ${r} 0 ${largeArc} 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`);
+    svg.appendChild(p);
+  }
+  return svg;
+}
+
+// Attach or update the official WhatsApp Web segmented status ring SVG on any `.avatar`.
+export function applyAvatarStatusRing(avatarEl, info) {
+  if (!avatarEl) return;
+  const has = Boolean(info && info.hasStatus);
+  avatarEl.classList.toggle('has-status', has);
+  if (!has) {
+    avatarEl.classList.remove('status-viewed');
+    delete avatarEl.dataset.statusRingSig;
+    const old = avatarEl.querySelector(':scope > .wa-status-ring-svg');
+    if (old) old.remove();
+    return;
+  }
+  const segs = normalizeStatusRingSegments(info);
+  const allViewed = !info.own && segs.every((v) => v === 0);
+  avatarEl.classList.toggle('status-viewed', allViewed);
+  const sig = segs.join('');
+  if (avatarEl.dataset.statusRingSig === sig && avatarEl.querySelector(':scope > .wa-status-ring-svg')) {
+    return; // Identical ring already mounted — zero DOM churn!
+  }
+  avatarEl.dataset.statusRingSig = sig;
+  const old = avatarEl.querySelector(':scope > .wa-status-ring-svg');
+  if (old) old.remove();
+  avatarEl.appendChild(buildStatusRingSvg(segs));
 }
 
 let toastTimer = null;

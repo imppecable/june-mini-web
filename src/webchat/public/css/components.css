@@ -169,6 +169,7 @@
   width: 100%;
   height: 100%;
   object-fit: cover;
+  border-radius: 50%;
   opacity: 0;
   transition: opacity 0.16s ease;
 }
@@ -177,21 +178,68 @@
   opacity: 1;
 }
 
+/* ── Official WhatsApp Web Segmented Status Ring SVG ────────────────────── */
 .avatar.has-status {
   cursor: pointer;
-  box-shadow: 0 0 0 2px var(--bg-sidebar), 0 0 0 4.2px var(--accent);
+  overflow: visible;
+  box-shadow: none;
 }
 
 .avatar.has-status.status-viewed {
-  box-shadow: 0 0 0 2px var(--bg-sidebar), 0 0 0 4.2px var(--text-muted, #64748b);
+  box-shadow: none;
+}
+
+.wa-status-ring-svg {
+  position: absolute;
+  inset: -5px;
+  width: calc(100% + 10px);
+  height: calc(100% + 10px);
+  pointer-events: none;
+  overflow: visible;
+  z-index: 2;
+}
+
+.wa-ring-seg {
+  fill: none;
+  stroke-width: 2.55;
+  stroke-linecap: round;
+  transition: stroke 0.18s ease;
+}
+
+.wa-ring-seg.unread {
+  stroke: #25d366;
+}
+
+.wa-ring-seg.viewed {
+  stroke: rgba(134, 150, 160, 0.56);
+}
+
+[data-theme="light"] .wa-ring-seg.unread {
+  stroke: #1dab61;
+}
+
+[data-theme="light"] .wa-ring-seg.viewed {
+  stroke: #bfc8cf;
 }
 
 #chat-head .avatar.has-status {
-  box-shadow: 0 0 0 2px var(--bg-header), 0 0 0 4px var(--accent);
+  box-shadow: none;
 }
 
-#chat-head .avatar.has-status.status-viewed {
-  box-shadow: 0 0 0 2px var(--bg-header), 0 0 0 4px var(--text-muted, #64748b);
+#chat-head .avatar.has-status .wa-status-ring-svg {
+  inset: -3.5px;
+  width: calc(100% + 7px);
+  height: calc(100% + 7px);
+}
+
+.ci-hero-avatar .avatar.has-status .wa-status-ring-svg {
+  inset: -6px;
+  width: calc(100% + 12px);
+  height: calc(100% + 12px);
+}
+
+.ci-hero-avatar .wa-ring-seg {
+  stroke-width: 2.1;
 }
 
 /* ── Chat List Rows (72px fixed height — zero CLS) ──────────────────────── */
@@ -474,13 +522,17 @@
   align-items: center;
   justify-content: center;
   flex: none;
-  padding: 2px;
+  padding: 4px;
   border-radius: 50%;
   border: 2.5px solid var(--border-strong);
 }
 
+.status-ring.has-wa-ring {
+  border-color: transparent;
+}
+
 .status-ring.own-active {
-  border-color: var(--accent);
+  border-color: transparent;
 }
 
 .status-ring.own-empty {
@@ -493,8 +545,8 @@
 
 .status-add-badge {
   position: absolute;
-  right: -2px;
-  bottom: -2px;
+  right: 0;
+  bottom: 0;
   width: 22px;
   height: 22px;
   border-radius: 50%;
@@ -506,6 +558,7 @@
   justify-content: center;
   padding: 0;
   cursor: pointer;
+  z-index: 3;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
   transition: transform 0.14s ease, filter 0.14s ease;
 }
@@ -547,7 +600,7 @@
   transform: scale(1.06);
 }
 
-.status-item.unread .status-ring {
+.status-item.unread .status-ring:not(.has-wa-ring) {
   border-color: var(--accent);
 }
 
@@ -659,12 +712,16 @@
   align-items: center;
   justify-content: center;
   flex: none;
-  padding: 2px;
+  padding: 4px;
   border-radius: 50%;
   border: 2.5px solid var(--border-strong);
 }
 
-.hu-ring.unread {
+.hu-ring.has-wa-ring {
+  border-color: transparent;
+}
+
+.hu-ring.unread:not(.has-wa-ring) {
   border-color: var(--accent);
 }
 
@@ -4616,7 +4673,7 @@ html.kb-open .rec-bar {
   justify-content: flex-end;
 }
 .ch-av-ring {
-  padding: 2.5px;
+  padding: 4px;
   border-radius: 50%;
   border: 2.2px solid rgba(148, 163, 184, 0.55);
   display: inline-flex;
@@ -4627,7 +4684,10 @@ html.kb-open .rec-bar {
   cursor: pointer;
   transition: transform 0.14s ease, border-color 0.14s ease;
 }
-.ch-av-ring.unread {
+.ch-av-ring.has-wa-ring {
+  border-color: transparent;
+}
+.ch-av-ring.unread:not(.has-wa-ring) {
   border-color: #00a884;
 }
 .ch-av-ring:active {

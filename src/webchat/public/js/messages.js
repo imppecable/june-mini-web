@@ -1,7 +1,7 @@
 // Keyed Message Thread, Stable Scroll Anchoring, Voice Player, Lightbox, Polls & Gestures
 
 import { api, postJson } from './api.js';
-import { $, el, fmtTime, fmtLastSeen, fmtWaLastSeen, fmtDuration, fmtBytes, dayLabel, senderColor, createAvatar, toast, isInteractiveTarget } from './dom.js';
+import { $, el, fmtTime, fmtLastSeen, fmtWaLastSeen, fmtDuration, fmtBytes, dayLabel, senderColor, createAvatar, applyAvatarStatusRing, toast, isInteractiveTarget } from './dom.js';
 import { iconHtml } from './icons.js';
 import { appendInlineFormatted, setFormattedSingleLine, parseMediaPreview } from './format.js';
 import { state, MY_EDIT_MS, MY_DELETE_MS, MEDIA_LABELS, saveLocalSet } from './state.js';
@@ -20,9 +20,101 @@ let callbacks = {
 
 // Keyed DOM cache for the active conversation — zero media flicker on updates!
 const rowNodes = new Map(); // key -> { row, sig, mediaKey }
-// Per-chat LRU cache so switching/reopening chats renders in 0ms with zero blank screen!
+// Per-chat LRU cache (300 chats) + IndexedDB persistence so opening ANY chat renders in 0ms!
 const threadCache = new Map(); // jid -> cached /api/messages snapshot
-const THREAD_CACHE_MAX = 30;
+const THREAD_CACHE_MAX = 300;
+const preloadedJids = new Set(); // tracks JIDs already warmed via /api/chats/preload this session
+const prefetchInFlight = new Map(); // jid -> Promise
+let preloadQueueRunning = false;
+let pendingPreloadJids = [];
+
+// Lightweight non-blocking IndexedDB thread cache so even a cold page reload opens chats in 0ms!
+const IDB_NAME = 'june_web_threads_v1';
+const IDB_STORE = 'threads';
+let idbPromise = null;
+const idbWriteQueue = new Map();
+let idbFlushTimer = null;
+
+function openThreadIdb() {
+  if (idbPromise) return idbPromise;
+  if (typeof indexedDB === 'undefined') {
+    idbPromise = Promise.resolve(null);
+    return idbPromise;
+  }
+  idbPromise = new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        try {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            db.createObjectStore(IDB_STORE, { keyPath: 'jid' });
+          }
+        } catch (_) {}
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch (_) {
+      resolve(null);
+    }
+  });
+  return idbPromise;
+}
+
+function scheduleIdbFlush() {
+  if (idbFlushTimer || idbWriteQueue.size === 0) return;
+  idbFlushTimer = setTimeout(async () => {
+    idbFlushTimer = null;
+    const entries = Array.from(idbWriteQueue.entries());
+    idbWriteQueue.clear();
+    if (!entries.length) return;
+    const db = await openThreadIdb();
+    if (!db) return;
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      for (const [jid, snapshot] of entries) {
+        try {
+          store.put({
+            jid,
+            savedAt: Date.now(),
+            snapshot: {
+              ...snapshot,
+              msgs: Array.isArray(snapshot.msgs) ? snapshot.msgs.slice(-60) : [],
+            },
+          });
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }, 400);
+}
+
+export async function restorePersistentThreadCache() {
+  const db = await openThreadIdb();
+  if (!db) return 0;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).getAll();
+      req.onsuccess = () => {
+        const rows = Array.isArray(req.result) ? req.result : [];
+        rows.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+        let restored = 0;
+        for (const r of rows.slice(0, THREAD_CACHE_MAX)) {
+          if (!r?.jid || !r?.snapshot || !Array.isArray(r.snapshot.msgs)) continue;
+          if (!threadCache.has(r.jid)) {
+            threadCache.set(r.jid, r.snapshot);
+            restored++;
+          }
+        }
+        resolve(restored);
+      };
+      req.onerror = () => resolve(0);
+    } catch (_) {
+      resolve(0);
+    }
+  });
+}
 // Local blob URLs for recently sent media/voice notes so optimistic -> confirmed swap has zero blink!
 const sentMediaLocalUrls = new Map(); // serverId -> blobUrl
 const SENT_LOCAL_MEDIA_MAX = 30;
@@ -84,13 +176,118 @@ export function resetBusinessIntro() {
   state.businessIntroActive = false;
 }
 
-function saveThreadCache(jid, snapshot) {
+function saveThreadCache(jid, snapshot, { persist = true } = {}) {
   if (!jid || !snapshot) return;
   if (threadCache.has(jid)) threadCache.delete(jid);
   threadCache.set(jid, snapshot);
   while (threadCache.size > THREAD_CACHE_MAX) {
     threadCache.delete(threadCache.keys().next().value);
   }
+  if (persist) {
+    idbWriteQueue.set(jid, snapshot);
+    scheduleIdbFlush();
+  }
+}
+
+function preloadEntryToSnapshot(entry) {
+  if (!entry || !Array.isArray(entry.messages)) return null;
+  return {
+    msgs: entry.messages,
+    hasMore: !!entry.hasMore,
+    blocked: !!entry.blocked,
+    isBusiness: !!entry.isBusiness,
+    about: typeof entry.about === 'string' ? entry.about : '',
+    suspended: !!entry.suspended,
+    groupAnnounce: !!entry.groupAccess?.announce,
+    groupAmAdmin: !!entry.groupAccess?.amAdmin,
+    groupParticipantsPreview: String(entry.groupAccess?.participantsPreview || ''),
+    groupCanSend: entry.groupAccess ? entry.groupAccess.canSend !== false : null,
+    pinnedMessage: entry.pinnedMessage && entry.pinnedMessage.msgId ? entry.pinnedMessage : null,
+    pendingRequestsCount: Number(entry.pendingRequestsCount) || 0,
+    channelInfo: entry.channelInfo || null,
+    presence: entry.presence || null,
+    lastSeen: entry.lastSeen || null,
+  };
+}
+
+function ingestPreloadedThreads(threads) {
+  if (!threads || typeof threads !== 'object') return;
+  for (const [jid, entry] of Object.entries(threads)) {
+    const snap = preloadEntryToSnapshot(entry);
+    if (!snap) continue;
+    preloadedJids.add(jid);
+    // Never overwrite a deeper (e.g. 200-msg) active/opened snapshot with a shallower 35-msg batch!
+    const existing = threadCache.get(jid);
+    if (existing && Array.isArray(existing.msgs) && existing.msgs.length > snap.msgs.length) {
+      const mergedById = new Map();
+      for (const m of existing.msgs) if (m?.id) mergedById.set(m.id, m);
+      for (const m of snap.msgs) if (m?.id) mergedById.set(m.id, m);
+      const mergedMsgs = Array.from(mergedById.values())
+        .sort((a, b) => (a.ts || 0) - (b.ts || 0) || String(a.id).localeCompare(String(b.id)));
+      saveThreadCache(jid, { ...existing, ...snap, msgs: mergedMsgs });
+    } else {
+      saveThreadCache(jid, snap);
+    }
+  }
+}
+
+async function drainPreloadQueue() {
+  if (preloadQueueRunning) return;
+  preloadQueueRunning = true;
+  try {
+    let wave = 0;
+    while (pendingPreloadJids.length > 0) {
+      const batchSize = wave === 0 ? 35 : 45;
+      const batch = [];
+      while (pendingPreloadJids.length > 0 && batch.length < batchSize) {
+        const jid = pendingPreloadJids.shift();
+        if (!jid || preloadedJids.has(jid)) continue;
+        batch.push(jid);
+      }
+      if (!batch.length) continue;
+      if (wave > 0) {
+        await new Promise((r) => setTimeout(r, 260));
+      }
+      wave++;
+      try {
+        const r = await api(`/api/chats/preload?jids=${encodeURIComponent(batch.join(','))}&limit=35`);
+        if (r?.threads) ingestPreloadedThreads(r.threads);
+      } catch (_) {}
+    }
+  } finally {
+    preloadQueueRunning = false;
+  }
+}
+
+// Preload ALL chats in fast background waves so tapping any chat renders in 0ms!
+export function preloadAllChatThreads(chatList = []) {
+  if (!Array.isArray(chatList) || !chatList.length) return;
+  const active = chatList.filter((c) => c?.jid && !c.archived).map((c) => c.jid);
+  const archived = chatList.filter((c) => c?.jid && c.archived).map((c) => c.jid);
+  const ordered = [...active, ...archived];
+  const queuedSet = new Set(pendingPreloadJids);
+  for (const jid of ordered) {
+    if (preloadedJids.has(jid) || queuedSet.has(jid)) continue;
+    pendingPreloadJids.push(jid);
+    queuedSet.add(jid);
+  }
+  if (pendingPreloadJids.length > 0) {
+    drainPreloadQueue();
+  }
+}
+
+// Speculative touch/pointerdown prefetcher for any chat not yet in threadCache.
+export function prefetchChatThread(jid) {
+  if (!jid || threadCache.has(jid) || prefetchInFlight.has(jid)) return;
+  const p = api(`/api/chats/preload?jids=${encodeURIComponent(jid)}&limit=35`)
+    .then((r) => { if (r?.threads) ingestPreloadedThreads(r.threads); })
+    .catch(() => {})
+    .finally(() => { prefetchInFlight.delete(jid); });
+  prefetchInFlight.set(jid, p);
+}
+
+export function hasCachedThread(jid) {
+  return Boolean(jid && threadCache.has(jid));
 }
 
 export function hydrateCachedThread(jid) {
@@ -808,6 +1005,16 @@ export function applyLiveStatusUpdate(jid, msgId, nextStatus) {
       liveStatuses.delete(liveStatuses.keys().next().value);
     }
   }
+  // Keep cached threads in sync too so reopening a chat shows fresh ticks immediately
+  const cached = jid ? threadCache.get(jid) : null;
+  if (cached && Array.isArray(cached.msgs)) {
+    for (const m of cached.msgs) {
+      if (!m || m.id !== id || !m.fromMe) continue;
+      if (m.status == null || (nextStatus === 0 && m.status !== 0) || nextStatus > m.status) {
+        m.status = nextStatus;
+      }
+    }
+  }
   if (!state.currentJid) return false;
   let patched = false;
   for (const list of [state.memory, state.history]) {
@@ -825,6 +1032,104 @@ export function applyLiveStatusUpdate(jid, msgId, nextStatus) {
     renderMessages(false);
   }
   return patched;
+}
+
+// 0ms ZERO-ROUND-TRIP live message injector: appends incoming/outgoing SSE message DTO
+// directly into both the preloaded thread cache AND the open conversation DOM!
+export function applyLiveMessage(jid, msg) {
+  if (!jid || !msg || !msg.id) return false;
+  const id = String(msg.id);
+  if (msg.fromMe) {
+    const liveSt = liveStatuses.get(id);
+    if (typeof liveSt === 'number' && (msg.status == null || liveSt > msg.status)) {
+      msg = { ...msg, status: liveSt };
+    }
+  }
+  const mergeIntoList = (list) => {
+    const idx = list.findIndex((m) => m && m.id === id);
+    if (idx >= 0) {
+      list[idx] = { ...list[idx], ...msg };
+    } else {
+      list.push(msg);
+      list.sort((a, b) => (a.ts || 0) - (b.ts || 0) || String(a.id || '').localeCompare(String(b.id || '')));
+    }
+  };
+  const cached = threadCache.get(jid);
+  if (cached && Array.isArray(cached.msgs)) {
+    const nextMsgs = cached.msgs.slice();
+    mergeIntoList(nextMsgs);
+    saveThreadCache(jid, { ...cached, msgs: nextMsgs.slice(-200) });
+  }
+  if (jid !== state.currentJid) return false;
+  const nextMem = Array.isArray(state.memory) ? state.memory.slice() : [];
+  mergeIntoList(nextMem);
+  state.memory = nextMem;
+  lastMemorySig = '';
+  renderMessages(false);
+  // Mark incoming message read on WhatsApp in the background without refetching 200 messages!
+  if (!msg.fromMe && !document.hidden) {
+    postJson('/api/chat/read', { jid }).catch(() => {});
+  }
+  return true;
+}
+
+export function applyLiveMessageEdit(jid, msgId, text) {
+  if (!jid || !msgId) return false;
+  const id = String(msgId);
+  const patchList = (list) => {
+    let hit = false;
+    for (const m of list || []) {
+      if (m && m.id === id) {
+        m.text = String(text || '');
+        m.edited = true;
+        hit = true;
+      }
+    }
+    return hit;
+  };
+  const cached = threadCache.get(jid);
+  if (cached && Array.isArray(cached.msgs) && patchList(cached.msgs)) {
+    saveThreadCache(jid, cached);
+  }
+  if (jid !== state.currentJid) return false;
+  const hitMem = patchList(state.memory);
+  const hitHist = patchList(state.history);
+  if (hitMem || hitHist) {
+    lastMemorySig = '';
+    renderMessages(false);
+    return true;
+  }
+  return false;
+}
+
+export function applyLiveMessageDelete(jid, msgId) {
+  if (!jid || !msgId) return false;
+  const id = String(msgId);
+  const patchList = (list) => {
+    let hit = false;
+    for (const m of list || []) {
+      if (m && m.id === id) {
+        m.deleted = true;
+        m.text = '';
+        m.media = null;
+        hit = true;
+      }
+    }
+    return hit;
+  };
+  const cached = threadCache.get(jid);
+  if (cached && Array.isArray(cached.msgs) && patchList(cached.msgs)) {
+    saveThreadCache(jid, cached);
+  }
+  if (jid !== state.currentJid) return false;
+  const hitMem = patchList(state.memory);
+  const hitHist = patchList(state.history);
+  if (hitMem || hitHist) {
+    lastMemorySig = '';
+    renderMessages(false);
+    return true;
+  }
+  return false;
 }
 
 export async function loadMessages(force = false) {
@@ -2186,8 +2491,13 @@ function renderReactionsPopupContent() {
 
     const av = createAvatar(r.jid || (r.fromMe ? 'me' : 'user'), r.name || 'User', 'sm');
     if (r.hasStatus && !r.fromMe && r.jid) {
-      av.classList.add('has-status');
-      if (r.statusViewed) av.classList.add('status-viewed');
+      applyAvatarStatusRing(av, {
+        hasStatus: true,
+        count: r.statusCount,
+        unread: r.statusUnread,
+        viewed: !!r.statusViewed,
+        segments: r.statusSegments,
+      });
       av.title = `View ${r.name || 'User'}'s status`;
       av.addEventListener('click', (ev) => {
         ev.stopPropagation();

@@ -1,11 +1,11 @@
 // Main App Bootstrap: Navigation, Mobile Back Button, VisualViewport, Theme & Real-Time SSE
 
 import { api, postJson, createEventStream } from './api.js';
-import { $, createAvatar, invalidateAvatar, toast } from './dom.js';
+import { $, createAvatar, applyAvatarStatusRing, invalidateAvatar, toast } from './dom.js';
 import { hydrateIcons, iconHtml } from './icons.js';
 import { state, getTheme, setTheme, isTouchDevice, getNotifPrefs, getFestiveMode, setFestiveMode } from './state.js';
-import { initChatList, loadChats, renderChats, highlightActiveChat, loadUpdates, renderUpdates, markUpdatesTabSeen, loadCalls, renderCalls, applyLiveChatStatus } from './chatList.js';
-import { initMessages, loadMessages, renderMessages, renderPresence, renderHeaderAbout, applyLivePresence, triggerBusinessIntro, resetBusinessIntro, resetThreadDom, hydrateCachedThread, renderThreadSkeleton, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup, applyLiveStatusUpdate } from './messages.js';
+import { initChatList, loadChats, renderChats, highlightActiveChat, loadUpdates, renderUpdates, markUpdatesTabSeen, loadCalls, renderCalls, applyLiveChatStatus, applyLiveChatPatch } from './chatList.js';
+import { initMessages, loadMessages, renderMessages, renderPresence, renderHeaderAbout, applyLivePresence, triggerBusinessIntro, resetBusinessIntro, resetThreadDom, hydrateCachedThread, renderThreadSkeleton, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup, applyLiveStatusUpdate, applyLiveMessage, applyLiveMessageEdit, applyLiveMessageDelete, preloadAllChatThreads, prefetchChatThread, restorePersistentThreadCache } from './messages.js';
 import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
 import { initModals, openForwardModal, closeForwardModal, isForwardModalOpen, openInfoModal, openStatusViewer, openStatusComposer, closeNewChat, closeStatusViewer, isStatusProfileOpen, closeStatusProfileSheet, restoreStatusViewerIfPending, clearStatusReturnContext } from './modals.js';
 import { initChatInfo, openChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
@@ -16,6 +16,9 @@ import { initVoip, applyVoipState, syncChatHeaderCallButtons, placeCall } from '
 
 hydrateIcons(document);
 syncThemeIcons();
+// Hydrate IndexedDB persistent thread snapshots into RAM at startup (~10ms)
+// so opening ANY chat on a fresh reload renders messages immediately at 0ms!
+restorePersistentThreadCache().catch(() => {});
 
 /* ── Connection Status & Automatic Background Sync ─────────────────────── */
 let autoSyncTriggered = false;
@@ -88,24 +91,32 @@ async function loadStatus() {
 }
 
 function currentHeadStatusState() {
-  if (!state.currentJid || state.currentIsGroup) return { hasStatus: false, viewed: false, isChannelStatus: false };
+  if (!state.currentJid || state.currentIsGroup) return { hasStatus: false, viewed: false, count: 0, unread: 0, segments: null, isChannelStatus: false };
   if (state.currentJid.endsWith('@newsletter')) {
     const ch = (state.updates?.channels || []).find((c) => c.jid === state.currentJid);
-    const hasStatus = (Number(ch?.statusCount) || 0) > 0;
-    return { hasStatus, viewed: hasStatus && (Number(ch?.statusUnread) || 0) === 0, isChannelStatus: true };
+    const count = Number(ch?.statusCount) || 0;
+    const unread = Number(ch?.statusUnread) || 0;
+    const hasStatus = count > 0;
+    return { hasStatus, viewed: hasStatus && unread === 0, count, unread, segments: ch?.statusSegments || null, isChannelStatus: true };
   }
   const chatSummary = state.chats.find((c) => c.jid === state.currentJid);
   const hasStatus = !!chatSummary?.hasStatus;
-  return { hasStatus, viewed: hasStatus && !!chatSummary?.statusViewed, isChannelStatus: false };
+  return {
+    hasStatus,
+    viewed: hasStatus && !!chatSummary?.statusViewed,
+    count: hasStatus ? (Number(chatSummary?.statusCount) || 1) : 0,
+    unread: hasStatus ? (Number(chatSummary?.statusUnread) || 0) : 0,
+    segments: hasStatus ? (chatSummary?.statusSegments || null) : null,
+    isChannelStatus: false,
+  };
 }
 
 function syncHeadStatusRing() {
   const av = $('head-avatar')?.querySelector('.avatar');
   if (!av || !state.currentJid) return;
-  const { hasStatus, viewed } = currentHeadStatusState();
-  av.classList.toggle('has-status', hasStatus);
-  av.classList.toggle('status-viewed', viewed);
-  if (hasStatus) {
+  const st = currentHeadStatusState();
+  applyAvatarStatusRing(av, st);
+  if (st.hasStatus) {
     av.title = `View ${state.currentName}'s status`;
     av.setAttribute('aria-label', `View ${state.currentName}'s status`);
   } else {
@@ -207,14 +218,21 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
   avWrap.appendChild(headAv);
   syncHeadStatusRing();
 
-  // Instant 0ms render from LRU cache (or subtle shimmer skeleton on cold first open — never blank!)
+  // Instant 0ms render from preloaded RAM/IndexedDB threadCache!
+  // On rare cold uncached chats, delay the subtle shimmer by 150ms so fast responses NEVER flash black wallpaper!
+  let skeletonTimer = null;
   if (switching) {
     if (!hydrateCachedThread(jid)) {
       if (state.currentIsBusiness) triggerBusinessIntro(jid, true);
       renderPresence();
       renderHeaderAbout();
       updateComposerState();
-      renderThreadSkeleton();
+      const openGen = state.historyGen;
+      skeletonTimer = setTimeout(() => {
+        if (state.historyGen === openGen && state.currentJid === jid && state.memory.length === 0) {
+          renderThreadSkeleton();
+        }
+      }, 150);
     }
   } else {
     renderPresence();
@@ -235,6 +253,7 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
 
   const gen = state.historyGen;
   loadMessages(true).then(async () => {
+    if (skeletonTimer) { clearTimeout(skeletonTimer); skeletonTimer = null; }
     if (gen !== state.historyGen) return;
     if (jumpMsgId) {
       await jumpToMessage(jumpMsgId);
@@ -500,6 +519,8 @@ initChatList({
   onOpenStatus: openStatusViewer,
   onAddStatus: openStatusComposer,
   onChatsUpdated: syncHeadStatusRing,
+  onChatsLoaded: (chats) => preloadAllChatThreads(chats),
+  onPrefetchChat: (jid) => prefetchChatThread(jid),
   onPlaceCall: (jid, opts) => placeCall(jid, opts),
 });
 
@@ -597,15 +618,15 @@ initVoip({
 let msgDebounce = null;
 let chatDebounce = null;
 
-function scheduleMessagesRefresh() {
+function scheduleMessagesRefresh(delayMs = 60) {
   if (!state.currentJid) return;
   clearTimeout(msgDebounce);
-  msgDebounce = setTimeout(() => loadMessages(), 80);
+  msgDebounce = setTimeout(() => loadMessages(), delayMs);
 }
 
-function scheduleChatsRefresh() {
+function scheduleChatsRefresh(delayMs = 120) {
   clearTimeout(chatDebounce);
-  chatDebounce = setTimeout(() => loadChats(), 160);
+  chatDebounce = setTimeout(() => loadChats(), delayMs);
 }
 
 let updatesDebounce = null;
@@ -625,12 +646,35 @@ const sse = createEventStream({
     if (payload?.notify) {
       handleIncomingMessageNotification(payload.notify);
     }
-    scheduleChatsRefresh();
+    // 0ms ZERO-ROUND-TRIP instant UI updates directly from the live SSE payload!
+    let appliedChat = false;
+    if (payload?.chatPatch) {
+      appliedChat = applyLiveChatPatch(payload.chatPatch);
+    }
+    let appliedMsg = false;
+    if (payload?.liveMsg && payload?.jid) {
+      appliedMsg = applyLiveMessage(payload.jid, payload.liveMsg);
+    }
+    if (payload?.editPatch && payload?.jid) {
+      applyLiveMessageEdit(payload.jid, payload.editPatch.id, payload.editPatch.text);
+    }
+    if (payload?.deleteId && payload?.jid) {
+      applyLiveMessageDelete(payload.jid, payload.deleteId);
+    }
+    scheduleChatsRefresh(appliedChat ? 1200 : 100);
     if (payload?.jid === 'status@broadcast' || String(payload?.jid || '').endsWith('@newsletter')) {
       scheduleUpdatesRefresh();
     }
     if (!state.currentJid || !payload?.jid || payload.jid === state.currentJid) {
-      scheduleMessagesRefresh();
+      if (appliedMsg) {
+        // Already rendered in 0ms! Only run a quiet background reconcile if rich metadata
+        // (link preview / quoted media / system card) might need server enrichment.
+        if (payload.liveMsg?.quoted || payload.liveMsg?.media || (typeof payload.liveMsg?.text === 'string' && payload.liveMsg.text.includes('http'))) {
+          scheduleMessagesRefresh(650);
+        }
+      } else {
+        scheduleMessagesRefresh(60);
+      }
     }
   },
   chats: (payload) => {
