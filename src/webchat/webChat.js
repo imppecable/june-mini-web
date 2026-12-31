@@ -53,7 +53,7 @@ const pollCrypto = require('./webChatPoll');
 const { createVoipBridge } = require('./voipBridge');
 const { createWebPushManager } = require('./webPush');
 const {
-    unwrapMessage, extractMedia, extractWaveform, slimMessage, msgTs, STATUS, normalizeStatus,
+    unwrapMessage, extractMedia, extractWaveform, slimMessage, sortMessageDtos, msgTs, STATUS, normalizeStatus,
     extractMessageStatus, cleanDisplayName, isUsernameHandle, normalizeUsernameHandle,
     applyReaction, quotedFromContext,
     quotedDescriptor, editedTextFromProtocol, digits, msgSenderOf, protoTypeOf, secretEditOf,
@@ -9288,6 +9288,7 @@ function attachChatUI(app, deps) {
         if (raw) {
             const dto = slimMessage(raw, meta, mine, { resolveName: resolveStubActorName });
             if (!dto.ts && r.ts) dto.ts = r.ts;
+            if (r.seq) dto.seq = Number(r.seq) || 0;
             if (dto.system && dto.text) dto.text = normalizeStubNoticeText(dto.text);
             return dto;
         }
@@ -10125,8 +10126,10 @@ function attachChatUI(app, deps) {
                     if (mergedSt !== prev.status) oldMetas.set(id, { ...prev, status: mergedSt });
                 }
             }
-            const oldDtos = page.map((r) => dbRowToDto(r, oldMetas.get(r.id) || {}, mineOld))
-                .filter((d) => !d.hidden);
+            const oldDtos = sortMessageDtos(
+                page.map((r) => dbRowToDto(r, oldMetas.get(r.id) || {}, mineOld))
+                    .filter((d) => !d.hidden)
+            );
             if (jid.endsWith('@g.us')) await groupAccess(jid);
             // Never await the newsletter IQ here: it can take seconds and it is only
             // used for the header/name. Serve the cached copy and refresh behind.
@@ -10162,7 +10165,13 @@ function attachChatUI(app, deps) {
                 if (m?.key?.id && !byId.has(m.key.id)) byId.set(m.key.id, m);
             }
         }
-        const all = Array.from(byId.values()).sort((a, b) => (msgTs(a) || 0) - (msgTs(b) || 0));
+        const all = Array.from(byId.values()).sort((a, b) => {
+            const dt = (msgTs(a) || 0) - (msgTs(b) || 0);
+            if (dt !== 0) return dt;
+            const sa = store?.getSeq?.(a?.key?.id) || 0;
+            const sb = store?.getSeq?.(b?.key?.id) || 0;
+            return (sa > 0 && sb > 0 && sa !== sb) ? (sa - sb) : 0;
+        });
         const list = all.slice(-limit);
         // Always merge SQLite rows missing from memory (after a restart, or for
         // body-less rows like live <unavailable type="view_once"> and group stubs).
@@ -10202,17 +10211,18 @@ function attachChatUI(app, deps) {
         // Opening a chat marks it read → the sender sees blue ticks (and for @newsletter,
         // sends read-self + view receipts using both RAM and SQLite rows).
         markChatRead(jid, all, { dbRows: dbFill, metas });
+        const dbSeqs = chatStore.getMsgSeqs?.(Array.from(metaJids), metaIds) || new Map();
         const mine = myDigits();
         const memDtos = list.map((m) => {
             const dto = slimMessage(m, metas.get(m?.key?.id), mine, { resolveName: resolveStubActorName });
+            dto.seq = dbSeqs.get(dto.id) || store?.getSeq?.(dto.id) || 0;
             if (dto.system && dto.text) dto.text = normalizeStubNoticeText(dto.text);
             return dto;
         });
         const indexDtos = dbFill.map((r) => dbRowToDto(r, metas.get(r.id) || {}, mine));
-        const dtos = indexDtos.concat(memDtos)
-            .filter((d) => !d.hidden) // protocol rows are not shown; the target carries the state
-            .sort((a, b) => (a.ts || 0) - (b.ts || 0) || String(a.id).localeCompare(String(b.id)))
-            .slice(-limit);
+        const dtos = sortMessageDtos(
+            indexDtos.concat(memDtos).filter((d) => !d.hidden) // protocol rows are not shown; the target carries the state
+        ).slice(-limit);
         const access = jid.endsWith('@g.us')
             ? await Promise.race([
                 groupAccess(jid).catch(() => null),
@@ -10353,7 +10363,13 @@ function attachChatUI(app, deps) {
                 if (m?.key?.id && !byId.has(m.key.id)) byId.set(m.key.id, m);
             }
         }
-        const all = Array.from(byId.values()).sort((a, b) => (msgTs(a) || 0) - (msgTs(b) || 0));
+        const all = Array.from(byId.values()).sort((a, b) => {
+            const dt = (msgTs(a) || 0) - (msgTs(b) || 0);
+            if (dt !== 0) return dt;
+            const sa = store?.getSeq?.(a?.key?.id) || 0;
+            const sb = store?.getSeq?.(b?.key?.id) || 0;
+            return (sa > 0 && sb > 0 && sa !== sb) ? (sa - sb) : 0;
+        });
         const list = all.slice(-limit);
         const memIds = new Set(all.map((m) => m?.key?.id));
         const dbFill = chatStore.pageBefore(jids, Number.MAX_SAFE_INTEGER, limit)
@@ -10385,17 +10401,18 @@ function attachChatUI(app, deps) {
                 if (mergedSt !== prev.status) metas.set(id, { ...prev, status: mergedSt });
             }
         }
+        const dbSeqs = chatStore.getMsgSeqs?.(Array.from(metaJids), metaIds) || new Map();
         const mine = myDigits();
         const memDtos = list.map((m) => {
             const dto = slimMessage(m, metas.get(m?.key?.id), mine, { resolveName: resolveStubActorName });
+            dto.seq = dbSeqs.get(dto.id) || store?.getSeq?.(dto.id) || 0;
             if (dto.system && dto.text) dto.text = normalizeStubNoticeText(dto.text);
             return dto;
         });
         const indexDtos = dbFill.map((r) => dbRowToDto(r, metas.get(r.id) || {}, mine));
-        const dtos = indexDtos.concat(memDtos)
-            .filter((d) => !d.hidden)
-            .sort((a, b) => (a.ts || 0) - (b.ts || 0) || String(a.id).localeCompare(String(b.id)))
-            .slice(-limit);
+        const dtos = sortMessageDtos(
+            indexDtos.concat(memDtos).filter((d) => !d.hidden)
+        ).slice(-limit);
         const chanMeta = jid.endsWith('@newsletter') ? getCachedChannelMeta(jid) : null;
         applyDmStatusInference(dtos, canonJid);
         enrichQuotedNames(dtos, jids, canonJid, mine, chanMeta);
@@ -14418,6 +14435,7 @@ function attachChatUI(app, deps) {
                             const liveMeta = chatStore.getMsgMeta(canon, msgIdStr) || null;
                             const dto = slimMessage(msg, liveMeta, mine, { resolveName: resolveStubActorName });
                             if (dto && !dto.hidden) {
+                                dto.seq = chatStore.getMsgSeq?.(canon, msgIdStr) || store?.getSeq?.(msgIdStr) || 0;
                                 if (dto.system && dto.text) dto.text = normalizeStubNoticeText(dto.text);
                                 const chanMeta = isChannel ? getCachedChannelMeta(canon) : null;
                                 enrichQuotedNames([dto], getJidMap().related(canon), canon, mine, chanMeta);

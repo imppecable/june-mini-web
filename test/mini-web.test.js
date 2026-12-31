@@ -9486,6 +9486,94 @@ test('46. WhatsApp Web Calling UX Parity: authentic Calling -> Ringing transitio
     );
 });
 
+test('47. Self-DM & Rapid Bot Command Ordering: monotonic seq (RAM + SQLite ON CONFLICT rowid preservation) + causal quote repair never renders bot replies above commands', async () => {
+    const vm = require('vm');
+    const { createMessageStore } = require('../src/messageStore');
+    const { createWebChatStore } = require('../src/webchat/webChatStore');
+    const { sortMessageDtos } = require('../src/webchat/webChatText');
+
+    // ── A. RAM messageStore preserves first-seen order & seq even when POST /api/send re-stores the command AFTER bot reply ──
+    const selfJid = '2348099990000@s.whatsapp.net';
+    const ram = createMessageStore({ maxChats: 20, maxPerChat: 50 });
+    const sameSec = Math.floor(Date.now() / 1000);
+    // Deliberately hostile lexicographical IDs: command ID > reply ID (3EB0FFFF > 3EB00001)
+    const cmdMsg = { key: { remoteJid: selfJid, id: '3EB0FFFF11111111', fromMe: true }, message: { conversation: '.ping' }, messageTimestamp: sameSec };
+    const replyMsg = { key: { remoteJid: selfJid, id: '3EB0000122222222', fromMe: true }, message: { conversation: '🔹 June Mini Web speed: 10 ms' }, messageTimestamp: sameSec };
+    ram.storeMessage(selfJid, cmdMsg);
+    ram.storeMessage(selfJid, replyMsg);
+    // Simulate POST /api/send re-storing `sent` AFTER messages.upsert + miniBot already stored `replyMsg`!
+    ram.storeMessage(selfJid, cmdMsg);
+
+    assert.ok(ram.getSeq(cmdMsg.key.id) > 0 && ram.getSeq(cmdMsg.key.id) < ram.getSeq(replyMsg.key.id), 'RAM seq preserves first-seen command < reply');
+    assert.deepStrictEqual(Array.from(ram.messages.get(selfJid).keys()), [cmdMsg.key.id, replyMsg.key.id], 'Re-storing cmdMsg updates in place without moving it behind replyMsg');
+
+    // ── B. SQLite webChatStore ON CONFLICT DO UPDATE preserves original rowid across re-log ──
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-order-'));
+    try {
+        const dbStore = createWebChatStore({
+            dbPath: path.join(tmpDir, 'webchat.sqlite'),
+            phonebookPath: path.join(tmpDir, 'phonebook.json'),
+            log: () => {},
+        });
+        await dbStore.ready;
+        dbStore.logMessage(cmdMsg);
+        dbStore.logMessage(replyMsg);
+        dbStore.logMessage(cmdMsg); // re-log from POST /api/send!
+
+        const rows = dbStore.pageBefore([selfJid], Number.MAX_SAFE_INTEGER, 10);
+        assert.deepStrictEqual(rows.map((r) => r.id), [cmdMsg.key.id, replyMsg.key.id], 'SQLite pageBefore keeps command strictly before reply');
+        assert.ok(rows[0].seq > 0 && rows[0].seq < rows[1].seq, 'SQLite rowid seq preserved via ON CONFLICT DO UPDATE');
+        const seqMap = dbStore.getMsgSeqs([selfJid], [cmdMsg.key.id, replyMsg.key.id]);
+        assert.ok(seqMap.get(cmdMsg.key.id) < seqMap.get(replyMsg.key.id), 'getMsgSeqs returns true chronological rowid order');
+        dbStore.close();
+
+        // ── C. sortMessageDtos: seq ordering + causal quote repair for pre-existing reversed SQLite rows ──
+        const sameTsMs = sameSec * 1000;
+        const sortedBySeq = sortMessageDtos([
+            { id: '3EB00001', ts: sameTsMs, seq: 2, text: '🔹 June Mini Web speed: 10 ms' },
+            { id: '3EB0FFFF', ts: sameTsMs, seq: 1, text: '.ping' },
+        ]);
+        assert.deepStrictEqual(sortedBySeq.map((m) => m.text), ['.ping', '🔹 June Mini Web speed: 10 ms'], 'Same-second unquoted edited reply sorts after command via seq');
+
+        // Pre-existing DB rows where reply had LOWER id AND LOWER seq (from old INSERT OR REPLACE bug!)
+        const legacyReversed = [
+            { id: '3EB00001', ts: sameTsMs, seq: 10, text: 'Message sending disabled.', quoted: { id: '3EB0AAAA' } },
+            { id: '3EB0AAAA', ts: sameTsMs, seq: 11, text: '.anticallmsg off' },
+            { id: '3EB00002', ts: sameTsMs + 2000, seq: 20, text: 'Running on Pterodactyl', quoted: { id: '3EB0BBBB' } },
+            { id: '3EB0BBBB', ts: sameTsMs + 2000, seq: 21, text: '.up' },
+            { id: '3EB00003', ts: sameTsMs + 60000, seq: 30, text: 'Anti-Call: Decline Mode', quoted: { id: '3EB0CCCC' } },
+            { id: '3EB0CCCC', ts: sameTsMs + 60000, seq: 31, text: '.anticall decline' },
+        ];
+        const healed = sortMessageDtos(legacyReversed);
+        assert.deepStrictEqual(
+            healed.map((m) => m.text),
+            [
+                '.anticallmsg off',
+                'Message sending disabled.',
+                '.up',
+                'Running on Pterodactyl',
+                '.anticall decline',
+                'Anti-Call: Decline Mode',
+            ],
+            'Causal quote repair automatically heals pre-existing reversed command/reply pairs'
+        );
+
+        // Verify browser messages.js exports identical sortMessageDtos
+        const msgJs = fs.readFileSync(path.join(__dirname, '../src/webchat/public/js/messages.js'), 'utf8');
+        const fnMatch = msgJs.match(/export function sortMessageDtos\(list\)[\s\S]*?\n\}/);
+        assert.ok(fnMatch, 'messages.js exports sortMessageDtos');
+        const sb = {};
+        vm.runInNewContext(`${fnMatch[0].replace(/^export\s+/, '')}\nthis.sortMessageDtos = sortMessageDtos;`, sb);
+        assert.deepStrictEqual(
+            sb.sortMessageDtos(legacyReversed).map((m) => m.text),
+            healed.map((m) => m.text),
+            'Frontend sortMessageDtos matches backend identically'
+        );
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

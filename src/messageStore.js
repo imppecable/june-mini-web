@@ -21,6 +21,9 @@ function jidDigits(jid) {
 function createMessageStore({ maxChats = 120, maxPerChat = 150, getSelfJids = null } = {}) {
     const messages = new Map(); // chatJid -> Map<msgId, WAMessage>
     const contacts = new Map(); // jid -> { id, name, notify }
+    const seqById = new Map();  // msgId -> monotonic first-seen arrival sequence
+    let seqCounter = 0;
+    const maxSeqEntries = Math.max(5000, maxChats * maxPerChat * 2);
 
     function canIndexRemoteJidAlt(primaryJid, msg) {
         const altRaw = msg?.key?.remoteJidAlt;
@@ -65,6 +68,14 @@ function createMessageStore({ maxChats = 120, maxPerChat = 150, getSelfJids = nu
         }
         if (!aliasSet.size) return;
 
+        if (!seqById.has(id)) {
+            seqById.set(id, ++seqCounter);
+            if (seqById.size > maxSeqEntries) {
+                const oldestId = seqById.keys().next().value;
+                if (oldestId !== undefined) seqById.delete(oldestId);
+            }
+        }
+
         for (const chatJid of aliasSet) {
             let bucket = messages.get(chatJid);
             if (!bucket) {
@@ -78,7 +89,9 @@ function createMessageStore({ maxChats = 120, maxPerChat = 150, getSelfJids = nu
                 messages.delete(chatJid);
                 messages.set(chatJid, bucket);
             }
-            if (bucket.has(id)) bucket.delete(id);
+            // Update in place if already present so re-storing an outgoing command
+            // (e.g. POST /api/send after messages.upsert + bot reply) NEVER moves it
+            // behind messages that arrived after it!
             bucket.set(id, msg);
             while (bucket.size > maxPerChat) {
                 const drop = bucket.keys().next().value;
@@ -86,6 +99,11 @@ function createMessageStore({ maxChats = 120, maxPerChat = 150, getSelfJids = nu
                 else break;
             }
         }
+    }
+
+    function getSeq(id) {
+        if (!id) return 0;
+        return seqById.get(String(id)) || 0;
     }
 
     function getMessage(jid, id) {
@@ -119,12 +137,15 @@ function createMessageStore({ maxChats = 120, maxPerChat = 150, getSelfJids = nu
     function clear() {
         messages.clear();
         contacts.clear();
+        seqById.clear();
+        seqCounter = 0;
     }
 
     return {
         messages,
         contacts,
         storeMessage,
+        getSeq,
         getMessage,
         getMessageById,
         loadMessage,

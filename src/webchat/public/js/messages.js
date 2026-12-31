@@ -210,6 +210,46 @@ function preloadEntryToSnapshot(entry) {
   };
 }
 
+// Chronological message sort with sub-second arrival sequence + causal quote-order repair.
+// Guarantees rapid bot replies (same WhatsApp 1-second timestamp) NEVER render above the command!
+export function sortMessageDtos(list) {
+  if (!Array.isArray(list) || list.length <= 1) return Array.isArray(list) ? list : [];
+  const arr = list.slice().sort((a, b) => {
+    const dt = (a?.ts || 0) - (b?.ts || 0);
+    if (dt !== 0) return dt;
+    const sa = Number(a?.seq) || 0;
+    const sb = Number(b?.seq) || 0;
+    if (sa > 0 && sb > 0 && sa !== sb) return sa - sb;
+    return String(a?.id || '').localeCompare(String(b?.id || ''));
+  });
+
+  const MAX_QUOTE_SKEW_MS = 10000;
+  const maxPasses = Math.min(arr.length, 48);
+  for (let pass = 0; pass < maxPasses; pass++) {
+    let moved = false;
+    const pos = new Map();
+    for (let i = 0; i < arr.length; i++) {
+      const id = arr[i]?.id;
+      if (id) pos.set(String(id), i);
+    }
+    for (let i = 0; i < arr.length; i++) {
+      const m = arr[i];
+      const qid = m?.quoted?.id ? String(m.quoted.id) : '';
+      if (!qid || qid === String(m?.id || '')) continue;
+      const pIdx = pos.get(qid);
+      if (pIdx == null || pIdx <= i) continue;
+      const parent = arr[pIdx];
+      if (Math.abs((m.ts || 0) - (parent.ts || 0)) > MAX_QUOTE_SKEW_MS) continue;
+      arr.splice(i, 1);
+      arr.splice(pIdx, 0, m);
+      moved = true;
+      break;
+    }
+    if (!moved) break;
+  }
+  return arr;
+}
+
 function ingestPreloadedThreads(threads) {
   if (!threads || typeof threads !== 'object') return;
   for (const [jid, entry] of Object.entries(threads)) {
@@ -222,8 +262,7 @@ function ingestPreloadedThreads(threads) {
       const mergedById = new Map();
       for (const m of existing.msgs) if (m?.id) mergedById.set(m.id, m);
       for (const m of snap.msgs) if (m?.id) mergedById.set(m.id, m);
-      const mergedMsgs = Array.from(mergedById.values())
-        .sort((a, b) => (a.ts || 0) - (b.ts || 0) || String(a.id).localeCompare(String(b.id)));
+      const mergedMsgs = sortMessageDtos(Array.from(mergedById.values()));
       saveThreadCache(jid, { ...existing, ...snap, msgs: mergedMsgs });
     } else {
       saveThreadCache(jid, snap);
@@ -1048,22 +1087,20 @@ export function applyLiveMessage(jid, msg) {
   const mergeIntoList = (list) => {
     const idx = list.findIndex((m) => m && m.id === id);
     if (idx >= 0) {
-      list[idx] = { ...list[idx], ...msg };
-    } else {
-      list.push(msg);
-      list.sort((a, b) => (a.ts || 0) - (b.ts || 0) || String(a.id || '').localeCompare(String(b.id || '')));
+      const prevSeq = list[idx]?.seq || 0;
+      list[idx] = { ...list[idx], ...msg, seq: msg.seq || prevSeq };
+      return sortMessageDtos(list);
     }
+    list.push(msg);
+    return sortMessageDtos(list);
   };
   const cached = threadCache.get(jid);
   if (cached && Array.isArray(cached.msgs)) {
-    const nextMsgs = cached.msgs.slice();
-    mergeIntoList(nextMsgs);
+    const nextMsgs = mergeIntoList(cached.msgs.slice());
     saveThreadCache(jid, { ...cached, msgs: nextMsgs.slice(-200) });
   }
   if (jid !== state.currentJid) return false;
-  const nextMem = Array.isArray(state.memory) ? state.memory.slice() : [];
-  mergeIntoList(nextMem);
-  state.memory = nextMem;
+  state.memory = mergeIntoList(Array.isArray(state.memory) ? state.memory.slice() : []);
   lastMemorySig = '';
   renderMessages(false);
   // Mark incoming message read on WhatsApp in the background without refetching 200 messages!

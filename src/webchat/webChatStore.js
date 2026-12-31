@@ -321,7 +321,14 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     }
 
     const insertStmt = db.prepare(
-        'INSERT OR REPLACE INTO webchat_messages (chat_jid, msg_id, from_me, sender, push_name, text, ts, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, 0)'
+        `INSERT INTO webchat_messages (chat_jid, msg_id, from_me, sender, push_name, text, ts, deleted)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+         ON CONFLICT(chat_jid, msg_id) DO UPDATE SET
+            from_me   = excluded.from_me,
+            sender    = CASE WHEN excluded.sender <> '' THEN excluded.sender ELSE webchat_messages.sender END,
+            push_name = CASE WHEN excluded.push_name <> '' THEN excluded.push_name ELSE webchat_messages.push_name END,
+            text      = CASE WHEN excluded.text <> '' THEN excluded.text ELSE webchat_messages.text END,
+            ts        = CASE WHEN webchat_messages.ts > 0 THEN webchat_messages.ts ELSE excluded.ts END`
     );
     const searchStmt = db.prepare(
         `SELECT chat_jid, msg_id, from_me, sender, push_name, text, ts
@@ -598,28 +605,40 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     }
 
     // Older history for infinite scroll: rows strictly before `beforeTs`.
-    // Older rows strictly before the cursor (beforeTs, beforeId). Ties on the
-    // timestamp are broken by msg_id so a page boundary never drops messages
-    // that share a second with it. Returned oldest-first.
+    // Ties on the same WhatsApp 1-second timestamp are broken by SQLite rowid
+    // (true arrival/send order, preserved across updates via ON CONFLICT DO UPDATE).
+    // Returned oldest-first with `seq` (= rowid).
     function pageBefore(jids, beforeTs, limit = 50, beforeId = '') {
         const list = (jids || []).filter(Boolean);
         if (!list.length) return [];
         const placeholders = list.map(() => '?').join(',');
-        const cond = beforeId ? '(ts < ? OR (ts = ? AND msg_id < ?))' : 'ts < ?';
+        let cursorSeq = 0;
+        if (beforeId) {
+            try {
+                const cRow = db.prepare(
+                    `SELECT MIN(rowid) AS seq FROM webchat_messages WHERE chat_jid IN (${placeholders}) AND msg_id = ?`
+                ).get(...list, String(beforeId));
+                cursorSeq = Number(cRow?.seq) || 0;
+            } catch (_) {}
+        }
+        const cond = beforeId
+            ? (cursorSeq > 0 ? '(ts < ? OR (ts = ? AND rowid < ?))' : '(ts < ? OR (ts = ? AND msg_id < ?))')
+            : 'ts < ?';
         const params = beforeId
-            ? [...list, beforeTs, beforeTs, String(beforeId), limit]
+            ? [...list, beforeTs, beforeTs, cursorSeq > 0 ? cursorSeq : String(beforeId), limit]
             : [...list, beforeTs, limit];
         // Revoked messages keep their row (deleted = 1) so the client can render the
         // "This message was deleted" placeholder — exactly like WhatsApp does. Only
         // channels/status drop them, where a revoke should remove the post entirely.
         return db.prepare(
-            `SELECT chat_jid, msg_id, from_me, sender, push_name, text, ts
+            `SELECT rowid AS seq, chat_jid, msg_id, from_me, sender, push_name, text, ts
                FROM webchat_messages
               WHERE chat_jid IN (${placeholders}) AND ${cond}
                 AND (deleted = 0 OR (chat_jid NOT LIKE '%@newsletter' AND chat_jid <> 'status@broadcast'))
-              ORDER BY ts DESC, msg_id DESC LIMIT ?`
+              ORDER BY ts DESC, rowid DESC, msg_id DESC LIMIT ?`
         ).all(...params).reverse().map((r) => ({
             id: r.msg_id,
+            seq: Number(r.seq) || 0,
             chatJid: r.chat_jid,
             fromMe: !!r.from_me,
             sender: r.sender,
@@ -627,6 +646,41 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             text: r.text,
             ts: r.ts,
         }));
+    }
+
+    // Batch-read first-seen SQLite rowid sequence for a chat's message IDs.
+    function getMsgSeqs(jids, msgIds) {
+        const out = new Map();
+        const jList = Array.from(new Set((Array.isArray(jids) ? jids : [jids]).filter(Boolean)));
+        const idList = Array.from(new Set((msgIds || []).filter(Boolean).map(String)));
+        if (!jList.length || !idList.length) return out;
+        try {
+            const jPh = jList.map(() => '?').join(',');
+            const iPh = idList.map(() => '?').join(',');
+            const rows = db.prepare(
+                `SELECT msg_id, MIN(rowid) AS seq
+                   FROM webchat_messages
+                  WHERE chat_jid IN (${jPh}) AND msg_id IN (${iPh})
+                  GROUP BY msg_id`
+            ).all(...jList, ...idList);
+            for (const r of rows) {
+                const s = Number(r?.seq) || 0;
+                if (r?.msg_id && s > 0) out.set(String(r.msg_id), s);
+            }
+        } catch (_) {}
+        return out;
+    }
+
+    function getMsgSeq(chatJid, msgId) {
+        if (!chatJid || !msgId) return 0;
+        try {
+            const row = db.prepare(
+                'SELECT rowid AS seq FROM webchat_messages WHERE chat_jid = ? AND msg_id = ?'
+            ).get(String(chatJid), String(msgId));
+            return Number(row?.seq) || 0;
+        } catch (_) {
+            return 0;
+        }
     }
 
     // Statuses (status@broadcast), grouped by poster (other contacts), newest first.
@@ -2595,6 +2649,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         lastIncomingName,
         getMsgMeta,
         getMsgMetas,
+        getMsgSeq,
+        getMsgSeqs,
         setMsgMeta,
         findChatByMsgId,
         getBestStatusByMsgId,

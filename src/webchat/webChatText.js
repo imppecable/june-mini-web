@@ -1643,6 +1643,48 @@ function slimMessage(m, meta, meJids, opts) {
     };
 }
 
+function sortMessageDtos(list) {
+    if (!Array.isArray(list) || list.length <= 1) return Array.isArray(list) ? list : [];
+    // 1) Chronological sort: ts -> first-seen monotonic seq (SQLite rowid / RAM arrival) -> id fallback
+    const arr = list.slice().sort((a, b) => {
+        const dt = (a?.ts || 0) - (b?.ts || 0);
+        if (dt !== 0) return dt;
+        const sa = Number(a?.seq) || 0;
+        const sb = Number(b?.seq) || 0;
+        if (sa > 0 && sb > 0 && sa !== sb) return sa - sb;
+        return String(a?.id || '').localeCompare(String(b?.id || ''));
+    });
+
+    // 2) Causal quote-order repair: a reply quoting message X within the same-second / clock-skew
+    // window (±10s) must NEVER appear above X. Heals both live rapid bot replies and pre-existing
+    // reversed command/reply rows already stored in SQLite.
+    const MAX_QUOTE_SKEW_MS = 10_000;
+    const maxPasses = Math.min(arr.length, 48);
+    for (let pass = 0; pass < maxPasses; pass++) {
+        let moved = false;
+        const pos = new Map();
+        for (let i = 0; i < arr.length; i++) {
+            const id = arr[i]?.id;
+            if (id) pos.set(String(id), i);
+        }
+        for (let i = 0; i < arr.length; i++) {
+            const m = arr[i];
+            const qid = m?.quoted?.id ? String(m.quoted.id) : '';
+            if (!qid || qid === String(m?.id || '')) continue;
+            const pIdx = pos.get(qid);
+            if (pIdx == null || pIdx <= i) continue;
+            const parent = arr[pIdx];
+            if (Math.abs((m.ts || 0) - (parent.ts || 0)) > MAX_QUOTE_SKEW_MS) continue;
+            arr.splice(i, 1);
+            arr.splice(pIdx, 0, m);
+            moved = true;
+            break;
+        }
+        if (!moved) break;
+    }
+    return arr;
+}
+
 module.exports = {
     MEDIA_MAP,
     MEDIA_LABELS,
@@ -1699,6 +1741,7 @@ module.exports = {
     secretEditOf,
     toLongNumber,
     slimMessage,
+    sortMessageDtos,
     isUsernameHandle,
     normalizeUsernameHandle,
 };
