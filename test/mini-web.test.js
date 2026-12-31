@@ -8795,6 +8795,160 @@ test('43. VoIP Relay Transport Fix: Android plain-UDP auto-routing, isolated eve
     assert.match(ans, /a=candidate:3 1 udp 2122262782 157\.240\.22\.53 3480 typ host generation 0 network-cost 5/, 'Includes port 3480 fallback candidate');
 });
 
+test('44. Official WhatsApp Voice Note Parity: real audio-synced tiny waveform (extractWaveform + /api/waveform + SQLite meta), sender PP + mic badge, speed pill & scrubber dot', async () => {
+    const vm = require('vm');
+    const { extractWaveform, slimMessage } = require('../src/webchat/webChatText');
+
+    // 1) extractWaveform normalizes every protobuf/JSON/SQLite waveform representation
+    const sampleBytes = [0, 0, 1, 2, 0, 0, 68, 92, 40, 0, 0];
+    assert.deepEqual(extractWaveform(Buffer.from(sampleBytes)), sampleBytes, 'Buffer waveform');
+    assert.deepEqual(extractWaveform(Uint8Array.from(sampleBytes)), sampleBytes, 'Uint8Array waveform');
+    assert.deepEqual(extractWaveform(sampleBytes), sampleBytes, 'Array waveform');
+    assert.deepEqual(extractWaveform({ type: 'Buffer', data: sampleBytes }), sampleBytes, 'JSON Buffer object waveform');
+    assert.deepEqual(extractWaveform(Buffer.from(sampleBytes).toString('base64')), sampleBytes, 'Base64 string waveform');
+    assert.deepEqual(extractWaveform({ 0: 0, 1: 15, 2: 88 }), [0, 15, 88], 'Numeric byte-map waveform');
+    assert.equal(extractWaveform(null), null);
+    assert.equal(extractWaveform([]), null);
+
+    // 2) slimMessage exposes ptt flag + waveform from protobuf OR SQLite meta fallback
+    const b64Wf = Buffer.from(sampleBytes).toString('base64');
+    const pttDto = slimMessage({
+        key: { id: 'VN1', remoteJid: '2348011112222@s.whatsapp.net', fromMe: false },
+        messageTimestamp: Math.floor(Date.now() / 1000),
+        message: { audioMessage: { mimetype: 'audio/ogg; codecs=opus', ptt: true, seconds: 4, waveform: b64Wf } },
+    }, {});
+    assert.equal(pttDto.media.ptt, true, 'PTT flag exposed on voice notes');
+    assert.deepEqual(pttDto.media.waveform, sampleBytes, 'Base64 protobuf waveform decoded to numeric array');
+
+    const metaFallbackDto = slimMessage({
+        key: { id: 'VN2', remoteJid: '2348011112222@s.whatsapp.net', fromMe: true },
+        messageTimestamp: Math.floor(Date.now() / 1000),
+        message: { audioMessage: { mimetype: 'audio/mpeg', ptt: false, seconds: 11 } },
+    }, { waveform: sampleBytes });
+    assert.equal(metaFallbackDto.media.ptt, false, 'Non-PTT audio distinguishes itself from voice notes');
+    assert.deepEqual(metaFallbackDto.media.waveform, sampleBytes, 'SQLite meta.waveform hydrates audio without protobuf waveform');
+
+    // 3) End-to-end POST /api/voice + GET /api/waveform persists computed waveform into SQLite meta & /api/messages
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-vn-parity-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        maxSessions: 5,
+        socketFactory: mock.factory,
+        silent: true,
+    });
+    try {
+        const base = `http://127.0.0.1:${srv.port}`;
+        const phone = '2348099988844';
+        const peer = '2348012345678@s.whatsapp.net';
+        const pairRes = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'test-password-44' },
+        });
+        assert.equal(pairRes.status, 200);
+        const sock = mock.sockets.get(phone);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
+        const origSend = sock.sendMessage.bind(sock);
+        sock.sendMessage = async (jid, content, opts) => {
+            if (content?.audio) {
+                return {
+                    key: { id: 'VOICE_PARITY_1', remoteJid: jid, fromMe: true },
+                    messageTimestamp: Math.floor(Date.now() / 1000),
+                    // Deliberately omit protobuf waveform here to verify SQLite meta.waveform hydration!
+                    message: {
+                        audioMessage: {
+                            mimetype: content.mimetype || 'audio/ogg; codecs=opus',
+                            ptt: !!content.ptt,
+                            seconds: content.seconds || 1,
+                        },
+                    },
+                };
+            }
+            return origSend(jid, content, opts);
+        };
+        sock.ev.emit('connection.update', { connection: 'open' });
+        const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pairRes.json.pairToken } });
+        const cookie = claim.cookie;
+        await new Promise((r) => setTimeout(r, 60));
+
+        // Build a tiny real 1-second silent + 440Hz beep WAV so ffmpeg extracts a genuine peak!
+        const sr = 16000;
+        const samples = sr;
+        const wav = Buffer.alloc(44 + samples * 2);
+        wav.write('RIFF', 0);
+        wav.writeUInt32LE(36 + samples * 2, 4);
+        wav.write('WAVEfmt ', 8);
+        wav.writeUInt32LE(16, 16);
+        wav.writeUInt16LE(1, 20); // PCM
+        wav.writeUInt16LE(1, 22); // mono
+        wav.writeUInt32LE(sr, 24);
+        wav.writeUInt32LE(sr * 2, 28);
+        wav.writeUInt16LE(2, 32);
+        wav.writeUInt16LE(16, 34);
+        wav.write('data', 36);
+        wav.writeUInt32LE(samples * 2, 40);
+        // Silence for first 80%, loud tone in final 20% (like user's 0:04 voice note!)
+        for (let i = Math.floor(samples * 0.8); i < samples; i++) {
+            const v = Math.round(Math.sin((2 * Math.PI * 440 * i) / sr) * 24000);
+            wav.writeInt16LE(v, 44 + i * 2);
+        }
+
+        // Send via POST /api/voice and confirm response returns real 64-bar waveform
+        const voiceRes = await reqJson(base, '/api/voice', {
+            method: 'POST',
+            cookie,
+            body: { jid: peer, audio: wav.toString('base64') },
+        });
+        assert.equal(voiceRes.status, 200, `POST /api/voice ok: ${JSON.stringify(voiceRes.json)}`);
+        assert.ok(Array.isArray(voiceRes.json.waveform) && voiceRes.json.waveform.length === 64, 'POST /api/voice returns 64-bar real waveform');
+        assert.equal(voiceRes.json.waveform[2], 0, 'Leading silence stays 0 in real waveform');
+        assert.ok(Math.max(...voiceRes.json.waveform.slice(50)) > 40, 'Final tone spike captured in real waveform');
+
+        // GET /api/waveform serves persisted real waveform immediately
+        const wfRes = await reqJson(base, `/api/waveform?jid=${encodeURIComponent(peer)}&id=${encodeURIComponent(voiceRes.json.id)}`, { cookie });
+        assert.equal(wfRes.status, 200);
+        assert.deepEqual(wfRes.json.waveform, voiceRes.json.waveform, 'GET /api/waveform returns exact persisted 64-bar waveform');
+
+        // /api/messages serves the real waveform + ptt=true
+        const msgRes = await reqJson(base, `/api/messages?jid=${encodeURIComponent(peer)}`, { cookie });
+        const sentRow = (msgRes.json.messages || []).find((m) => m.id === voiceRes.json.id);
+        assert.ok(sentRow && sentRow.media, 'Sent voice note appears in /api/messages');
+        assert.equal(sentRow.media.ptt, true);
+        assert.deepEqual(sentRow.media.waveform, voiceRes.json.waveform, '/api/messages carries real 64-bar waveform');
+
+        // 4) Frontend tiny-wave perceptual sizing, PP + mic badge, speed pill & live mic recorder peaks
+        const msgJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'webchat', 'public', 'js', 'messages.js'), 'utf8');
+        const compCss = fs.readFileSync(path.join(__dirname, '..', 'src', 'webchat', 'public', 'css', 'components.css'), 'utf8');
+        const composerJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'webchat', 'public', 'js', 'composer.js'), 'utf8');
+
+        assert.doesNotMatch(msgJs, /20 \+ \(\(i \* 37 \+ 13\) % 70\)/, 'Fake sawtooth waveform generator completely removed');
+        assert.match(msgJs, /voice-avatar-slot/, 'Voice note renders sender avatar slot');
+        assert.match(msgJs, /voice-mic-badge/, 'Voice note renders WhatsApp mic badge overlay on PP');
+        assert.match(msgJs, /voice-speed-btn/, 'Voice note renders 1x/1.5x/2x playback speed pill');
+        assert.match(msgJs, /voice-thumb/, 'Voice note renders circular scrubber dot');
+        assert.match(msgJs, /\/api\/waveform\?jid=/, 'Voice note falls back to /api/waveform when browser cannot decode OGG');
+        assert.match(compCss, /background:\s*var\(--bg-bubble-me\)/, 'Outgoing mic halo blends cleanly with --bg-bubble-me');
+        assert.match(compCss, /background:\s*var\(--bg-bubble-them\)/, 'Incoming mic halo blends cleanly with --bg-bubble-them');
+        assert.match(composerJs, /resamplePeaksToWaveform/, 'Composer samples live mic peaks for instant optimistic waveform');
+
+        const fnMatch = msgJs.match(/function computeVoiceBarHeightsPx[\s\S]*?\n\}/);
+        assert.ok(fnMatch, 'Found computeVoiceBarHeightsPx');
+        const sb = { VOICE_BAR_COUNT: 42 };
+        vm.runInNewContext(`${fnMatch[0]}; this.computeVoiceBarHeightsPx = computeVoiceBarHeightsPx;`, sb);
+        const barHeights = sb.computeVoiceBarHeightsPx(voiceRes.json.waveform, 42);
+        assert.equal(barHeights.length, 42);
+        assert.equal(barHeights[0], 2.5, 'Silent beginning renders as tiny 2.5px WhatsApp dot');
+        assert.equal(barHeights[15], 2.5, 'Silent middle renders as tiny 2.5px WhatsApp dot');
+        assert.ok(Math.max(...barHeights.slice(33)) >= 20, 'Real audio spike rises tall and crisp at end');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+
 
 
 

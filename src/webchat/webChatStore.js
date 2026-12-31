@@ -1376,6 +1376,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             starred: !!extra.starred,
             statusLiked: !!extra.statusLiked,
             statusReaction: typeof extra.statusReaction === 'string' ? extra.statusReaction : '',
+            waveform: Array.isArray(extra.waveform) ? extra.waveform : null,
         };
     }
 
@@ -1416,6 +1417,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 channelPollHashes: null, channelPollCounts: null, myChannelPollVote: null,
                 channelReactions: null, myChannelReaction: '',
                 starred: false, statusLiked: false, statusReaction: '',
+                waveform: null,
             };
             let status = existing.status;
             if (typeof patch.status === 'number') {
@@ -1452,6 +1454,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 starred: !!pick('starred'),
                 statusLiked: !!pick('statusLiked'),
                 statusReaction: String(pick('statusReaction') || ''),
+                waveform: Array.isArray(pick('waveform')) ? pick('waveform') : null,
             };
             upsertMetaStmt.run(
                 chatJid,

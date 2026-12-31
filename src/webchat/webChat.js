@@ -53,7 +53,7 @@ const pollCrypto = require('./webChatPoll');
 const { createVoipBridge } = require('./voipBridge');
 const { createWebPushManager } = require('./webPush');
 const {
-    unwrapMessage, extractMedia, slimMessage, msgTs, STATUS, normalizeStatus,
+    unwrapMessage, extractMedia, extractWaveform, slimMessage, msgTs, STATUS, normalizeStatus,
     extractMessageStatus, cleanDisplayName, isUsernameHandle, normalizeUsernameHandle,
     applyReaction, quotedFromContext,
     quotedDescriptor, editedTextFromProtocol, digits, msgSenderOf, protoTypeOf, secretEditOf,
@@ -726,6 +726,26 @@ function waveformFromPcm(pcm, bars = 64) {
         out[b] = Math.min(99, Math.round((peak / 32768) * 99));
     }
     return out;
+}
+
+// Decode any WhatsApp audio buffer (OGG/Opus, M4A, MP3, WebM, ...) via ffmpeg into
+// 16 kHz mono PCM and extract WhatsApp's exact 64-bar amplitude waveform (0..99).
+async function extractWaveformFromAudioBuf(buf) {
+    if (!Buffer.isBuffer(buf) || !buf.length) return null;
+    const tmpPath = path.join(os.tmpdir(), `june-wf-${process.pid}-${crypto.randomBytes(6).toString('hex')}.in`);
+    await fs.promises.writeFile(tmpPath, buf);
+    try {
+        const pcm = await runFfmpeg([
+            '-hide_banner', '-loglevel', 'error',
+            '-i', tmpPath,
+            '-vn', '-ac', '1', '-ar', '16000',
+            '-f', 's16le', 'pipe:1',
+        ]);
+        if (!pcm || !pcm.length) return null;
+        return Array.from(waveformFromPcm(pcm, 64));
+    } finally {
+        fs.promises.unlink(tmpPath).catch(() => {});
+    }
 }
 
 // Voice note = PTT audio with duration + 64-bar waveform.
@@ -1580,6 +1600,9 @@ function attachChatUI(app, deps) {
             system: !!(prev.system || next.system),
             forwarded: !!(prev.forwarded || next.forwarded),
             channel: prev.channel || next.channel || null,
+            waveform: (Array.isArray(prev.waveform) && prev.waveform.length)
+                ? prev.waveform
+                : ((Array.isArray(next.waveform) && next.waveform.length) ? next.waveform : undefined),
             mentions: (Array.isArray(prev.mentions) && prev.mentions.length) ? prev.mentions : (next.mentions || []),
             memberLabel: prev.memberLabel || next.memberLabel || null,
             statusMention: prev.statusMention || next.statusMention || null,
@@ -10220,6 +10243,65 @@ function attachChatUI(app, deps) {
         }
     });
 
+    // Real 64-bar audio waveform endpoint for voice notes whose WhatsApp protobuf
+    // omitted audioMessage.waveform (or on browsers like iOS Safari without native
+    // OGG/Opus Web Audio decodeAudioData). Persists the computed waveform in SQLite
+    // msg meta so every subsequent load serves it in 0ms directly inside /api/messages.
+    const waveformInFlight = new Map();
+    app.get('/api/waveform', requireAuth, async (req, res) => {
+        const jid = String(req.query.jid || '');
+        const msgId = String(req.query.id || '');
+        if (!JID_RE.test(jid) && jid !== 'status@broadcast' && jid !== 'channel_status@broadcast') {
+            return res.status(400).json({ ok: false, error: 'invalid jid' });
+        }
+        if (!MSG_ID_RE.test(msgId)) return res.status(400).json({ ok: false, error: 'invalid id' });
+        const canon = canonicalChat(jid);
+        const key = `${canon}|${msgId}`;
+        try {
+            // 1) Fast path: check SQLite msg meta first (0ms)
+            for (const rj of getJidMap().related(jid)) {
+                const metas = chatStore.getMsgMetas(rj, [msgId]);
+                const saved = extractWaveform(metas.get(msgId)?.waveform);
+                if (saved && saved.length) {
+                    res.setHeader('Cache-Control', 'private, max-age=86400');
+                    return res.json({ ok: true, waveform: saved });
+                }
+            }
+            // 2) Fast path: check stored raw protobuf audioMessage.waveform (0ms)
+            for (const rj of getJidMap().related(jid)) {
+                const raw = chatStore.getRaw(rj, msgId);
+                const inner = raw?.message ? unwrapMessage(raw.message) : null;
+                const wf = extractWaveform(inner?.audioMessage?.waveform);
+                if (wf && wf.length) {
+                    res.setHeader('Cache-Control', 'private, max-age=86400');
+                    return res.json({ ok: true, waveform: wf });
+                }
+            }
+            // 3) Compute from the real audio bytes via ffmpeg (deduped in-flight)
+            let task = waveformInFlight.get(key);
+            if (!task) {
+                task = (async () => {
+                    const media = await resolveMedia(jid, msgId);
+                    if (media.error || !media.buf) return null;
+                    const wf = await extractWaveformFromAudioBuf(media.buf);
+                    if (wf && wf.length) {
+                        try { chatStore.setMsgMeta(canon, msgId, { waveform: wf }); } catch (_) {}
+                    }
+                    return wf;
+                })().finally(() => waveformInFlight.delete(key));
+                waveformInFlight.set(key, task);
+            }
+            const waveform = await task;
+            if (!waveform || !waveform.length) {
+                return res.status(404).json({ ok: false, error: 'waveform unavailable' });
+            }
+            res.setHeader('Cache-Control', 'private, max-age=86400');
+            res.json({ ok: true, waveform });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message });
+        }
+    });
+
     app.get('/api/avatar', requireAuth, async (req, res) => {
         const jid = String(req.query.jid || '');
         if (!JID_RE.test(jid)) return res.status(400).json({ ok: false, error: 'invalid jid' });
@@ -10607,8 +10689,12 @@ function attachChatUI(app, deps) {
             }
             const seconds = Math.max(1, Math.round(conv.pcm.length / 2 / 16000));
             const waveform = waveformFromPcm(conv.pcm);
+            const waveformArr = Array.from(waveform);
             const sent = await sendVoice(sock, jid, conv.opus, { seconds, waveform, quoted });
             afterOutgoing(jid, sent);
+            if (sent?.key?.id) {
+                try { chatStore.setMsgMeta(canonicalChat(jid), String(sent.key.id), { waveform: waveformArr }); } catch (_) {}
+            }
             if (sent?.key?.id && Buffer.isBuffer(conv.opus) && conv.opus.length) {
                 cacheMedia(`${canonicalChat(jid)}|${sent.key.id}`, {
                     buf: conv.opus,
@@ -10619,7 +10705,7 @@ function attachChatUI(app, deps) {
                     ts: Date.now(),
                 });
             }
-            res.json({ ok: true, id: sent?.key?.id || null, seconds });
+            res.json({ ok: true, id: sent?.key?.id || null, seconds, waveform: waveformArr });
         } catch (e) {
             res.status(500).json({ ok: false, error: e.message });
         }

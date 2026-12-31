@@ -1088,6 +1088,21 @@ function bindVoiceRecorder() {
   $('rec-send')?.addEventListener('click', () => stopRecording(true));
 }
 
+function resamplePeaksToWaveform(peaks, bars = 64) {
+  if (!Array.isArray(peaks) || !peaks.length) return null;
+  const out = new Array(bars).fill(0);
+  for (let b = 0; b < bars; b++) {
+    const start = Math.floor((b / bars) * peaks.length);
+    const end = Math.max(start + 1, Math.floor(((b + 1) / bars) * peaks.length));
+    let maxV = 0;
+    for (let i = start; i < end && i < peaks.length; i++) {
+      if (peaks[i] > maxV) maxV = peaks[i];
+    }
+    out[b] = Math.min(99, Math.max(0, Math.round(maxV * 99)));
+  }
+  return out;
+}
+
 async function startRecording() {
   if (state.rec) return;
   if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
@@ -1106,7 +1121,36 @@ async function startRecording() {
   state.recChunks = [];
   recorder.ondataavailable = (ev) => { if (ev.data?.size) state.recChunks.push(ev.data); };
   recorder.start(250);
-  state.rec = { recorder, stream, mime: recorder.mimeType || mime || 'audio/webm' };
+
+  // Sample real-time mic amplitude so optimistic voice notes immediately display
+  // their real audio-synced WhatsApp waveform before the server responds.
+  const recPeaks = [];
+  let meterCtx = null;
+  let meterTimer = null;
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) {
+      meterCtx = new AC();
+      const src = meterCtx.createMediaStreamSource(stream);
+      const analyser = meterCtx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(analyser);
+      const buf = new Uint8Array(analyser.fftSize);
+      meterTimer = setInterval(() => {
+        try {
+          analyser.getByteTimeDomainData(buf);
+          let peak = 0;
+          for (let i = 0; i < buf.length; i++) {
+            const v = Math.abs(buf[i] - 128) / 128;
+            if (v > peak) peak = v;
+          }
+          recPeaks.push(peak);
+        } catch (_) {}
+      }, 60);
+    }
+  } catch (_) {}
+
+  state.rec = { recorder, stream, mime: recorder.mimeType || mime || 'audio/webm', recPeaks, meterCtx, meterTimer };
   state.recStart = Date.now();
   $('send-form').hidden = true;
   $('rec-bar').hidden = false;
@@ -1122,11 +1166,13 @@ export function cancelRecording() {
 
 function stopRecording(send) {
   if (!state.rec) return;
-  const { recorder, stream, mime } = state.rec;
+  const { recorder, stream, mime, recPeaks, meterCtx, meterTimer } = state.rec;
   const targetJid = state.currentJid;
   const durationSec = Math.max(1, Math.round((Date.now() - (state.recStart || Date.now())) / 1000));
   state.rec = null;
   clearInterval(state.recTimer);
+  if (meterTimer) clearInterval(meterTimer);
+  if (meterCtx) { try { meterCtx.close(); } catch (_) {} }
   $('rec-bar').hidden = true;
   updateComposerState();
 
@@ -1136,11 +1182,12 @@ function stopRecording(send) {
     const blob = new Blob(state.recChunks, { type: mime });
     state.recChunks = [];
     const localUrl = URL.createObjectURL(blob);
+    const liveWaveform = resamplePeaksToWaveform(recPeaks, 64);
     const replyBody = {};
     attachReplyFields(replyBody);
     const pend = makePendingRow(targetJid, {
       text: '',
-      media: { kind: 'audio', ptt: true, seconds: durationSec, localUrl },
+      media: { kind: 'audio', ptt: true, seconds: durationSec, localUrl, waveform: liveWaveform },
     });
     setReply(null);
     state.pending.push(pend);
@@ -1151,6 +1198,9 @@ function stopRecording(send) {
       const res = await postJson('/api/voice', body);
       pend.serverId = res?.id || null;
       pend.inFlight = false;
+      if (Array.isArray(res?.waveform) && res.waveform.length) {
+        pend.media.waveform = res.waveform;
+      }
       if (res?.id && localUrl) registerSentLocalMedia(res.id, localUrl);
       callbacks.onAfterSend();
     } catch (err) {

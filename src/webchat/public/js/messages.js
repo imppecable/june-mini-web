@@ -1372,7 +1372,11 @@ function patchMessageRowMeta(row, m, cont) {
     if (oldRx) oldRx.remove();
     if (m.reactions && m.reactions.length && !m.deleted) {
       const metaEl = bubble.querySelector('.msg-meta');
-      bubble.insertBefore(renderReactions(m), metaEl || null);
+      if (metaEl && metaEl.parentElement === bubble) {
+        bubble.insertBefore(renderReactions(m), metaEl);
+      } else {
+        bubble.appendChild(renderReactions(m));
+      }
     }
   }
 
@@ -1387,11 +1391,21 @@ function patchMessageRowMeta(row, m, cont) {
         oldTxt.replaceWith(nextTxt);
       } else {
         const metaEl = bubble.querySelector('.msg-meta');
-        bubble.insertBefore(nextTxt, metaEl || null);
+        if (metaEl && metaEl.parentElement === bubble) {
+          bubble.insertBefore(nextTxt, metaEl);
+        } else {
+          bubble.appendChild(nextTxt);
+        }
       }
     } else if (oldTxt) {
       oldTxt.remove();
     }
+  }
+
+  // Update outgoing voice-note played state (mic badge turns blue on read)
+  const vp = bubble.querySelector('.voice-player');
+  if (vp && m.fromMe && (m.status >= 4)) {
+    vp.classList.add('is-played');
   }
 
   // Update ticks, view count & edited tag
@@ -1567,6 +1581,7 @@ function buildMessageRow(m, cont) {
   } else if (m.viewOnce && !m.deleted) {
     bubble.appendChild(renderViewOnce(m));
   } else if (m.media && m.media.kind === 'audio' && !m.deleted) {
+    bubble.classList.add('voice-bubble');
     bubble.appendChild(renderVoicePlayer(m));
   } else if (isPtv) {
     bubble.appendChild(renderVideoNote(m));
@@ -1599,7 +1614,8 @@ function buildMessageRow(m, cont) {
     bubble.appendChild(renderBodyText(m.deleted ? 'This message was deleted' : (m.text || ''), m.deleted ? null : m.mentionMap));
   }
 
-  if (!(m.callLog && !m.deleted)) {
+  const embedsOwnMeta = (m.callLog && !m.deleted) || (m.media && m.media.kind === 'audio' && !m.deleted);
+  if (!embedsOwnMeta) {
     bubble.appendChild(renderMeta(m));
   }
 
@@ -2662,84 +2678,506 @@ function renderGroupInviteCard(m) {
   return card;
 }
 
+/* ── Official WhatsApp Web Voice Note Player ─────────────────────────────── */
+const VOICE_WF_CACHE_KEY = 'june_vn_wf_v1';
+const VOICE_PLAYED_KEY = 'june_vn_played_v1';
+const VOICE_SPEEDS = [1, 1.5, 2];
+const VOICE_BAR_COUNT = 42;
+let voicePlaybackSpeed = 1;
+let voiceDecodeCtx = null;
+
+const voiceWaveformCache = (() => {
+  const map = new Map();
+  try {
+    const raw = JSON.parse(localStorage.getItem(VOICE_WF_CACHE_KEY) || '[]');
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (Array.isArray(item) && typeof item[0] === 'string' && Array.isArray(item[1]) && item[1].length) {
+          map.set(item[0], item[1]);
+        }
+      }
+    }
+  } catch (_) {}
+  return map;
+})();
+
+const voicePlayedSet = (() => {
+  const s = new Set();
+  try {
+    const raw = JSON.parse(localStorage.getItem(VOICE_PLAYED_KEY) || '[]');
+    if (Array.isArray(raw)) {
+      for (const id of raw) if (typeof id === 'string') s.add(id);
+    }
+  } catch (_) {}
+  return s;
+})();
+
+function saveVoiceWaveformCache(id, wf) {
+  if (!id || !Array.isArray(wf) || !wf.length) return;
+  const k = String(id);
+  if (voiceWaveformCache.has(k)) voiceWaveformCache.delete(k);
+  voiceWaveformCache.set(k, wf);
+  while (voiceWaveformCache.size > 300) {
+    const oldest = voiceWaveformCache.keys().next().value;
+    voiceWaveformCache.delete(oldest);
+  }
+  try {
+    localStorage.setItem(VOICE_WF_CACHE_KEY, JSON.stringify([...voiceWaveformCache.entries()]));
+  } catch (_) {}
+}
+
+function markVoicePlayed(id) {
+  if (!id) return;
+  const k = String(id);
+  if (voicePlayedSet.has(k)) return;
+  voicePlayedSet.add(k);
+  while (voicePlayedSet.size > 500) {
+    const oldest = voicePlayedSet.values().next().value;
+    voicePlayedSet.delete(oldest);
+  }
+  try {
+    localStorage.setItem(VOICE_PLAYED_KEY, JSON.stringify([...voicePlayedSet]));
+  } catch (_) {}
+}
+
+function normalizeWaveformArray(raw) {
+  if (!Array.isArray(raw) || !raw.length) return null;
+  const nums = [];
+  for (let i = 0; i < raw.length; i++) {
+    const v = Number(raw[i]);
+    if (!Number.isFinite(v)) return null;
+    nums.push(Math.max(0, Math.min(255, Math.round(v))));
+  }
+  return nums.length ? nums : null;
+}
+
+// Compute official WhatsApp Web delicate bar heights (px inside 28px wave track):
+// silence stays tiny 2.5px dots; real speech spikes rise crisply using bucket-max downsampling.
+function computeVoiceBarHeightsPx(rawBars, barCount = VOICE_BAR_COUNT) {
+  const heights = new Array(barCount).fill(2.5);
+  if (!rawBars || !rawBars.length) return heights;
+  const buckets = new Array(barCount).fill(0);
+  let peak = 0;
+  for (let i = 0; i < barCount; i++) {
+    const start = Math.floor((i / barCount) * rawBars.length);
+    const end = Math.max(start + 1, Math.floor(((i + 1) / barCount) * rawBars.length));
+    let maxV = 0;
+    for (let j = start; j < end && j < rawBars.length; j++) {
+      const v = rawBars[j] || 0;
+      if (v > maxV) maxV = v;
+    }
+    buckets[i] = maxV;
+    if (maxV > peak) peak = maxV;
+  }
+  if (peak <= 0) return heights;
+  // WhatsApp perceptual floor: very quiet noise stays tiny dots rather than blowing up to full height
+  const scale = Math.max(peak, 35);
+  for (let i = 0; i < barCount; i++) {
+    const v = buckets[i];
+    if (v <= 2) {
+      heights[i] = 2.5;
+    } else {
+      const norm = Math.min(1, v / scale);
+      const shaped = Math.pow(norm, 0.85);
+      heights[i] = Math.max(3, Math.round((3 + shaped * 22) * 10) / 10);
+    }
+  }
+  return heights;
+}
+
+// Concurrency-limited real audio waveform hydrator (zero fake bars for voice notes
+// whose protobuf omitted audioMessage.waveform).
+const waveformQueue = [];
+const waveformActiveIds = new Set();
+const waveformCallbacks = new Map(); // id -> Set<(wf) => void>
+let waveformRunning = 0;
+const WAVEFORM_CONCURRENCY = 2;
+
+let waveformObserver = null;
+const observedWaveformJobs = new WeakMap(); // el -> job
+
+function ensureWaveformObserver() {
+  if (waveformObserver || typeof IntersectionObserver !== 'function') return waveformObserver;
+  waveformObserver = new IntersectionObserver((entries) => {
+    for (const ent of entries) {
+      if (!ent.isIntersecting) continue;
+      const job = observedWaveformJobs.get(ent.target);
+      waveformObserver.unobserve(ent.target);
+      observedWaveformJobs.delete(ent.target);
+      if (job) enqueueWaveformJob(job, false);
+    }
+  }, { rootMargin: '240px 0px' });
+  return waveformObserver;
+}
+
+async function decodeRealAudioWaveform(m) {
+  const url = mediaUrl(m);
+  if (!url) return null;
+  // 1) Try native Web Audio API decodeAudioData (fast ~15ms on Chrome/Android/Desktop)
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) {
+      const res = await fetch(url, { credentials: 'same-origin' });
+      if (res.ok) {
+        const arrBuf = await res.arrayBuffer();
+        if (arrBuf && arrBuf.byteLength > 0) {
+          if (!voiceDecodeCtx || voiceDecodeCtx.state === 'closed') voiceDecodeCtx = new AC();
+          const decoded = await voiceDecodeCtx.decodeAudioData(arrBuf.slice(0));
+          const ch = decoded.getChannelData(0);
+          if (ch && ch.length) {
+            const bars = 64;
+            const out = new Array(bars).fill(0);
+            const per = Math.max(1, Math.floor(ch.length / bars));
+            for (let b = 0; b < bars; b++) {
+              const start = b * per;
+              const end = Math.min(ch.length, start + per);
+              let peak = 0;
+              for (let i = start; i < end; i++) {
+                const v = Math.abs(ch[i]);
+                if (v > peak) peak = v;
+              }
+              out[b] = Math.min(99, Math.round(peak * 99));
+            }
+            return out;
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  // 2) Server ffmpeg fallback (e.g. iOS Safari which lacks native OGG/Opus Web Audio decoding)
+  if (m.id && !m.pending && state.currentJid) {
+    try {
+      const data = await api(`/api/waveform?jid=${encodeURIComponent(state.currentJid)}&id=${encodeURIComponent(m.id)}`);
+      const wf = normalizeWaveformArray(data?.waveform);
+      if (wf && wf.length) return wf;
+    } catch (_) {}
+  }
+  return null;
+}
+
+function drainWaveformQueue() {
+  while (waveformRunning < WAVEFORM_CONCURRENCY && waveformQueue.length) {
+    const job = waveformQueue.shift();
+    if (!job || !job.id) continue;
+    waveformRunning++;
+    decodeRealAudioWaveform(job.msg)
+      .then((wf) => {
+        if (wf && wf.length) {
+          saveVoiceWaveformCache(job.id, wf);
+          if (job.msg?.media) job.msg.media.waveform = wf;
+          const cbs = waveformCallbacks.get(job.id);
+          if (cbs) {
+            for (const fn of cbs) {
+              try { fn(wf); } catch (_) {}
+            }
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        waveformRunning = Math.max(0, waveformRunning - 1);
+        waveformActiveIds.delete(job.id);
+        waveformCallbacks.delete(job.id);
+        drainWaveformQueue();
+      });
+  }
+}
+
+function enqueueWaveformJob(job, highPriority = false) {
+  if (!job || !job.id) return;
+  const cached = voiceWaveformCache.get(job.id);
+  if (cached) {
+    const cbs = waveformCallbacks.get(job.id);
+    if (cbs) {
+      for (const fn of cbs) { try { fn(cached); } catch (_) {} }
+      waveformCallbacks.delete(job.id);
+    }
+    return;
+  }
+  if (waveformActiveIds.has(job.id)) {
+    if (highPriority) {
+      const idx = waveformQueue.findIndex((x) => x.id === job.id);
+      if (idx > 0) {
+        const [item] = waveformQueue.splice(idx, 1);
+        waveformQueue.unshift(item);
+      }
+    }
+    return;
+  }
+  waveformActiveIds.add(job.id);
+  if (highPriority) waveformQueue.unshift(job);
+  else waveformQueue.push(job);
+  drainWaveformQueue();
+}
+
+function scheduleVoiceWaveformHydration(m, targetEl, onWaveform) {
+  const id = String(m.id || m.clientId || '');
+  if (!id) return null;
+  if (!waveformCallbacks.has(id)) waveformCallbacks.set(id, new Set());
+  waveformCallbacks.get(id).add(onWaveform);
+  const job = { id, msg: m };
+  const obs = ensureWaveformObserver();
+  if (obs && targetEl) {
+    observedWaveformJobs.set(targetEl, job);
+    obs.observe(targetEl);
+  } else {
+    enqueueWaveformJob(job, false);
+  }
+  return () => enqueueWaveformJob(job, true);
+}
+
+function formatVoiceSpeedLabel(rate) {
+  return rate === 1 ? '1×' : (rate === 1.5 ? '1.5×' : '2×');
+}
+
 function renderVoicePlayer(m) {
-  const player = el('div', 'voice-player');
+  const isPtt = m.media?.ptt !== false;
+  const msgKey = String(m.id || m.clientId || '');
+  const initiallyPlayed = m.fromMe
+    ? Boolean(m.status >= 4)
+    : Boolean(m.status >= 4 || (msgKey && voicePlayedSet.has(msgKey)));
+
+  const player = el('div',
+    'voice-player' +
+    (m.fromMe ? ' is-me' : ' is-them') +
+    (isPtt ? ' is-ptt' : ' is-audio') +
+    (initiallyPlayed ? ' is-played' : '')
+  );
+
   const audio = document.createElement('audio');
   audio.preload = 'none';
   audio.src = mediaUrl(m);
+  audio.playbackRate = voicePlaybackSpeed;
 
+  // 1) Avatar + tiny WhatsApp Mic badge (or orange Headphone badge for non-PTT audio)
+  //    + seamless 1x / 1.5x / 2x playback speed pill when playing!
+  const avatarSlot = el('div', 'voice-avatar-slot');
+  if (isPtt) {
+    let avJid = '';
+    let avName = '';
+    if (m.fromMe) {
+      avJid = state.meJid || (state.myNumber ? `${state.myNumber}@s.whatsapp.net` : '');
+      avName = state.meName || (state.myNumber ? `+${state.myNumber}` : 'You');
+    } else if (state.currentIsChannel) {
+      avJid = state.currentJid || '';
+      avName = state.currentChat?.name || 'Channel';
+    } else {
+      avJid = m.avatarJid || m.sender || state.currentJid || '';
+      avName = m.pushName || (state.currentIsGroup ? '' : (state.currentChat?.name || '')) || avJid.split('@')[0] || 'User';
+    }
+    const av = createAvatar(avJid, avName, 'vn-av');
+    const micBadge = el('span', 'voice-mic-badge');
+    micBadge.setAttribute('aria-hidden', 'true');
+    micBadge.innerHTML = iconHtml('mediaVoice');
+    avatarSlot.append(av, micBadge);
+  } else {
+    const audioBadge = el('div', 'voice-audio-badge');
+    audioBadge.innerHTML = iconHtml('mediaAudio');
+    avatarSlot.appendChild(audioBadge);
+  }
+
+  const speedBtn = el('button', 'voice-speed-btn', formatVoiceSpeedLabel(voicePlaybackSpeed));
+  speedBtn.type = 'button';
+  speedBtn.setAttribute('aria-label', 'Change playback speed');
+  speedBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const curIdx = VOICE_SPEEDS.indexOf(voicePlaybackSpeed);
+    voicePlaybackSpeed = VOICE_SPEEDS[(curIdx + 1) % VOICE_SPEEDS.length];
+    audio.playbackRate = voicePlaybackSpeed;
+    speedBtn.textContent = formatVoiceSpeedLabel(voicePlaybackSpeed);
+  });
+  avatarSlot.appendChild(speedBtn);
+
+  // 2) Crisp WhatsApp triangle Play / Pause button
   const playBtn = el('button', 'voice-play-btn');
   playBtn.type = 'button';
   playBtn.setAttribute('aria-label', 'Play voice message');
   playBtn.innerHTML = iconHtml('play');
 
+  // 3) Waveform + Scrubber Dot + Integrated single-row Footer (duration left, timestamp+ticks right)
   const track = el('div', 'voice-track');
-  const wave = el('div', 'wave');
-  const rawBars = Array.isArray(m.media.waveform) && m.media.waveform.length ? m.media.waveform : null;
-  // WhatsApp ships raw 0-255 waveform bytes; scale them to the full bar height
-  // so quiet voice notes don't collapse into a flat dotted line.
-  const rawPeak = rawBars ? Math.max(...rawBars) : 0;
-  const barCount = 30;
+  const waveWrap = el('div', 'voice-wave-wrap');
+  const wave = el('div', 'voice-wave');
+  const thumb = el('span', 'voice-thumb');
+  thumb.style.left = '0%';
+
   const bars = [];
-  for (let i = 0; i < barCount; i++) {
+  for (let i = 0; i < VOICE_BAR_COUNT; i++) {
     const b = el('span');
-    let h = 30;
-    if (rawBars && rawPeak > 0) {
-      const val = rawBars[Math.floor((i / barCount) * rawBars.length)] || 0;
-      h = Math.max(12, Math.round((val / rawPeak) * 100));
-    } else {
-      h = 20 + ((i * 37 + 13) % 70);
-    }
-    b.style.height = h + '%';
+    b.style.height = '2.5px';
     wave.appendChild(b);
     bars.push(b);
   }
+  waveWrap.append(wave, thumb);
 
-  const metaRow = el('div', 'voice-meta');
-  const durEl = el('span', '', fmtDuration(m.media.seconds || 0));
-  metaRow.appendChild(durEl);
-  track.append(wave, metaRow);
-  player.append(playBtn, track);
+  const applyWaveform = (wfRaw) => {
+    const heights = computeVoiceBarHeightsPx(wfRaw, VOICE_BAR_COUNT);
+    for (let i = 0; i < bars.length; i++) {
+      bars[i].style.height = heights[i] + 'px';
+    }
+  };
+
+  const initialWf = normalizeWaveformArray(m.media?.waveform)
+    || (msgKey ? voiceWaveformCache.get(msgKey) : null);
+  let boostWaveformHydration = null;
+  if (initialWf && initialWf.some((v) => v > 0)) {
+    applyWaveform(initialWf);
+  } else {
+    boostWaveformHydration = scheduleVoiceWaveformHydration(m, waveWrap, applyWaveform);
+  }
+
+  const footer = el('div', 'voice-footer');
+  const durEl = el('span', 'voice-dur', fmtDuration(m.media.seconds || 0));
+  footer.append(durEl, renderMeta(m));
+  track.append(waveWrap, footer);
+
+  // Official WhatsApp Web placement:
+  //   Outgoing (fromMe): [ Avatar + mic ] [ ▶ ] [ Waveform + footer ]
+  //   Incoming (!fromMe): [ ▶ ] [ Waveform + footer ] [ Avatar + mic ]
+  if (m.fromMe) {
+    player.append(avatarSlot, playBtn, track);
+  } else {
+    player.append(playBtn, track, avatarSlot);
+  }
+
+  let rafId = null;
+  let dragging = false;
+
+  const getTotalDur = () => (Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (m.media.seconds || 0));
+
+  const paintRatio = (ratio, displaySec) => {
+    const r = Math.max(0, Math.min(1, ratio));
+    thumb.style.left = (r * 100).toFixed(2) + '%';
+    const lit = Math.round(r * bars.length);
+    for (let i = 0; i < bars.length; i++) {
+      bars[i].classList.toggle('played', i < lit);
+    }
+    if (displaySec != null) {
+      durEl.textContent = fmtDuration(displaySec);
+    }
+  };
 
   const updateProgress = () => {
-    const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (m.media.seconds || 0);
+    if (dragging) return;
+    const dur = getTotalDur();
     const ratio = dur > 0 ? Math.min(1, audio.currentTime / dur) : 0;
-    const lit = Math.round(ratio * bars.length);
-    bars.forEach((b, idx) => b.classList.toggle('played', idx < lit));
-    durEl.textContent = audio.paused && audio.currentTime === 0 ? fmtDuration(dur) : fmtDuration(audio.currentTime);
+    const showTotal = audio.paused && audio.currentTime === 0;
+    paintRatio(ratio, showTotal ? dur : audio.currentTime);
+  };
+
+  const stopRaf = () => {
+    if (rafId != null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  };
+
+  const startRaf = () => {
+    stopRaf();
+    const step = () => {
+      if (audio.paused || audio.ended) {
+        rafId = null;
+        return;
+      }
+      updateProgress();
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
   };
 
   playBtn.addEventListener('click', (ev) => {
     ev.stopPropagation();
+    if (boostWaveformHydration) boostWaveformHydration();
     if (audio.paused) {
       if (activeAudio && activeAudio !== audio) activeAudio.pause();
       if (activeVideoNote && !activeVideoNote.paused) { try { activeVideoNote.pause(); } catch (_) {} }
       activeAudio = audio;
+      audio.playbackRate = voicePlaybackSpeed;
+      speedBtn.textContent = formatVoiceSpeedLabel(voicePlaybackSpeed);
+      if (!m.fromMe && msgKey) {
+        markVoicePlayed(msgKey);
+        player.classList.add('is-played');
+      }
       audio.play().catch(() => toast('Unable to play audio'));
     } else {
       audio.pause();
     }
   });
 
-  audio.addEventListener('play', () => { playBtn.innerHTML = iconHtml('pause'); });
-  audio.addEventListener('pause', () => { playBtn.innerHTML = iconHtml('play'); updateProgress(); });
-  audio.addEventListener('ended', () => { audio.currentTime = 0; playBtn.innerHTML = iconHtml('play'); updateProgress(); });
+  audio.addEventListener('play', () => {
+    playBtn.innerHTML = iconHtml('pause');
+    playBtn.setAttribute('aria-label', 'Pause voice message');
+    player.classList.add('is-playing');
+    audio.playbackRate = voicePlaybackSpeed;
+    speedBtn.textContent = formatVoiceSpeedLabel(voicePlaybackSpeed);
+    startRaf();
+  });
+  audio.addEventListener('pause', () => {
+    stopRaf();
+    playBtn.innerHTML = iconHtml('play');
+    playBtn.setAttribute('aria-label', 'Play voice message');
+    if (audio.currentTime <= 0.05) player.classList.remove('is-playing');
+    updateProgress();
+  });
+  audio.addEventListener('ended', () => {
+    stopRaf();
+    audio.currentTime = 0;
+    playBtn.innerHTML = iconHtml('play');
+    playBtn.setAttribute('aria-label', 'Play voice message');
+    player.classList.remove('is-playing');
+    updateProgress();
+  });
   audio.addEventListener('timeupdate', updateProgress);
   audio.addEventListener('loadedmetadata', updateProgress);
 
-  wave.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    const rect = wave.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-    const seek = () => {
+  // Smooth click + pointer-drag scrubbing across desktop mouse & mobile touch
+  const ratioFromClientX = (clientX) => {
+    const rect = waveWrap.getBoundingClientRect();
+    if (!rect.width) return 0;
+    return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  };
+
+  const commitSeek = (ratio) => {
+    const apply = () => {
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
         audio.currentTime = ratio * audio.duration;
         updateProgress();
       }
     };
-    if (audio.readyState >= 1) seek();
-    else { audio.addEventListener('loadedmetadata', seek, { once: true }); audio.load(); }
+    if (audio.readyState >= 1) apply();
+    else {
+      audio.addEventListener('loadedmetadata', apply, { once: true });
+      audio.load();
+    }
+  };
+
+  waveWrap.addEventListener('pointerdown', (ev) => {
+    if (ev.button != null && ev.button !== 0) return;
+    ev.stopPropagation();
+    dragging = true;
+    waveWrap.classList.add('is-scrubbing');
+    try { waveWrap.setPointerCapture(ev.pointerId); } catch (_) {}
+    const r = ratioFromClientX(ev.clientX);
+    paintRatio(r, r * getTotalDur());
   });
+  waveWrap.addEventListener('pointermove', (ev) => {
+    if (!dragging) return;
+    ev.stopPropagation();
+    const r = ratioFromClientX(ev.clientX);
+    paintRatio(r, r * getTotalDur());
+  });
+  const endScrub = (ev) => {
+    if (!dragging) return;
+    ev.stopPropagation();
+    dragging = false;
+    waveWrap.classList.remove('is-scrubbing');
+    try { waveWrap.releasePointerCapture(ev.pointerId); } catch (_) {}
+    const r = ratioFromClientX(ev.clientX);
+    commitSeek(r);
+  };
+  waveWrap.addEventListener('pointerup', endScrub);
+  waveWrap.addEventListener('pointercancel', endScrub);
 
   return player;
 }

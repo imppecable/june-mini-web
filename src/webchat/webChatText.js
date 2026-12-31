@@ -846,6 +846,55 @@ function mediaKindOf(msg) {
     return null;
 }
 
+// Normalize WhatsApp's 64-byte audioMessage.waveform from any shape (Buffer, Uint8Array,
+// number[], { type:'Buffer', data }, base64 string, or numeric byte map) into 0..100 ints.
+function extractWaveform(raw) {
+    if (!raw) return null;
+    let bytes = null;
+    if (Buffer.isBuffer(raw)) {
+        bytes = raw;
+    } else if (ArrayBuffer.isView(raw)) {
+        bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    } else if (Array.isArray(raw)) {
+        if (!raw.length) return null;
+        const nums = raw.map((v) => Number(v));
+        if (nums.some((n) => !Number.isFinite(n))) return null;
+        bytes = nums;
+    } else if (typeof raw === 'string') {
+        const s = raw.trim();
+        if (!s || !/^[A-Za-z0-9+/=_-]+$/.test(s)) return null;
+        try {
+            const b = Buffer.from(s, 'base64');
+            if (b.length) bytes = b;
+        } catch (_) {
+            return null;
+        }
+    } else if (typeof raw === 'object') {
+        if (raw.type === 'Buffer' && Array.isArray(raw.data) && raw.data.length) {
+            bytes = raw.data;
+        } else {
+            const keys = Object.keys(raw);
+            if (keys.length && keys.length <= 256) {
+                const arr = [];
+                let ok = true;
+                for (let i = 0; i < keys.length; i++) {
+                    const n = Number(raw[String(i)]);
+                    if (!Number.isFinite(n)) { ok = false; break; }
+                    arr.push(n);
+                }
+                if (ok && arr.length) bytes = arr;
+            }
+        }
+    }
+    if (!bytes || !bytes.length) return null;
+    const out = new Array(bytes.length);
+    for (let i = 0; i < bytes.length; i++) {
+        const v = Number(bytes[i]) || 0;
+        out[i] = Math.max(0, Math.min(255, Math.round(v)));
+    }
+    return out;
+}
+
 // Find downloadable media in an (already unwrapped) message body.
 function extractMedia(inner) {
     for (const [key, kind] of Object.entries(MEDIA_MAP)) {
@@ -854,6 +903,7 @@ function extractMedia(inner) {
             return {
                 kind,
                 ptv: key === 'ptvMessage' || Boolean(content.ptv),
+                ptt: key === 'audioMessage' ? Boolean(content.ptt) : false,
                 mime: content.mimetype || DEFAULT_MIME[kind],
                 fileName: content.fileName || null,
                 caption: content.caption || '',
@@ -1556,12 +1606,13 @@ function slimMessage(m, meta, meJids, opts) {
         media: exposeMedia ? {
             kind: media.kind,
             ptv: !!media.ptv,
+            ptt: !!media.ptt,
             mime: media.mime,
             fileName: media.fileName,
             size: toLongNumber(media.content?.fileLength) || null,
             pageCount: Number(media.content?.pageCount) || null,
             seconds: typeof media.content?.seconds === 'number' ? media.content.seconds : null,
-            waveform: media.content?.waveform ? Array.from(media.content.waveform) : null,
+            waveform: extractWaveform(media.content?.waveform) || extractWaveform(meta?.waveform) || null,
             thumbnail: media.ptv ? tinyThumbDataUri(media.content?.jpegThumbnail, 48 * 1024) : null,
         } : null,
         viewOnce: vo,
@@ -1614,6 +1665,7 @@ module.exports = {
     messageText,
     mediaKindOf,
     extractMedia,
+    extractWaveform,
     msgTs,
     digits,
     msgSenderOf,
