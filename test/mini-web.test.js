@@ -7893,10 +7893,10 @@ test('37. Native WhatsApp PTT voice notes (16kHz SILK code-3 OGG/Opus + mediaCac
         assert.ok(messagesSrc.includes('sentMediaLocalUrls') && messagesSrc.includes('matchesPendingShape'), 'messages.js handles optimistic media URLs & deterministic serverId/shape dedup');
         assert.ok(appSrc.includes('onRenderMessages: renderMessages'), 'app.js wires onRenderMessages into initModals');
 
-        // Native Status Viewer contact queue, auto-advance & horizontal swipe skipping
+        // Native Status Viewer contact queue, auto-advance & 3D cube horizontal swipe
         assert.ok(modalsSrc.includes('svBuildContactQueue') && modalsSrc.includes('svSwitchContact'), 'modals.js implements ordered status contact queue & switching');
         assert.ok(modalsSrc.includes("gesture = 'swipe-x'") && modalsSrc.includes("gesture = 'swipe-y'"), 'modals.js implements horizontal contact swipe & vertical dismiss');
-        assert.ok(cssSrc.includes('#status-viewer.sv-enter-next') && cssSrc.includes('.pending-media-badge'), 'components.css includes story slide transitions & pending media badge');
+        assert.ok(cssSrc.includes('.sv-card-peek') && cssSrc.includes('.sv-cube-anim') && cssSrc.includes('.pending-media-badge'), 'components.css includes 3D cube story transitions & pending media badge');
     } finally {
         await srv.stop().catch(() => {});
         fs.rmSync(dataDir, { recursive: true, force: true });
@@ -8025,6 +8025,72 @@ test('38. Main WhatsApp Calls tab grouping parity (Wifey (8) mixed incoming/outg
         await srv.stop().catch(() => {});
         fs.rmSync(dataDir, { recursive: true, force: true });
     }
+});
+
+test('39. Main WhatsApp 3D Cube Status Viewer carousel (fixed #000 stage, preloaded neighbor peek following finger edge-to-edge, zero-blink video reuse)', async () => {
+    const pubDir = path.join(__dirname, '..', 'src', 'webchat', 'public');
+    const modalsSrc = fs.readFileSync(path.join(pubDir, 'js', 'modals.js'), 'utf8');
+    const cssSrc = fs.readFileSync(path.join(pubDir, 'css', 'components.css'), 'utf8');
+
+    // 1. CSS guarantees fixed solid-#000 3D perspective stage and two-card cube surfaces
+    const svBlockMatch = cssSrc.match(/#status-viewer\s*\{[\s\S]*?\}/);
+    assert.ok(svBlockMatch, '#status-viewer rule present in components.css');
+    assert.ok(svBlockMatch[0].includes('background: #000'), '#status-viewer stays solid #000');
+    assert.ok(svBlockMatch[0].includes('perspective: 1100px'), '#status-viewer establishes 3D cube perspective');
+    assert.ok(svBlockMatch[0].includes('overflow: hidden'), '#status-viewer clips cube cards without leaking behind');
+    assert.ok(
+        cssSrc.includes('.sv-card-active') &&
+        cssSrc.includes('.sv-card-peek') &&
+        cssSrc.includes('.sv-card.sv-cube-anim') &&
+        cssSrc.includes('.sv-peek-stage') &&
+        cssSrc.includes('.sv-peek-footer'),
+        'components.css defines 3D cube active/peek card and replica chrome styles'
+    );
+
+    // 2. JS wires carousel wrapper, neighbor prefetch, preloaded <video> reuse, and 3D cube switches
+    assert.ok(modalsSrc.includes('function svEnsureCarouselDom()'), 'modals.js dynamically wraps #status-viewer into active + peek cards');
+    assert.ok(modalsSrc.includes('function svPrefetchNeighbors()'), 'modals.js prefetches adjacent contacts and next slide media');
+    assert.ok(modalsSrc.includes('const preloaded = svPreloadMedia.get(src)'), 'showStatusSlide reuses preloaded <video> without blinking');
+    assert.ok(modalsSrc.includes('function svMountPeekCard(') && modalsSrc.includes('function svAnimateCubeSwitch('), 'modals.js mounts live peek cards and runs cube switch animation');
+    assert.ok(modalsSrc.includes('svAnimateCubeSwitch(1, { startAtEnd: false })'), 'stepStatus crosses contact boundary via 3D cube switch');
+    assert.equal(modalsSrc.includes('viewer.style.transform ='), false, 'never translates #status-viewer itself (prevents exposing Updates tab behind)');
+
+    // 3. Execute extracted svApplyCubeFrame math against mock active/peek DOM cards
+    const cubeFnMatch = modalsSrc.match(/function svApplyCubeFrame\(dx, width, dir, hasPeek\)\s*\{[\s\S]*?\n\}/);
+    assert.ok(cubeFnMatch, 'svApplyCubeFrame helper present in modals.js');
+
+    const makeCard = () => ({
+        hidden: false,
+        style: {},
+        classList: { removed: [], remove(...c) { this.removed.push(...c); } },
+    });
+    const active = makeCard();
+    const peek = makeCard();
+    const applyCube = new Function(
+        'svEnsureCarouselDom',
+        'window',
+        `${cubeFnMatch[0]}; return svApplyCubeFrame;`
+    )(() => ({ active, peek }), { innerWidth: 360 });
+
+    // 3a. Swipe LEFT halfway (dx = -180, W = 360, dir = 1, hasPeek = true) -> next contact rotates in edge-to-edge
+    applyCube(-180, 360, 1, true);
+    assert.equal(active.style.transformOrigin, '100% 50%');
+    assert.equal(active.style.transform, 'translate3d(-180.0px, 0, 0) rotateY(-24.00deg)');
+    assert.equal(peek.style.transformOrigin, '0% 50%');
+    assert.equal(peek.style.transform, 'translate3d(180.0px, 0, 0) rotateY(24.00deg)');
+
+    // 3b. Swipe RIGHT halfway (dx = +180, W = 360, dir = -1, hasPeek = true) -> previous contact rotates in edge-to-edge
+    applyCube(180, 360, -1, true);
+    assert.equal(active.style.transformOrigin, '0% 50%');
+    assert.equal(active.style.transform, 'translate3d(180.0px, 0, 0) rotateY(24.00deg)');
+    assert.equal(peek.style.transformOrigin, '100% 50%');
+    assert.equal(peek.style.transform, 'translate3d(-180.0px, 0, 0) rotateY(-24.00deg)');
+
+    // 3c. First-contact right rubber-band (hasPeek = false) -> resists gently over solid #000
+    peek.hidden = true;
+    applyCube(180, 360, -1, false);
+    assert.equal(active.style.transformOrigin, '0% 50%');
+    assert.equal(active.style.transform, 'translate3d(39.6px, 0, 0) rotateY(1.54deg)');
 });
 
 

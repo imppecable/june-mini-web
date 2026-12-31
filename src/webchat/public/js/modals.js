@@ -228,6 +228,14 @@ let svQueue = [];
 let svQueueIdx = -1;
 let svLoadGen = 0;
 let svSwipeExitTimer = 0;
+let svActiveCard = null;
+let svPeekCard = null;
+let svPeekDir = 0;
+let svPeekSender = '';
+const svStatusCache = new Map(); // sender -> { r, ts }
+const svPreloadMedia = new Map(); // src -> HTMLImageElement | HTMLVideoElement
+const SV_CACHE_TTL_MS = 60000;
+const SV_PRELOAD_MAX = 6;
 let svDidView = false;
 let svHidden = false;
 let svCanHide = false;
@@ -533,6 +541,7 @@ async function svReshareStatus() {
     });
     item._reshared = true;
     btn.classList.add('reshared');
+    svStatusCache.clear();
     callbacks.onStatusPosted?.();
   } catch (err) {
     toast(err?.message || 'Could not reshare status');
@@ -564,6 +573,7 @@ async function svToggleHideStatus() {
     svHidden = nextMuted;
     svSyncHideButton();
     if (nextMuted) {
+      svStatusCache.delete(svSender);
       svDidView = true;
       if (svQueueIdx >= 0 && svQueueIdx < svQueue.length) {
         svQueue.splice(svQueueIdx, 1);
@@ -571,11 +581,12 @@ async function svToggleHideStatus() {
       if (svQueue.length > 0 && svQueueIdx < svQueue.length) {
         svQueueIdx -= 1;
         svRemovePause('hide');
-        await svSwitchContact(1, { startAtEnd: false, animate: true });
+        await svSwitchContact(1, { startAtEnd: false });
       } else {
         closeStatusViewer();
       }
     } else {
+      svStatusCache.delete(svSender);
       callbacks.onStatusViewed?.();
     }
   } catch (err) {
@@ -586,7 +597,359 @@ async function svToggleHideStatus() {
   }
 }
 
+function svEnsureCarouselDom() {
+  const viewer = $('status-viewer');
+  if (!viewer) return null;
+  if (svActiveCard && svPeekCard && svActiveCard.parentNode === viewer && svPeekCard.parentNode === viewer) {
+    return { viewer, active: svActiveCard, peek: svPeekCard };
+  }
+  const active = document.createElement('div');
+  active.className = 'sv-card sv-card-active';
+  while (viewer.firstChild) {
+    active.appendChild(viewer.firstChild);
+  }
+  const peek = document.createElement('div');
+  peek.className = 'sv-card sv-card-peek';
+  peek.hidden = true;
+  peek.setAttribute('aria-hidden', 'true');
+  viewer.append(active, peek);
+  svActiveCard = active;
+  svPeekCard = peek;
+  return { viewer, active, peek };
+}
+
+function svResetCubeCards() {
+  clearTimeout(svSwipeExitTimer);
+  svSwipeExitTimer = 0;
+  svPeekDir = 0;
+  svPeekSender = '';
+  const viewer = $('status-viewer');
+  if (viewer) {
+    viewer.style.background = '';
+    viewer.classList.remove('swiping');
+  }
+  if (svActiveCard) {
+    svActiveCard.classList.remove('sv-cube-anim', 'sv-spring');
+    svActiveCard.style.transform = '';
+    svActiveCard.style.transformOrigin = '';
+    svActiveCard.style.filter = '';
+    svActiveCard.style.opacity = '';
+  }
+  if (svPeekCard) {
+    svPeekCard.classList.remove('sv-cube-anim', 'sv-spring');
+    svPeekCard.style.transform = '';
+    svPeekCard.style.transformOrigin = '';
+    svPeekCard.style.filter = '';
+    svPeekCard.hidden = true;
+    svPeekCard.textContent = '';
+  }
+}
+
+function svClearPreloadMedia() {
+  for (const node of svPreloadMedia.values()) {
+    if (node && node.tagName === 'VIDEO') {
+      try { node.pause(); node.removeAttribute('src'); node.load(); } catch (_) {}
+    }
+  }
+  svPreloadMedia.clear();
+}
+
+function svMediaSrcFor(item) {
+  if (!item?.media || !item?.id) return '';
+  const mediaJid = item.mediaJid || 'status@broadcast';
+  return `/api/media?jid=${encodeURIComponent(mediaJid)}&id=${encodeURIComponent(item.id)}`;
+}
+
+function svWarmSlideMedia(item) {
+  const src = svMediaSrcFor(item);
+  if (!src) return;
+  if (svPreloadMedia.has(src)) return;
+  if (svPreloadMedia.size >= SV_PRELOAD_MAX) {
+    const oldestKey = svPreloadMedia.keys().next().value;
+    const oldNode = svPreloadMedia.get(oldestKey);
+    svPreloadMedia.delete(oldestKey);
+    if (oldNode && oldNode.tagName === 'VIDEO' && !oldNode.isConnected) {
+      try { oldNode.pause(); oldNode.removeAttribute('src'); oldNode.load(); } catch (_) {}
+    }
+  }
+  if (item.media.kind === 'video') {
+    const v = document.createElement('video');
+    v.src = src;
+    v.muted = true;
+    v.playsInline = true;
+    v.preload = 'auto';
+    v.controls = false;
+    v.addEventListener('loadedmetadata', () => {
+      try { if (v.currentTime === 0) v.currentTime = 0.001; } catch (_) {}
+    }, { once: true });
+    try { v.load(); } catch (_) {}
+    svPreloadMedia.set(src, v);
+  } else if (item.media.kind !== 'audio') {
+    const img = new Image();
+    img.decoding = 'async';
+    img.src = src;
+    svPreloadMedia.set(src, img);
+  }
+}
+
+async function svFetchContactStatus(sender, { preferCache = true } = {}) {
+  const key = String(sender || '');
+  if (!key) return null;
+  const cached = svStatusCache.get(key);
+  if (preferCache && cached && (Date.now() - cached.ts) < SV_CACHE_TTL_MS) {
+    return cached.r;
+  }
+  const r = await api(`/api/updates/status?sender=${encodeURIComponent(key)}`);
+  svStatusCache.set(key, { r, ts: Date.now() });
+  return r;
+}
+
+function svLandingSlideIndex(r, startAtEnd = false) {
+  const items = r?.items || [];
+  if (!items.length) return 0;
+  if (startAtEnd) return items.length - 1;
+  const firstUnread = Number(r?.firstUnreadIndex);
+  return (Number.isInteger(firstUnread) && firstUnread >= 0 && firstUnread < items.length) ? firstUnread : 0;
+}
+
+function svPrefetchNeighbors() {
+  // Warm next slide of current contact
+  if (svItems[svIdx + 1]) svWarmSlideMedia(svItems[svIdx + 1]);
+  // Warm adjacent contacts (next + previous) so horizontal 3D swipe has 0ms lag!
+  const idxs = [svQueueIdx + 1, svQueueIdx - 1];
+  for (const idx of idxs) {
+    if (idx < 0 || idx >= svQueue.length) continue;
+    const poster = svQueue[idx];
+    if (!poster?.sender) continue;
+    const avWarm = new Image();
+    avWarm.src = `/api/avatar?jid=${encodeURIComponent(poster.sender)}`;
+    svFetchContactStatus(poster.sender, { preferCache: true })
+      .then((r) => {
+        if (!r?.items?.length) return;
+        const slideIdx = svLandingSlideIndex(r, false);
+        svWarmSlideMedia(r.items[slideIdx]);
+        if (idx < svQueueIdx && r.items.length > 1) {
+          svWarmSlideMedia(r.items[r.items.length - 1]);
+        }
+      })
+      .catch(() => {});
+  }
+}
+
+function svPopulatePeekDom(peek, poster, r, startAtEnd = false) {
+  peek.textContent = '';
+  const sender = r?.sender || poster.sender;
+  const displayName = poster.name || r?.name || sender.split('@')[0];
+  const items = r?.items || [];
+  const slideIdx = svLandingSlideIndex(r, startAtEnd);
+  const item = items[slideIdx] || null;
+
+  // Progress bar replica
+  const prog = el('div', 'sv-peek-progress');
+  const segCount = Math.max(1, items.length);
+  for (let i = 0; i < segCount; i++) {
+    const seg = el('div', 'sv-seg' + (i < slideIdx ? ' done' : i === slideIdx ? ' active' : ''));
+    const fill = document.createElement('i');
+    if (i < slideIdx) fill.style.width = '100%';
+    seg.appendChild(fill);
+    prog.appendChild(seg);
+  }
+  peek.appendChild(prog);
+
+  // Header replica
+  const head = el('div', 'sv-head');
+  const backBtn = el('span', 'icon-btn lb-btn sv-peek-btn');
+  backBtn.innerHTML = iconHtml('back');
+  const av = document.createElement('img');
+  av.className = 'sv-av';
+  av.alt = '';
+  const fallback = svAvatarFallbackDataUri(displayName);
+  av.onerror = () => { av.onerror = null; av.src = fallback; };
+  av.src = `/api/avatar?jid=${encodeURIComponent(sender)}`;
+  const who = el('div', 'sv-who');
+  who.append(
+    el('div', 'sv-peek-name', displayName),
+    el('div', 'sv-peek-time', item?.ts ? fmtLastSeen(item.ts) : '')
+  );
+  head.append(backBtn, av, who);
+  peek.appendChild(head);
+
+  // Stage replica (photo / preloaded video frame / voice card / colored text)
+  const stageWrap = el('div', 'sv-peek-stage');
+  if (item) {
+    if (item.media) {
+      const src = svMediaSrcFor(item);
+      if (item.media.kind === 'video') {
+        const preloaded = svPreloadMedia.get(src);
+        let v;
+        if (preloaded && preloaded.tagName === 'VIDEO' && !preloaded.isConnected) {
+          v = preloaded;
+          v.muted = true;
+          v.playsInline = true;
+          v.controls = false;
+        } else {
+          v = document.createElement('video');
+          v.src = src;
+          v.muted = true;
+          v.playsInline = true;
+          v.preload = 'auto';
+          v.controls = false;
+        }
+        stageWrap.appendChild(v);
+      } else if (item.media.kind === 'audio') {
+        const card = el('div', 'sv-audio-card');
+        if (item.bgColor) card.style.background = item.bgColor;
+        card.appendChild(el('div', 'sv-audio-label', 'Voice status'));
+        stageWrap.appendChild(card);
+      } else {
+        const img = document.createElement('img');
+        img.src = src;
+        img.alt = 'Status';
+        stageWrap.appendChild(img);
+      }
+    } else {
+      const box = el('div', 'sv-text' + (Number.isInteger(item.font) ? ` sv-font-${item.font}` : ''), item.text || '');
+      if (item.bgColor) box.style.background = item.bgColor;
+      if (item.textColor) box.style.color = item.textColor;
+      if (item.isQuestion) box.prepend(el('span', 'sv-q-badge', 'Question'));
+      stageWrap.appendChild(box);
+    }
+  }
+  peek.appendChild(stageWrap);
+
+  // Footer replica (caption + Reply bar visual so bottom matches edge-to-edge!)
+  const footer = el('div', 'sv-peek-footer');
+  if (item?.media && item?.text) {
+    footer.appendChild(el('div', 'sv-peek-caption', item.text));
+  }
+  if (!poster.fromMe && !poster.isChannelStatus) {
+    const bar = el('div', 'sv-peek-bar');
+    const pill = el('div', 'sv-peek-pill', 'Reply');
+    const heart = el('span', 'sv-circle-btn sv-peek-heart');
+    heart.innerHTML = ICONS.heart;
+    bar.append(pill, heart);
+    footer.appendChild(bar);
+  }
+  peek.appendChild(footer);
+}
+
+function svMountPeekCard(dir, startAtEnd = false) {
+  const dom = svEnsureCarouselDom();
+  if (!dom) return false;
+  const targetIdx = svQueueIdx + dir;
+  if (targetIdx < 0 || targetIdx >= svQueue.length) {
+    svPeekDir = 0;
+    svPeekSender = '';
+    dom.peek.hidden = true;
+    dom.peek.textContent = '';
+    return false;
+  }
+  const poster = svQueue[targetIdx];
+  if (!poster?.sender) return false;
+  if (svPeekDir === dir && svPeekSender === poster.sender && !dom.peek.hidden) {
+    return true;
+  }
+  svPeekDir = dir;
+  svPeekSender = poster.sender;
+  const cached = svStatusCache.get(poster.sender);
+  const r = (cached && (Date.now() - cached.ts) < SV_CACHE_TTL_MS) ? cached.r : null;
+  svPopulatePeekDom(dom.peek, poster, r, startAtEnd);
+  dom.peek.hidden = false;
+
+  if (!r) {
+    svFetchContactStatus(poster.sender, { preferCache: true })
+      .then((fresh) => {
+        if (fresh?.items?.length && svPeekSender === poster.sender && !dom.peek.hidden) {
+          svPopulatePeekDom(dom.peek, poster, fresh, startAtEnd);
+        }
+      })
+      .catch(() => {});
+  }
+  return true;
+}
+
+function svApplyCubeFrame(dx, width, dir, hasPeek) {
+  const dom = svEnsureCarouselDom();
+  if (!dom) return;
+  const W = Math.max(width || window.innerWidth || 360, 280);
+  const active = dom.active;
+  const peek = dom.peek;
+  active.classList.remove('sv-cube-anim', 'sv-spring');
+  peek.classList.remove('sv-cube-anim', 'sv-spring');
+
+  if (dir > 0) {
+    // Swiping LEFT (dx <= 0) -> Next contact entering from the right like a 3D cube face
+    const clampedDx = Math.min(0, Math.max(-W, dx));
+    const t = Math.min(1, Math.max(0, -clampedDx / W));
+    active.style.transformOrigin = '100% 50%';
+    active.style.transform = `translate3d(${clampedDx.toFixed(1)}px, 0, 0) rotateY(${(-t * 48).toFixed(2)}deg)`;
+    active.style.filter = `brightness(${(1 - t * 0.36).toFixed(3)})`;
+    if (hasPeek && !peek.hidden) {
+      peek.style.transformOrigin = '0% 50%';
+      peek.style.transform = `translate3d(${(W + clampedDx).toFixed(1)}px, 0, 0) rotateY(${((1 - t) * 48).toFixed(2)}deg)`;
+      peek.style.filter = `brightness(${(0.64 + t * 0.36).toFixed(3)})`;
+    }
+  } else {
+    // Swiping RIGHT (dx >= 0) -> Previous contact entering from the left like a 3D cube face
+    if (hasPeek && !peek.hidden) {
+      const clampedDx = Math.max(0, Math.min(W, dx));
+      const t = Math.min(1, Math.max(0, clampedDx / W));
+      active.style.transformOrigin = '0% 50%';
+      active.style.transform = `translate3d(${clampedDx.toFixed(1)}px, 0, 0) rotateY(${(t * 48).toFixed(2)}deg)`;
+      active.style.filter = `brightness(${(1 - t * 0.36).toFixed(3)})`;
+      peek.style.transformOrigin = '100% 50%';
+      peek.style.transform = `translate3d(${(-W + clampedDx).toFixed(1)}px, 0, 0) rotateY(${(-(1 - t) * 48).toFixed(2)}deg)`;
+      peek.style.filter = `brightness(${(0.64 + t * 0.36).toFixed(3)})`;
+    } else {
+      // First contact edge rubber-band against solid black (never exposes Updates tab behind!)
+      const resistDx = Math.max(0, dx) * 0.22;
+      const t = Math.min(1, resistDx / W);
+      active.style.transformOrigin = '0% 50%';
+      active.style.transform = `translate3d(${resistDx.toFixed(1)}px, 0, 0) rotateY(${(t * 14).toFixed(2)}deg)`;
+      active.style.filter = '';
+    }
+  }
+}
+
+function svAnimateCubeSwitch(dir, { startAtEnd = false, width = 0 } = {}) {
+  const dom = svEnsureCarouselDom();
+  if (!dom) return svSwitchContact(dir, { startAtEnd, animate: false });
+  const targetIdx = svQueueIdx + dir;
+  if (targetIdx < 0) return;
+  if (targetIdx >= svQueue.length) {
+    closeStatusViewer();
+    return;
+  }
+  const W = Math.max(width || dom.viewer.clientWidth || window.innerWidth || 360, 280);
+  const hasPeek = svMountPeekCard(dir, startAtEnd);
+  if (!hasPeek) {
+    svSwitchContact(dir, { startAtEnd, animate: false });
+    return;
+  }
+  // Start from current position (or 0 if triggered by tap/auto-advance)
+  if (!dom.active.style.transform) {
+    svApplyCubeFrame(0, W, dir, true);
+    void dom.active.offsetWidth;
+  }
+  dom.active.classList.add('sv-cube-anim');
+  dom.peek.classList.add('sv-cube-anim');
+  const endDx = dir > 0 ? -W : W;
+  dom.active.style.transformOrigin = dir > 0 ? '100% 50%' : '0% 50%';
+  dom.active.style.transform = `translate3d(${endDx}px, 0, 0) rotateY(${dir > 0 ? -48 : 48}deg)`;
+  dom.active.style.filter = 'brightness(0.64)';
+  dom.peek.style.transformOrigin = dir > 0 ? '0% 50%' : '100% 50%';
+  dom.peek.style.transform = 'translate3d(0, 0, 0) rotateY(0deg)';
+  dom.peek.style.filter = 'brightness(1)';
+
+  clearTimeout(svSwipeExitTimer);
+  svSwipeExitTimer = setTimeout(() => {
+    svSwipeExitTimer = 0;
+    svSwitchContact(dir, { startAtEnd, animate: false });
+  }, 240);
+}
+
 function bindStatusViewer() {
+  svEnsureCarouselDom();
   $('sv-close')?.addEventListener('click', closeStatusViewer);
   const hideBtn = $('sv-hide-btn');
   hideBtn?.addEventListener('pointerdown', (ev) => ev.preventDefault());
@@ -596,9 +959,9 @@ function bindStatusViewer() {
   });
 
   // Native WhatsApp gestures on stage:
-  // - Quick tap left/right -> previous / next slide (crossing into prev/next contact at edges)
-  // - Horizontal swipe left/right -> skip directly to next / previous contact
-  // - Vertical swipe down -> dismiss viewer
+  // - Quick tap left/right -> previous / next slide (3D cube turn across contact boundaries)
+  // - Horizontal swipe left/right -> live 1:1 3D cube drag with preloaded next/prev contact following finger!
+  // - Vertical swipe down -> dismiss viewer smoothly
   // - Press-and-hold -> pause (and horizontal drag while holding -> scrub current slide)
   const stage = $('sv-stage');
   if (stage) {
@@ -612,27 +975,43 @@ function bindStatusViewer() {
     let holdTimer = null;
     let didHold = false;
     let gesture = null; // null | 'seek' | 'swipe-x' | 'swipe-y'
+    let activeSwipeDir = 0;
+    let activeHasPeek = false;
 
-    const shellEl = () => $('status-viewer');
-    const clearShellTransform = (animate = false) => {
-      const sh = shellEl();
-      if (!sh) return;
-      if (animate) {
-        sh.classList.add('sv-spring');
-        sh.style.transform = '';
-        sh.style.opacity = '';
-        setTimeout(() => sh.classList.remove('sv-spring'), 240);
-      } else {
-        sh.classList.remove('sv-spring');
-        sh.style.transform = '';
-        sh.style.opacity = '';
+    const springBackCube = (W, dir, hasPeek) => {
+      const dom = svEnsureCarouselDom();
+      if (!dom) return;
+      dom.active.classList.add('sv-cube-anim');
+      dom.peek.classList.add('sv-cube-anim');
+      dom.active.style.transform = 'translate3d(0, 0, 0) rotateY(0deg)';
+      dom.active.style.filter = 'brightness(1)';
+      if (hasPeek && !dom.peek.hidden) {
+        dom.peek.style.transform = `translate3d(${dir > 0 ? W : -W}px, 0, 0) rotateY(${dir > 0 ? 48 : -48}deg)`;
+        dom.peek.style.filter = 'brightness(0.64)';
       }
+      clearTimeout(svSwipeExitTimer);
+      svSwipeExitTimer = setTimeout(() => {
+        svSwipeExitTimer = 0;
+        svResetCubeCards();
+      }, 240);
+    };
+
+    const springBackVertical = () => {
+      const dom = svEnsureCarouselDom();
+      if (!dom) return;
+      dom.active.classList.add('sv-spring');
+      dom.active.style.transform = '';
+      dom.active.style.opacity = '';
+      dom.viewer.style.background = '';
+      setTimeout(() => dom.active.classList.remove('sv-spring'), 240);
     };
 
     const endGesture = (ev, cancelled = false) => {
       if (ptrId === null || (ev && ev.pointerId !== ptrId)) return;
       const wasHold = didHold;
       const wasGesture = gesture;
+      const wasDir = activeSwipeDir;
+      const wasHasPeek = activeHasPeek;
       const tapX = ev ? ev.clientX : lastX;
       const dx = (ev ? ev.clientX : lastX) - downX;
       const dy = (ev ? ev.clientY : lastY) - downY;
@@ -644,6 +1023,8 @@ function bindStatusViewer() {
       ptrId = null;
       didHold = false;
       gesture = null;
+      activeSwipeDir = 0;
+      activeHasPeek = false;
 
       const viewer = $('status-viewer');
       viewer?.classList.remove('holding', 'seeking', 'swiping');
@@ -653,42 +1034,34 @@ function bindStatusViewer() {
       svRemovePause('swipe');
 
       if (wasGesture === 'swipe-x') {
-        const rect = stage.getBoundingClientRect();
-        const distThreshold = Math.min(88, Math.max(54, rect.width * 0.2));
-        const isCommit = !cancelled && (Math.abs(dx) >= distThreshold || (Math.abs(dx) >= 38 && dt < 240));
+        const W = Math.max(viewer?.clientWidth || stage.getBoundingClientRect().width || window.innerWidth || 360, 280);
+        const distThreshold = Math.min(92, Math.max(52, W * 0.2));
+        const isCommit = !cancelled && (Math.abs(dx) >= distThreshold || (Math.abs(dx) >= 36 && dt < 240));
         if (isCommit && dx < 0) {
-          // Swipe left -> next contact (or close after last contact)
-          const sh = shellEl();
-          if (sh) {
-            sh.classList.add('sv-spring');
-            sh.style.transform = `translate3d(${-Math.max(rect.width, 320)}px, 0, 0) scale(0.96)`;
-            sh.style.opacity = '0.25';
+          if (svQueueIdx + 1 < svQueue.length) {
+            svAnimateCubeSwitch(1, { startAtEnd: false, width: W });
+          } else {
+            // Final contact swiped left -> animate smoothly out to black and close
+            const dom = svEnsureCarouselDom();
+            if (dom) {
+              dom.active.classList.add('sv-cube-anim');
+              dom.active.style.transformOrigin = '100% 50%';
+              dom.active.style.transform = `translate3d(${-W}px, 0, 0) rotateY(-48deg)`;
+              dom.active.style.filter = 'brightness(0.5)';
+            }
+            clearTimeout(svSwipeExitTimer);
+            svSwipeExitTimer = setTimeout(() => {
+              svSwipeExitTimer = 0;
+              closeStatusViewer();
+            }, 220);
           }
-          clearTimeout(svSwipeExitTimer);
-          svSwipeExitTimer = setTimeout(() => {
-            svSwipeExitTimer = 0;
-            clearShellTransform(false);
-            svSwitchContact(1, { startAtEnd: false, animate: true });
-          }, 150);
           return;
         }
         if (isCommit && dx > 0 && svQueueIdx > 0) {
-          // Swipe right -> previous contact
-          const sh = shellEl();
-          if (sh) {
-            sh.classList.add('sv-spring');
-            sh.style.transform = `translate3d(${Math.max(rect.width, 320)}px, 0, 0) scale(0.96)`;
-            sh.style.opacity = '0.25';
-          }
-          clearTimeout(svSwipeExitTimer);
-          svSwipeExitTimer = setTimeout(() => {
-            svSwipeExitTimer = 0;
-            clearShellTransform(false);
-            svSwitchContact(-1, { startAtEnd: false, animate: true });
-          }, 150);
+          svAnimateCubeSwitch(-1, { startAtEnd: false, width: W });
           return;
         }
-        clearShellTransform(true);
+        springBackCube(W, wasDir || (dx < 0 ? 1 : -1), wasHasPeek);
         return;
       }
 
@@ -697,7 +1070,7 @@ function bindStatusViewer() {
         if (isDismiss) {
           closeStatusViewer();
         } else {
-          clearShellTransform(true);
+          springBackVertical();
         }
         return;
       }
@@ -724,6 +1097,7 @@ function bindStatusViewer() {
     stage.addEventListener('pointerdown', (ev) => {
       if (ev.button !== 0 && ev.pointerType === 'mouse') return;
       if (ev.target?.closest?.('audio, video[controls], button, input')) return;
+      if (svSwipeExitTimer) return;
       ptrId = ev.pointerId;
       downX = ev.clientX;
       downY = ev.clientY;
@@ -733,6 +1107,8 @@ function bindStatusViewer() {
       startPct = svCurrentPct();
       didHold = false;
       gesture = null;
+      activeSwipeDir = 0;
+      activeHasPeek = false;
       try { stage.setPointerCapture(ptrId); } catch (_) {}
       clearTimeout(holdTimer);
       holdTimer = setTimeout(() => {
@@ -756,8 +1132,8 @@ function bindStatusViewer() {
           gesture = 'seek';
           $('status-viewer')?.classList.add('holding', 'seeking');
           svAddPause('seek');
-        } else if (!didHold && Math.abs(dx) >= 14 && Math.abs(dx) > Math.abs(dy) * 1.1) {
-          // Horizontal swipe -> skip to next / previous contact
+        } else if (!didHold && Math.abs(dx) >= 12 && Math.abs(dx) > Math.abs(dy) * 1.1) {
+          // Horizontal swipe -> live 3D cube transition to next / previous contact
           clearTimeout(holdTimer);
           holdTimer = null;
           gesture = 'swipe-x';
@@ -778,24 +1154,23 @@ function bindStatusViewer() {
         const span = Math.max(rect.width * 0.8, 160);
         svSeekToPct(startPct + dx / span, true);
       } else if (gesture === 'swipe-x') {
-        const sh = shellEl();
-        if (sh) {
-          const rect = stage.getBoundingClientRect();
-          const atStartEdge = dx > 0 && svQueueIdx <= 0;
-          const visualDx = atStartEdge ? dx * 0.28 : dx;
-          const ratio = Math.min(1, Math.abs(visualDx) / Math.max(rect.width, 300));
-          sh.classList.remove('sv-spring');
-          sh.style.transform = `translate3d(${visualDx}px, 0, 0) scale(${(1 - ratio * 0.04).toFixed(4)})`;
-          sh.style.opacity = String((1 - ratio * 0.18).toFixed(3));
+        const viewer = $('status-viewer');
+        const W = Math.max(viewer?.clientWidth || stage.getBoundingClientRect().width || window.innerWidth || 360, 280);
+        const dir = dx < 0 ? 1 : -1;
+        if (dir !== activeSwipeDir) {
+          activeSwipeDir = dir;
+          activeHasPeek = svMountPeekCard(dir, false);
         }
+        svApplyCubeFrame(dx, W, dir, activeHasPeek);
       } else if (gesture === 'swipe-y') {
-        const sh = shellEl();
-        if (sh) {
+        const dom = svEnsureCarouselDom();
+        if (dom) {
           const clampedDy = Math.max(0, dy);
           const ratio = Math.min(1, clampedDy / 360);
-          sh.classList.remove('sv-spring');
-          sh.style.transform = `translate3d(0, ${clampedDy}px, 0) scale(${(1 - ratio * 0.05).toFixed(4)})`;
-          sh.style.opacity = String((1 - ratio * 0.45).toFixed(3));
+          dom.active.classList.remove('sv-spring');
+          dom.active.style.transform = `translate3d(0, ${clampedDy}px, 0) scale(${(1 - ratio * 0.05).toFixed(4)})`;
+          dom.active.style.opacity = String((1 - ratio * 0.35).toFixed(3));
+          dom.viewer.style.background = `rgba(0, 0, 0, ${(1 - ratio * 0.65).toFixed(3)})`;
         }
       }
     });
@@ -939,7 +1314,9 @@ function bindStatusViewer() {
         await postJson('/api/status/delete', { id: item.id });
       }
       toast('Status deleted');
+      svStatusCache.delete(svSender);
       svItems.splice(svIdx, 1);
+      svRemovePause('delete');
       callbacks.onStatusPosted?.();
       if (!svItems.length) {
         closeStatusViewer();
@@ -972,8 +1349,8 @@ function bindStatusViewer() {
       return;
     }
     if (replyFocused) return;
-    if (ev.key === 'ArrowRight' && ev.shiftKey) { ev.preventDefault(); svSwitchContact(1, { startAtEnd: false, animate: true }); }
-    else if (ev.key === 'ArrowLeft' && ev.shiftKey) { ev.preventDefault(); svSwitchContact(-1, { startAtEnd: false, animate: true }); }
+    if (ev.key === 'ArrowRight' && ev.shiftKey) { ev.preventDefault(); svAnimateCubeSwitch(1, { startAtEnd: false }); }
+    else if (ev.key === 'ArrowLeft' && ev.shiftKey) { ev.preventDefault(); svAnimateCubeSwitch(-1, { startAtEnd: false }); }
     else if (ev.key === 'ArrowRight') { ev.preventDefault(); stepStatus(1); }
     else if (ev.key === 'ArrowLeft') { ev.preventDefault(); stepStatus(-1); }
     else if (ev.key === ' ') {
@@ -1035,20 +1412,14 @@ function svApplyPosterHeader(sender, displayName) {
   }
 }
 
-function svPlayContactTransition(dir) {
-  const sh = $('status-viewer');
-  if (!sh) return;
-  sh.classList.remove('sv-enter-next', 'sv-enter-prev', 'sv-spring');
-  void sh.offsetWidth;
-  sh.classList.add(dir > 0 ? 'sv-enter-next' : 'sv-enter-prev');
-  setTimeout(() => sh.classList.remove('sv-enter-next', 'sv-enter-prev'), 260);
-}
-
-async function svSwitchContact(delta, { startAtEnd = false, animate = true } = {}) {
+async function svSwitchContact(delta, { startAtEnd = false } = {}) {
   const dir = delta >= 0 ? 1 : -1;
   const gen = ++svLoadGen;
   let nextIdx = svQueueIdx + dir;
-  if (nextIdx < 0) return false;
+  if (nextIdx < 0) {
+    svResetCubeCards();
+    return false;
+  }
   if (nextIdx >= svQueue.length) {
     closeStatusViewer();
     return false;
@@ -1066,9 +1437,9 @@ async function svSwitchContact(delta, { startAtEnd = false, animate = true } = {
   while (nextIdx >= 0 && nextIdx < svQueue.length) {
     const target = svQueue[nextIdx];
     try {
-      const r = await api(`/api/updates/status?sender=${encodeURIComponent(target.sender)}`);
+      const r = await svFetchContactStatus(target.sender, { preferCache: true });
       if (gen !== svLoadGen || $('status-viewer')?.hidden) return false;
-      const items = r.items || [];
+      const items = r?.items || [];
       if (!items.length) {
         nextIdx += dir;
         continue;
@@ -1081,18 +1452,13 @@ async function svSwitchContact(delta, { startAtEnd = false, animate = true } = {
       const isChanPoster = Boolean(r.isChannelStatus || target.isChannelStatus || String(svSender).endsWith('@newsletter'));
       svCanHide = !isOwnPoster && !isChanPoster;
       svSyncHideButton();
-      const firstUnread = Number(r.firstUnreadIndex);
-      if (startAtEnd) {
-        svIdx = svItems.length - 1;
-      } else if (Number.isInteger(firstUnread) && firstUnread >= 0 && firstUnread < svItems.length) {
-        svIdx = firstUnread;
-      } else {
-        svIdx = 0;
-      }
+      svIdx = svLandingSlideIndex(r, startAtEnd);
       const displayName = target.name || r.name || svSender.split('@')[0];
       svApplyPosterHeader(svSender, displayName);
-      if (animate) svPlayContactTransition(dir);
+      // Paint new active slide FIRST (reusing preloaded video from peek card seamlessly!),
+      // then clear transforms & hide peek card in the same frame for zero flicker!
       showStatusSlide();
+      svResetCubeCards();
       return true;
     } catch (_) {
       if (gen !== svLoadGen || $('status-viewer')?.hidden) return false;
@@ -1100,6 +1466,7 @@ async function svSwitchContact(delta, { startAtEnd = false, animate = true } = {
     }
   }
 
+  svResetCubeCards();
   if (dir > 0) closeStatusViewer();
   return false;
 }
@@ -1107,18 +1474,20 @@ async function svSwitchContact(delta, { startAtEnd = false, animate = true } = {
 export async function openStatusViewer(poster) {
   const rawSender = poster?.sender || poster?.jid || '';
   if (!rawSender) { toast('No active status items'); return; }
+  svEnsureCarouselDom();
   const gen = ++svLoadGen;
   try {
     const needUpdates = !state.updates && !poster?.fromMe;
     const [r, fetchedUpdates] = await Promise.all([
-      api(`/api/updates/status?sender=${encodeURIComponent(rawSender)}`),
+      svFetchContactStatus(rawSender, { preferCache: false }),
       needUpdates ? api('/api/updates').catch(() => null) : Promise.resolve(null),
     ]);
     if (gen !== svLoadGen) return;
     if (fetchedUpdates && !state.updates) state.updates = fetchedUpdates;
-    svItems = r.items || [];
+    svItems = r?.items || [];
     if (!svItems.length) { toast('No active status items'); return; }
     svSender = r.sender || rawSender;
+    svStatusCache.set(svSender, { r, ts: Date.now() });
     svDidView = false;
     svHidden = Boolean(r.hidden ?? poster?.hidden);
     const isOwnPoster = Boolean(poster?.fromMe) || svItems.every((it) => it.fromMe);
@@ -1130,16 +1499,10 @@ export async function openStatusViewer(poster) {
     svQueue = built.queue;
     svQueueIdx = built.idx;
 
-    const startIdx = Number(r.firstUnreadIndex);
-    svIdx = (Number.isInteger(startIdx) && startIdx >= 0 && startIdx < svItems.length) ? startIdx : 0;
+    svIdx = svLandingSlideIndex(r, false);
     const displayName = poster?.name || r.name || svSender.split('@')[0];
     svApplyPosterHeader(svSender, displayName);
-    const sh = $('status-viewer');
-    if (sh) {
-      sh.classList.remove('sv-spring', 'sv-enter-next', 'sv-enter-prev');
-      sh.style.transform = '';
-      sh.style.opacity = '';
-    }
+    svResetCubeCards();
     $('status-viewer').hidden = false;
     if (isTouchDevice() && history.state?.status !== svSender) {
       try { history.pushState({ status: svSender }, ''); } catch (_) {}
@@ -1191,15 +1554,26 @@ function showStatusSlide() {
   };
 
   if (item.media) {
-    const mediaJid = item.mediaJid || 'status@broadcast';
-    const src = `/api/media?jid=${encodeURIComponent(mediaJid)}&id=${encodeURIComponent(item.id)}`;
+    const src = svMediaSrcFor(item);
     if (item.media.kind === 'video') {
-      const v = document.createElement('video');
-      v.src = src;
+      const preloaded = svPreloadMedia.get(src);
+      let v;
+      if (preloaded && preloaded.tagName === 'VIDEO') {
+        v = preloaded;
+        svPreloadMedia.delete(src);
+        try { v.currentTime = 0; } catch (_) {}
+      } else {
+        v = document.createElement('video');
+        v.src = src;
+      }
+      v.muted = false;
       v.autoplay = true;
       v.playsInline = true;
       v.controls = false;
       svMedia = v;
+      if (Number.isFinite(v.duration) && v.duration > 0) {
+        svDurationMs = Math.min(Math.max(Math.ceil(v.duration * 1000), 1000), 120000);
+      }
       v.onloadedmetadata = () => {
         if (Number.isFinite(v.duration) && v.duration > 0) {
           svDurationMs = Math.min(Math.max(Math.ceil(v.duration * 1000), 1000), 120000);
@@ -1269,6 +1643,7 @@ function showStatusSlide() {
     postJson('/api/updates/viewed', { sender: svSender, id: item.id, ts: item.ts }).catch(() => {});
   }
   svStartClock();
+  svPrefetchNeighbors();
 }
 
 function stepStatus(delta) {
@@ -1277,7 +1652,7 @@ function stepStatus(delta) {
       svIdx += 1;
       showStatusSlide();
     } else if (svQueueIdx >= 0 && svQueueIdx + 1 < svQueue.length) {
-      svSwitchContact(1, { startAtEnd: false, animate: true });
+      svAnimateCubeSwitch(1, { startAtEnd: false });
     } else {
       closeStatusViewer();
     }
@@ -1286,7 +1661,7 @@ function stepStatus(delta) {
       svIdx -= 1;
       showStatusSlide();
     } else if (svQueueIdx > 0) {
-      svSwitchContact(-1, { startAtEnd: true, animate: true });
+      svAnimateCubeSwitch(-1, { startAtEnd: true });
     } else {
       svIdx = 0;
       showStatusSlide();
@@ -1296,8 +1671,6 @@ function stepStatus(delta) {
 
 export function closeStatusViewer() {
   svLoadGen += 1;
-  clearTimeout(svSwipeExitTimer);
-  svSwipeExitTimer = 0;
   svStopClock();
   svPausedReasons.clear();
   svQueue = [];
@@ -1306,15 +1679,15 @@ export function closeStatusViewer() {
     try { svMedia.pause(); } catch (_) {}
     svMedia = null;
   }
+  svClearPreloadMedia();
+  svResetCubeCards();
   svActiveFill = null;
   svShowSeekHud('');
   svSetTrayOpen(false);
   const viewer = $('status-viewer');
   const wasOpen = viewer && !viewer.hidden;
   if (viewer) {
-    viewer.classList.remove('holding', 'seeking', 'swiping', 'sv-spring', 'sv-enter-next', 'sv-enter-prev');
-    viewer.style.transform = '';
-    viewer.style.opacity = '';
+    viewer.classList.remove('holding', 'seeking', 'swiping');
     viewer.hidden = true;
   }
   const stage = $('sv-content');
@@ -1647,6 +2020,7 @@ async function sendDirectStatusMedia() {
     syncCapTargetPill();
     $('cap-caption').value = '';
     $('cap-preview').hidden = true;
+    svStatusCache.clear();
     callbacks.onStatusPosted?.();
   } catch (err) {
     toast(err?.message || 'Failed to post status');
@@ -2239,6 +2613,7 @@ async function scSubmitStatus() {
     await postJson(endpoint, body);
     closeStatusComposer();
     toast(scMode === 'channel' ? `Channel status posted to ${ch.name}` : 'Status posted');
+    svStatusCache.clear();
     callbacks.onStatusPosted?.();
   } catch (err) {
     toast(err?.message || 'Could not post status');

@@ -3377,28 +3377,91 @@ html.kb-open .rec-bar {
   z-index: 96;
   background: #000;
   color: #fff;
+  display: block;
+  overflow: hidden;
+  overscroll-behavior: contain;
+  perspective: 1100px;
+}
+.sv-card {
+  position: absolute;
+  inset: 0;
   display: flex;
   flex-direction: column;
-  overscroll-behavior: contain;
-  will-change: transform, opacity;
+  background: #000;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  transform-style: preserve-3d;
+  will-change: transform, filter;
 }
-#status-viewer.sv-spring {
+.sv-card-peek {
+  pointer-events: none;
+  z-index: 2;
+}
+.sv-card-active {
+  z-index: 1;
+}
+.sv-card.sv-cube-anim {
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), filter 0.24s ease;
+}
+.sv-card.sv-spring {
   transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease;
 }
-@keyframes svSlideInNext {
-  from { transform: translate3d(28%, 0, 0) scale(0.97); opacity: 0.35; }
-  to { transform: translate3d(0, 0, 0) scale(1); opacity: 1; }
+.sv-peek-progress {
+  position: relative;
+  z-index: 5;
+  display: flex;
+  gap: 4px;
+  padding: calc(10px + env(safe-area-inset-top, 0px)) 10px 6px;
 }
-@keyframes svSlideInPrev {
-  from { transform: translate3d(-28%, 0, 0) scale(0.97); opacity: 0.35; }
-  to { transform: translate3d(0, 0, 0) scale(1); opacity: 1; }
+.sv-peek-btn { pointer-events: none; }
+.sv-peek-name { font-weight: 600; font-size: 0.94rem; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6); }
+.sv-peek-time { font-size: 0.76rem; color: rgba(255, 255, 255, 0.78); text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6); }
+.sv-peek-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
 }
-#status-viewer.sv-enter-next {
-  animation: svSlideInNext 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+.sv-peek-stage img,
+.sv-peek-stage video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
 }
-#status-viewer.sv-enter-prev {
-  animation: svSlideInPrev 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+.sv-peek-footer {
+  position: relative;
+  z-index: 5;
+  padding: 6px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.78) 38%);
 }
+.sv-peek-caption {
+  text-align: center;
+  font-size: 0.94rem;
+  color: #fff;
+  padding: 0 12px 10px;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+}
+.sv-peek-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.sv-peek-pill {
+  flex: 1;
+  height: 44px;
+  border-radius: 999px;
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.75);
+  font-size: 0.92rem;
+}
+.sv-peek-heart { pointer-events: none; }
 
 /* Optimistic pending media / voice bubble polish */
 .bubble.is-pending .media-wrap.pending-media {
