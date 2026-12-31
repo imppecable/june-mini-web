@@ -8494,6 +8494,10 @@ test('42. Saved Contact Name Priority over @username + Boot Auto-Heal + Status Q
         sock.ev.emit('chats.upsert', [
             { id: shenksPn, username: '@tristancage', conversationTimestamp: nowS + 1 },
         ]);
+        // And Baileys processContactAction fallback where `name === username` (no leading '@') must NOT clobber either!
+        sock.ev.emit('contacts.upsert', [
+            { id: shenksPn, lid: shenksLid, name: 'tristancage', username: 'tristancage', notify: 'Tristan' },
+        ]);
         await new Promise((r) => setTimeout(r, 80));
 
         const chatsRes = await reqJson(base, '/api/chats', { cookie });

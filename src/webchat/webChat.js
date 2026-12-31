@@ -2444,13 +2444,24 @@ function attachChatUI(app, deps) {
             let changed = 0;
             for (const c of (Array.isArray(list) ? list : [])) {
                 if (!c) continue;
+                const explicitUsername = normalizeUsernameHandle(c.username || '');
                 const rawName = cleanDisplayName(c.name);
-                const name = rawName && !isUsernameHandle(rawName) ? rawName : '';
+                // Baileys' processContactAction emits `name: action.fullName || action.firstName || action.username`.
+                // Never treat a username fallback (with or without leading '@') as a saved address-book name.
+                const nameMatchesUsername = Boolean(
+                    rawName && explicitUsername &&
+                    normalizeUsernameHandle(rawName).toLowerCase() === explicitUsername.toLowerCase()
+                );
+                const name = rawName && !isUsernameHandle(rawName) && !nameMatchesUsername ? rawName : '';
                 const rawNotify = cleanDisplayName(c.notify);
-                const notify = rawNotify && !isUsernameHandle(rawNotify) ? rawNotify : '';
+                const notifyMatchesUsername = Boolean(
+                    rawNotify && explicitUsername &&
+                    normalizeUsernameHandle(rawNotify).toLowerCase() === explicitUsername.toLowerCase()
+                );
+                const notify = rawNotify && !isUsernameHandle(rawNotify) && !notifyMatchesUsername ? rawNotify : '';
                 const verified = cleanDisplayName(c.verifiedName);
                 const username = normalizeUsernameHandle(
-                    c.username ||
+                    explicitUsername ||
                     (isUsernameHandle(rawName) ? rawName : '') ||
                     (isUsernameHandle(rawNotify) ? rawNotify : '')
                 );
@@ -3571,8 +3582,11 @@ function attachChatUI(app, deps) {
     let statusMutesSyncPromise = null;
     let callLogsSyncedAt = 0;
     let callLogsSyncPromise = null;
+    let contactsAppStateSyncedAt = 0;
+    let contactsAppStateSyncPromise = null;
     let serverSyncMuteTimer = null;
     let serverSyncCallTimer = null;
+    let serverSyncContactTimer = null;
 
     function statusMuteAliasesFor(senderJids) {
         const list = Array.isArray(senderJids) ? senderJids : [senderJids];
@@ -3955,10 +3969,182 @@ function attachChatUI(app, deps) {
         return callLogsSyncPromise;
     }
 
+    // Defensive App-State Sync fetcher for WhatsApp's `critical_unblock_low` collection (`contactAction`).
+    // Recovers every real saved address-book contact name (`fullName`/`firstName` + LID<->PN links)
+    // without letting `action.username` masquerade as a saved contact name, and without aborting the
+    // whole address book if a single legacy record references a rotated app-state key.
+    async function syncSavedContactsFromWhatsApp(sockOverride = null, { force = false } = {}) {
+        const sock = sockOverride || getSock();
+        if (!sock || typeof sock.query !== 'function' || !sock.authState?.keys?.get) return { ok: false, synced: 0 };
+        if (!force && contactsAppStateSyncedAt && (Date.now() - contactsAppStateSyncedAt) < 120000) {
+            return { ok: true, cached: true, synced: 0 };
+        }
+        if (contactsAppStateSyncPromise) return contactsAppStateSyncPromise;
+
+        contactsAppStateSyncPromise = (async () => {
+            const keyCache = new Map();
+            const getAppStateSyncKey = async (base64Key) => {
+                if (keyCache.has(base64Key)) return keyCache.get(base64Key) || undefined;
+                try {
+                    const res = await sock.authState.keys.get('app-state-sync-key', [base64Key]);
+                    const rawKey = res?.[base64Key];
+                    if (!rawKey) {
+                        keyCache.set(base64Key, null);
+                        return undefined;
+                    }
+                    const keyObj = waProto.Message.AppStateSyncKeyData.fromObject(rawKey);
+                    keyCache.set(base64Key, keyObj);
+                    return keyObj;
+                } catch (_) {
+                    keyCache.set(base64Key, null);
+                    return undefined;
+                }
+            };
+
+            let totalDecoded = 0;
+            let skippedRecords = 0;
+            const collected = [];
+
+            const recordMutation = (mutation) => {
+                totalDecoded += 1;
+                const action = mutation?.syncAction?.value?.contactAction;
+                if (!action) return;
+                const op = mutation?.operation;
+                if (op === waProto.SyncdMutation.SyncdOperation.REMOVE || op === 1) return;
+                const idx = Array.isArray(mutation?.index) ? mutation.index : [];
+                const id = stripDeviceJid(String(idx[1] || ''));
+                if (!id || !/@(s\.whatsapp\.net|lid)$/.test(id)) return;
+                const lid = action.lidJid ? stripDeviceJid(String(action.lidJid)) : undefined;
+                const pn = id.endsWith('@s.whatsapp.net')
+                    ? id
+                    : (action.pnJid ? stripDeviceJid(String(action.pnJid)) : undefined);
+                const realName = cleanDisplayName(action.fullName || action.firstName || '');
+                const username = normalizeUsernameHandle(action.username || '');
+                if (!realName && !username && !(lid && pn)) return;
+                collected.push({
+                    id,
+                    lid,
+                    phoneNumber: pn,
+                    ...(realName && !isUsernameHandle(realName) ? { name: realName } : {}),
+                    ...(username ? { username } : {}),
+                });
+            };
+
+            const decodeRecordListDefensively = async (records) => {
+                for (const rec of (records || [])) {
+                    try {
+                        await decodeSyncdMutations([rec], newLTHashState(), getAppStateSyncKey, recordMutation, false);
+                    } catch (_) {
+                        skippedRecords += 1;
+                    }
+                }
+            };
+
+            try {
+                let version = 0;
+                let returnSnapshot = true;
+                let pages = 0;
+                let hadCollection = false;
+
+                while (pages < 10) {
+                    pages += 1;
+                    const resNode = await withTimeout(sock.query({
+                        tag: 'iq',
+                        attrs: {
+                            to: 's.whatsapp.net',
+                            xmlns: 'w:sync:app:state',
+                            type: 'set',
+                        },
+                        content: [{
+                            tag: 'sync',
+                            attrs: {},
+                            content: [{
+                                tag: 'collection',
+                                attrs: {
+                                    name: 'critical_unblock_low',
+                                    version: String(version),
+                                    return_snapshot: returnSnapshot ? 'true' : 'false',
+                                },
+                            }],
+                        }],
+                    }), 15000);
+
+                    const decoded = await extractSyncdPatches(resNode, {});
+                    const col = decoded?.critical_unblock_low;
+                    if (!col) break;
+                    hadCollection = true;
+
+                    if (col.snapshot) {
+                        const snapVer = toLongNumber(col.snapshot.version?.version) || 0;
+                        if (snapVer > version) version = snapVer;
+                        try {
+                            const { mutationMap } = await decodeSyncdSnapshot(
+                                'critical_unblock_low',
+                                col.snapshot,
+                                getAppStateSyncKey,
+                                undefined,
+                                false
+                            );
+                            for (const k of Object.keys(mutationMap || {})) recordMutation(mutationMap[k]);
+                        } catch (_) {
+                            await decodeRecordListDefensively(col.snapshot.records || []);
+                        }
+                    }
+
+                    for (const patch of (col.patches || [])) {
+                        const pVer = toLongNumber(patch.version?.version) || 0;
+                        if (pVer > version) version = pVer;
+                        const muts = Array.isArray(patch.mutations) ? [...patch.mutations] : [];
+                        if (patch.externalMutations) {
+                            try {
+                                const ext = await downloadExternalPatch(patch.externalMutations, {});
+                                if (Array.isArray(ext?.mutations)) muts.push(...ext.mutations);
+                            } catch (_) {
+                                skippedRecords += 1;
+                            }
+                        }
+                        if (!muts.length) continue;
+                        try {
+                            await decodeSyncdMutations(muts, newLTHashState(), getAppStateSyncKey, recordMutation, false);
+                        } catch (_) {
+                            await decodeRecordListDefensively(muts);
+                        }
+                    }
+
+                    returnSnapshot = false;
+                    if (!col.hasMorePatches) break;
+                }
+
+                if (collected.length) {
+                    handleContacts(collected, 'appstate-contacts');
+                    chatStore.flush?.();
+                    try { chatStore.setKv?.('contacts_appstate_v1', String(Date.now())); } catch (_) {}
+                    log(`[ WEB ] App-state contacts sync: ${collected.length} saved contact(s) restored (decoded ${totalDecoded}, skipped ${skippedRecords})`, 'green');
+                }
+                if (hadCollection) contactsAppStateSyncedAt = Date.now();
+                return { ok: hadCollection, totalDecoded, skippedRecords, synced: collected.length };
+            } catch (_) {
+                return { ok: false, synced: 0 };
+            } finally {
+                contactsAppStateSyncPromise = null;
+            }
+        })();
+
+        return contactsAppStateSyncPromise;
+    }
+
     function handleRawServerSyncNotification(node) {
         try {
             const cols = getBinaryNodeChildren(node, 'collection');
             const names = new Set(cols.map((c) => c?.attrs?.name).filter(Boolean));
+            if (names.has('critical_unblock_low')) {
+                clearTimeout(serverSyncContactTimer);
+                serverSyncContactTimer = setTimeout(() => {
+                    serverSyncContactTimer = null;
+                    syncSavedContactsFromWhatsApp(getSock(), { force: true }).catch(() => {});
+                }, 900);
+                serverSyncContactTimer.unref?.();
+            }
             if (names.has('regular_high')) {
                 clearTimeout(serverSyncMuteTimer);
                 serverSyncMuteTimer = setTimeout(() => {
@@ -4058,10 +4244,13 @@ function attachChatUI(app, deps) {
                 // returning <suspended/> / 423 on w:g2) so they show "This group is suspended".
                 await syncSuspendedGroups(activeSock, participatingIds);
 
-                // 5. Defensively sync call logs (`regular`) and hidden status mutes (`regular_high`).
+                // 5. Defensively sync call logs (`regular`), hidden status mutes (`regular_high`),
+                // and saved address-book contacts (`critical_unblock_low`, one-time backfill or on manual sync).
+                const needContactsSync = forceAppStateSnapshot || !chatStore.getKv?.('contacts_appstate_v1');
                 await Promise.allSettled([
                     syncCallLogsFromWhatsApp(activeSock, { force: forceAppStateSnapshot }),
                     syncStatusMutesFromWhatsApp(activeSock, { force: forceAppStateSnapshot }),
+                    ...(needContactsSync ? [syncSavedContactsFromWhatsApp(activeSock, { force: true })] : []),
                 ]);
 
                 rememberMe(activeSock.authState?.creds?.me || activeSock.user);
