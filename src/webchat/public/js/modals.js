@@ -611,7 +611,7 @@ function svSyncMenu(item = svItems[svIdx]) {
   }
   if (notifyBtn) {
     notifyBtn.hidden = !svCanNotify;
-    notifyBtn.textContent = svNotifyEnabled ? 'Turn off notifications' : 'Get notifications';
+    notifyBtn.textContent = svNotifyEnabled ? 'Mute notifications' : 'Get notifications';
   }
   if (hideBtn) {
     hideBtn.hidden = !svCanHide;
