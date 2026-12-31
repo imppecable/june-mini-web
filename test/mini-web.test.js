@@ -8268,6 +8268,108 @@ test('40. Status Viewer 3-dot dropdown menu: Forward to, Download/Save, Message/
     }
 });
 
+test('41. Main WhatsApp Forward to… full-screen picker (sections, preview dock, stripCaption) & Status Viewer Return Stack (Forward, View contact, Message -> Back)', async () => {
+    const pubDir = path.join(__dirname, '..', 'src', 'webchat', 'public');
+    const htmlSrc = fs.readFileSync(path.join(pubDir, 'index.html'), 'utf8');
+    const modalsSrc = fs.readFileSync(path.join(pubDir, 'js', 'modals.js'), 'utf8');
+    const appSrc = fs.readFileSync(path.join(pubDir, 'js', 'app.js'), 'utf8');
+    const chatInfoSrc = fs.readFileSync(path.join(pubDir, 'js', 'chatInfo.js'), 'utf8');
+    const messagesSrc = fs.readFileSync(path.join(pubDir, 'js', 'messages.js'), 'utf8');
+    const cssSrc = fs.readFileSync(path.join(pubDir, 'css', 'components.css'), 'utf8');
+
+    // 1. Forward to… full-screen picker markup, CSS, sections & preview dock
+    for (const id of [
+        'fwd-modal', 'fwd-cancel', 'fwd-title', 'fwd-search', 'fwd-search-toggle',
+        'fwd-list', 'fwd-preview', 'fwd-preview-thumb', 'fwd-preview-kind',
+        'fwd-preview-text', 'fwd-caption-clear', 'fwd-send-bar', 'fwd-selected-names', 'fwd-send-btn',
+    ]) {
+        assert.ok(htmlSrc.includes(`id="${id}"`), `index.html includes #${id}`);
+    }
+    assert.ok(modalsSrc.includes('Frequently contacted') && modalsSrc.includes('Recent chats'), 'Forward picker groups Frequently contacted & Recent chats');
+    assert.ok(modalsSrc.includes('function renderForwardPreview()') && modalsSrc.includes('fwdStripCaption'), 'Forward picker renders bottom media/caption preview with stripCaption toggle');
+    assert.ok(cssSrc.includes('.fwd-card') && cssSrc.includes('.fwd-preview-thumb') && cssSrc.includes(':not(.fwd-send-btn)'), 'components.css styles full-screen Forward picker & circular green send FAB');
+    assert.ok(messagesSrc.includes('msgIds: ids, multiCount: ids.length'), 'multi-select forward passes all selected message ids');
+
+    // 2. Unified Status Viewer Return Stack wiring (Forward -> Chat -> Back, View contact -> Back, Message -> Back)
+    assert.ok(modalsSrc.includes('function svSuspendForReturn(') && modalsSrc.includes('export function restoreStatusViewerIfPending('), 'modals.js implements Status Viewer suspend/restore stack');
+    assert.ok(modalsSrc.includes("svSuspendForReturn('chat', primary.jid)"), 'status forward suspends Status Viewer before opening target chat');
+    assert.ok(modalsSrc.includes("svSuspendForReturn('info', jid)"), 'status View contact suspends Status Viewer for info return');
+    assert.ok(modalsSrc.includes("svSuspendForReturn('chat', jid)"), 'status Message suspends Status Viewer for chat return');
+    assert.ok(appSrc.includes("restoreStatusViewerIfPending('chat')") && appSrc.includes("restoreStatusViewerIfPending('info')"), 'app.js restores Status Viewer on Back from Chat and Contact Info');
+    assert.ok(appSrc.includes('isForwardModalOpen()') && appSrc.includes('safeHistoryBack'), 'app.js handles hardware Back for Forward picker & avoids double-pop');
+    assert.ok(chatInfoSrc.includes('callbacks.onCloseInfo?.(fromPopState)'), 'chatInfo.js notifies app on Contact Info close');
+
+    // 3. Backend /api/forward stripCaption on media status (preserves caption by default, strips when stripCaption: true)
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-t41-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        maxSessions: 5,
+        socketFactory: mock.factory,
+        silent: true,
+    });
+    try {
+        const base = `http://127.0.0.1:${srv.port}`;
+        const phone = '2348077889900';
+        const pairRes = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'TestPassword41!' },
+        });
+        const sock = mock.sockets.get(phone);
+        const sentPayloads = [];
+        const origSend = sock.sendMessage.bind(sock);
+        sock.sendMessage = async (jid, content, opts) => {
+            sentPayloads.push({ jid, content, opts });
+            const res = await origSend(jid, content, opts);
+            if (content?.image) {
+                res.message = { imageMessage: { mimetype: content.mimetype || 'image/png', caption: content.caption || '' } };
+            }
+            return res;
+        };
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
+        sock.ev.emit('connection.update', { connection: 'open' });
+        const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pairRes.json.pairToken } });
+        const cookie = claim.cookie;
+        await new Promise((r) => setTimeout(r, 60));
+
+        const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+        const postRes = await reqJson(base, '/api/status', {
+            method: 'POST',
+            cookie,
+            body: { media: { mime: 'image/png', data: pngB64 }, text: 'Send account for 5k' },
+        });
+        assert.equal(postRes.status, 200);
+        const statusId = postRes.json.id;
+        const target = '2348011223344@s.whatsapp.net';
+
+        // Forward WITH caption
+        const fwdWithCap = await reqJson(base, '/api/forward', {
+            method: 'POST',
+            cookie,
+            body: { jid: 'status@broadcast', toJid: target, msgIds: [statusId], stripCaption: false },
+        });
+        assert.equal(fwdWithCap.status, 200);
+        const callWithCap = sentPayloads.find((p) => p.jid === target && Buffer.isBuffer(p.content?.image) && p.content?.caption === 'Send account for 5k');
+        assert.ok(callWithCap, 'status media forwarded with original caption');
+        assert.equal(callWithCap.content?.contextInfo?.isForwarded, true);
+
+        // Forward WITHOUT caption (stripCaption: true)
+        const fwdNoCap = await reqJson(base, '/api/forward', {
+            method: 'POST',
+            cookie,
+            body: { jid: 'status@broadcast', toJid: target, msgIds: [statusId], stripCaption: true },
+        });
+        assert.equal(fwdNoCap.status, 200);
+        const callNoCap = sentPayloads.find((p) => p.jid === target && Buffer.isBuffer(p.content?.image) && !p.content?.caption);
+        assert.ok(callNoCap, 'status media forwarded cleanly without caption when stripCaption: true');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

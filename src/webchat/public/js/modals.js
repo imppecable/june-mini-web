@@ -10,6 +10,7 @@ let callbacks = {
   onOpenChat: () => {},
   onPlaceCall: () => {},
   onOpenContactInfo: () => {},
+  onHistoryBack: () => {},
   onStatusPosted: () => {},
   onStatusViewed: () => {},
   onRenderMessages: () => {},
@@ -145,54 +146,424 @@ function renderNewChatList() {
   }
 }
 
-/* ── Forward Modal ──────────────────────────────────────────────────────── */
+/* ── Forward to… Full-Screen Picker (Main WhatsApp Parity) ──────────────── */
+const FWD_MAX_TARGETS = 5;
+const fwdSelected = new Map(); // jid -> { jid, name, isGroup }
+let fwdStripCaption = false;
+let fwdSearchOpen = false;
+let fwdSending = false;
+
+export function isForwardModalOpen() {
+  const m = $('fwd-modal');
+  return Boolean(m && !m.hidden);
+}
+
+function fwdSetSearchOpen(open) {
+  fwdSearchOpen = Boolean(open);
+  const titleEl = $('fwd-title');
+  const inputEl = $('fwd-search');
+  const toggleEl = $('fwd-search-toggle');
+  if (titleEl) titleEl.hidden = fwdSearchOpen;
+  if (inputEl) {
+    inputEl.hidden = !fwdSearchOpen;
+    if (!fwdSearchOpen) inputEl.value = '';
+  }
+  if (toggleEl) toggleEl.hidden = fwdSearchOpen;
+  if (fwdSearchOpen) {
+    inputEl?.focus();
+  } else {
+    renderForwardList('');
+  }
+}
+
+function fwdSyncHeaderAndBar() {
+  const titleEl = $('fwd-title');
+  const bar = $('fwd-send-bar');
+  const namesEl = $('fwd-selected-names');
+  const sendBtn = $('fwd-send-btn');
+  const count = fwdSelected.size;
+  if (titleEl) {
+    titleEl.textContent = count > 0 ? `${count} selected` : 'Forward to…';
+  }
+  if (bar) bar.hidden = count === 0;
+  if (namesEl) {
+    namesEl.textContent = Array.from(fwdSelected.values()).map((t) => t.name).join(', ');
+  }
+  if (sendBtn) sendBtn.disabled = fwdSending || count === 0;
+}
+
+function renderForwardPreview() {
+  const wrap = $('fwd-preview');
+  const thumb = $('fwd-preview-thumb');
+  const kindEl = $('fwd-preview-kind');
+  const textEl = $('fwd-preview-text');
+  const clearBtn = $('fwd-caption-clear');
+  const msg = state.forwardMsg;
+  if (!wrap || !thumb || !kindEl || !textEl) return;
+  if (!msg) { wrap.hidden = true; return; }
+
+  const multiCount = Array.isArray(msg.msgIds) ? msg.msgIds.length : (Number(msg.multiCount) || 1);
+  const media = msg.media || null;
+  const mediaKind = media?.kind || '';
+  const srcJid = msg.jid || msg.mediaJid || state.currentJid || 'status@broadcast';
+  const rawCaption = String(msg.text || media?.caption || '').trim();
+  const hasMedia = Boolean(media && msg.id);
+  const showCaption = rawCaption && !(hasMedia && fwdStripCaption);
+
+  thumb.textContent = '';
+  thumb.style.background = '';
+  thumb.className = 'fwd-preview-thumb';
+
+  if (multiCount > 1) {
+    thumb.hidden = true;
+    kindEl.innerHTML = `${iconHtml('forward')}<span>${multiCount} messages</span>`;
+    textEl.textContent = rawCaption || 'Forwarding selected messages';
+    textEl.hidden = false;
+    if (clearBtn) clearBtn.hidden = true;
+    wrap.hidden = false;
+    return;
+  }
+
+  let kindIcon = 'forward';
+  let kindLabel = 'Message';
+
+  if (hasMedia) {
+    const src = `/api/media?jid=${encodeURIComponent(srcJid)}&id=${encodeURIComponent(msg.id)}`;
+    thumb.hidden = false;
+    if (mediaKind === 'image' || mediaKind === 'sticker') {
+      kindIcon = mediaKind === 'sticker' ? 'mediaSticker' : 'mediaPhoto';
+      kindLabel = mediaKind === 'sticker' ? 'Sticker' : 'Photo';
+      const img = document.createElement('img');
+      img.src = src;
+      img.alt = kindLabel;
+      thumb.appendChild(img);
+    } else if (mediaKind === 'video') {
+      kindIcon = 'mediaVideo';
+      kindLabel = 'Video';
+      const v = document.createElement('video');
+      v.src = src;
+      v.muted = true;
+      v.playsInline = true;
+      v.preload = 'metadata';
+      v.addEventListener('loadedmetadata', () => {
+        try { if (v.currentTime === 0) v.currentTime = 0.001; } catch (_) {}
+      }, { once: true });
+      const badge = el('span', 'fwd-thumb-badge');
+      badge.innerHTML = iconHtml('play');
+      thumb.append(v, badge);
+    } else if (mediaKind === 'audio' || mediaKind === 'voice') {
+      kindIcon = media?.ptt ? 'mediaVoice' : 'mediaAudio';
+      kindLabel = media?.ptt ? 'Voice message' : 'Audio';
+      thumb.classList.add('fwd-preview-thumb-icon');
+      thumb.innerHTML = iconHtml(kindIcon);
+    } else if (mediaKind === 'document') {
+      kindIcon = 'mediaDoc';
+      kindLabel = media?.fileName || 'Document';
+      thumb.classList.add('fwd-preview-thumb-icon');
+      thumb.innerHTML = iconHtml('mediaDoc');
+    } else {
+      thumb.hidden = true;
+    }
+  } else if (msg.fromStatus && msg.bgColor) {
+    kindIcon = 'mediaStatus';
+    kindLabel = 'Status';
+    thumb.hidden = false;
+    thumb.classList.add('fwd-preview-thumb-text');
+    thumb.style.background = msg.bgColor;
+    if (msg.textColor) thumb.style.color = msg.textColor;
+    thumb.textContent = rawCaption.slice(0, 28);
+  } else {
+    thumb.hidden = true;
+    kindLabel = msg.fromStatus ? 'Status' : 'Message';
+  }
+
+  kindEl.innerHTML = `${iconHtml(kindIcon)}<span></span>`;
+  const kindSpan = kindEl.querySelector('span');
+  if (kindSpan) kindSpan.textContent = kindLabel;
+
+  if (showCaption) {
+    textEl.textContent = rawCaption;
+    textEl.hidden = false;
+  } else if (hasMedia && rawCaption && fwdStripCaption) {
+    textEl.textContent = 'Caption removed';
+    textEl.hidden = false;
+  } else {
+    textEl.textContent = '';
+    textEl.hidden = true;
+  }
+
+  if (clearBtn) {
+    const canToggleCap = Boolean(hasMedia && rawCaption && (mediaKind === 'image' || mediaKind === 'video' || mediaKind === 'document'));
+    clearBtn.hidden = !canToggleCap;
+    clearBtn.title = fwdStripCaption ? 'Restore caption' : 'Remove caption';
+    clearBtn.setAttribute('aria-label', clearBtn.title);
+  }
+  wrap.hidden = false;
+}
+
+export function closeForwardModal(fromPopState = false, { skipOnClose = false, skipHistoryBack = false } = {}) {
+  const modal = $('fwd-modal');
+  const wasOpen = Boolean(modal && !modal.hidden);
+  const msg = state.forwardMsg;
+  if (modal) modal.hidden = true;
+  state.forwardMsg = null;
+  fwdSelected.clear();
+  fwdStripCaption = false;
+  fwdSending = false;
+  fwdSetSearchOpen(false);
+  fwdSyncHeaderAndBar();
+  if (wasOpen && !fromPopState && !skipHistoryBack && isTouchDevice() && history.state?.forward) {
+    callbacks.onHistoryBack?.();
+  }
+  if (!skipOnClose) msg?.onClose?.();
+}
+
 export function openForwardModal(m) {
+  if (!m) return;
   state.forwardMsg = m;
-  $('fwd-search').value = '';
+  fwdSelected.clear();
+  fwdStripCaption = false;
+  fwdSending = false;
+  fwdSetSearchOpen(false);
+  renderForwardPreview();
   renderForwardList('');
+  fwdSyncHeaderAndBar();
   $('fwd-modal').hidden = false;
-  $('fwd-search').focus();
+  if (isTouchDevice() && !history.state?.forward) {
+    try { history.pushState({ forward: true }, ''); } catch (_) {}
+  }
+  // Lazily warm frequently-contacted list + phonebook contacts for Main WhatsApp sectioning
+  if (!state.people) {
+    loadPeople().then(() => {
+      if (isForwardModalOpen()) renderForwardList($('fwd-search')?.value || '');
+    }).catch(() => {});
+  }
 }
 
 function bindForwardModal() {
-  const close = () => {
-    const msg = state.forwardMsg;
-    $('fwd-modal').hidden = true;
-    state.forwardMsg = null;
-    msg?.onClose?.();
-  };
-  $('fwd-cancel')?.addEventListener('click', close);
-  $('fwd-modal')?.addEventListener('click', (ev) => { if (ev.target === $('fwd-modal')) close(); });
+  $('fwd-cancel')?.addEventListener('click', () => {
+    if (fwdSearchOpen) {
+      fwdSetSearchOpen(false);
+      return;
+    }
+    closeForwardModal(false);
+  });
+  $('fwd-search-toggle')?.addEventListener('click', () => fwdSetSearchOpen(true));
+  $('fwd-modal')?.addEventListener('click', (ev) => {
+    if (ev.target === $('fwd-modal')) closeForwardModal(false);
+  });
   $('fwd-search')?.addEventListener('input', (ev) => renderForwardList(ev.target.value));
+  $('fwd-caption-clear')?.addEventListener('click', () => {
+    fwdStripCaption = !fwdStripCaption;
+    renderForwardPreview();
+  });
+  $('fwd-send-btn')?.addEventListener('click', () => executeForward());
+}
+
+function makeForwardRow(c) {
+  const row = el('button', 'fwd-row' + (fwdSelected.has(c.jid) ? ' selected' : ''));
+  row.type = 'button';
+  row.dataset.jid = c.jid;
+  const displayName = c.name || c.number || String(c.jid).split('@')[0];
+  row.appendChild(createAvatar(c.jid, displayName, 'md'));
+
+  const info = el('div', 'fwd-row-info');
+  info.appendChild(el('div', 'fwd-row-name', displayName));
+  if (c.subtitle) {
+    info.appendChild(el('div', 'fwd-row-sub', c.subtitle));
+  }
+  row.appendChild(info);
+
+  const check = el('span', 'fwd-check' + (fwdSelected.has(c.jid) ? ' checked' : ''));
+  check.setAttribute('aria-hidden', 'true');
+  if (fwdSelected.has(c.jid)) check.innerHTML = iconHtml('check');
+  row.appendChild(check);
+
+  row.addEventListener('click', () => {
+    if (fwdSending) return;
+    if (fwdSelected.has(c.jid)) {
+      fwdSelected.delete(c.jid);
+      row.classList.remove('selected');
+      check.classList.remove('checked');
+      check.textContent = '';
+    } else {
+      if (fwdSelected.size >= FWD_MAX_TARGETS) {
+        toast(`You can forward to up to ${FWD_MAX_TARGETS} chats`);
+        return;
+      }
+      fwdSelected.set(c.jid, { jid: c.jid, name: displayName, isGroup: Boolean(c.isGroup || String(c.jid).endsWith('@g.us')) });
+      row.classList.add('selected');
+      check.classList.add('checked');
+      check.innerHTML = iconHtml('check');
+    }
+    fwdSyncHeaderAndBar();
+  });
+  return row;
 }
 
 function renderForwardList(q) {
   const box = $('fwd-list');
+  if (!box) return;
   box.textContent = '';
   const ql = String(q || '').trim().toLowerCase();
-  const list = state.chats.filter((c) => !ql || (c.name || '').toLowerCase().includes(ql) || (c.number || '').includes(ql));
-  if (!list.length) { box.appendChild(el('div', 'list-empty', 'No chats found')); return; }
-  for (const c of list) {
-    const btn = el('button', 'pick-row');
-    btn.type = 'button';
-    btn.appendChild(createAvatar(c.jid, c.name || c.number, 'xs'));
-    btn.appendChild(el('span', 'nc-name', c.name || c.number));
-    btn.addEventListener('click', async () => {
-      const msg = state.forwardMsg;
-      $('fwd-modal').hidden = true;
-      state.forwardMsg = null;
-      if (!msg) return;
-      const srcJid = msg.jid || msg.mediaJid || state.currentJid;
+
+  const chatByJid = new Map();
+  const eligibleChats = (state.chats || []).filter((c) => {
+    if (!c?.jid) return false;
+    if (c.isChannel || String(c.jid).endsWith('@newsletter')) return false;
+    return true;
+  });
+  for (const c of eligibleChats) chatByJid.set(c.jid, c);
+
+  const toEntry = (c, subtitleOverride = '') => {
+    const isSelf = Boolean(c.isSelf);
+    const isGroup = Boolean(c.isGroup || String(c.jid).endsWith('@g.us'));
+    let subtitle = subtitleOverride;
+    if (!subtitle) {
+      if (isSelf) subtitle = `${c.pushName || c.name || 'You'} (You)`;
+      else if (isGroup) subtitle = c.participantsPreview || 'Group';
+    }
+    return {
+      jid: c.jid,
+      name: isSelf ? 'Personal notes' : (c.name || c.number || String(c.jid).split('@')[0]),
+      number: c.number || '',
+      isGroup,
+      subtitle,
+    };
+  };
+
+  const matches = (entry) => !ql
+    || entry.name.toLowerCase().includes(ql)
+    || entry.number.toLowerCase().includes(ql)
+    || (entry.subtitle && entry.subtitle.toLowerCase().includes(ql));
+
+  const seen = new Set();
+  const frequentList = [];
+  const recentList = [];
+  const otherContacts = [];
+
+  // 1. Frequently contacted: Self-chat first (if exists), then top outgoing-frequency contacts
+  const selfChat = eligibleChats.find((c) => c.isSelf);
+  if (selfChat) {
+    const entry = toEntry(selfChat);
+    if (matches(entry)) {
+      frequentList.push(entry);
+      seen.add(selfChat.jid);
+    }
+  }
+  const freqSource = Array.isArray(state.people?.frequent) && state.people.frequent.length
+    ? state.people.frequent
+    : eligibleChats.slice(0, 6);
+  for (const item of freqSource) {
+    if (frequentList.length >= 5) break;
+    const jid = item?.jid;
+    if (!jid || seen.has(jid) || String(jid).endsWith('@newsletter')) continue;
+    const chatObj = chatByJid.get(jid);
+    const entry = chatObj
+      ? toEntry(chatObj)
+      : { jid, name: item.name || String(jid).split('@')[0], number: item.number || '', isGroup: String(jid).endsWith('@g.us'), subtitle: '' };
+    if (matches(entry)) {
+      frequentList.push(entry);
+      seen.add(jid);
+    }
+  }
+
+  // 2. Recent chats (all remaining eligible chats in recency order)
+  for (const c of eligibleChats) {
+    if (seen.has(c.jid)) continue;
+    const entry = toEntry(c);
+    if (matches(entry)) {
+      recentList.push(entry);
+      seen.add(c.jid);
+    }
+  }
+
+  // 3. Other contacts from saved phonebook (shown when searching or below recent chats)
+  for (const p of (state.people?.contacts || [])) {
+    if (!p?.jid || seen.has(p.jid) || String(p.jid).endsWith('@newsletter')) continue;
+    const entry = {
+      jid: p.jid,
+      name: p.name || p.number || String(p.jid).split('@')[0],
+      number: p.number || '',
+      isGroup: false,
+      subtitle: p.number || '',
+    };
+    if (matches(entry)) {
+      otherContacts.push(entry);
+      seen.add(p.jid);
+    }
+  }
+
+  if (!frequentList.length && !recentList.length && !otherContacts.length) {
+    box.appendChild(el('div', 'list-empty', ql ? 'No matching chats or contacts' : 'No chats found'));
+    return;
+  }
+
+  if (frequentList.length) {
+    box.appendChild(el('div', 'fwd-section-title', 'Frequently contacted'));
+    for (const c of frequentList) box.appendChild(makeForwardRow(c));
+  }
+  if (recentList.length) {
+    box.appendChild(el('div', 'fwd-section-title', 'Recent chats'));
+    for (const c of recentList) box.appendChild(makeForwardRow(c));
+  }
+  if (ql && otherContacts.length) {
+    box.appendChild(el('div', 'fwd-section-title', 'Other contacts'));
+    for (const c of otherContacts.slice(0, 40)) box.appendChild(makeForwardRow(c));
+  }
+}
+
+async function executeForward() {
+  const msg = state.forwardMsg;
+  if (!msg || fwdSending || !fwdSelected.size) return;
+  const targets = Array.from(fwdSelected.values());
+  const msgIds = Array.isArray(msg.msgIds) && msg.msgIds.length ? msg.msgIds : [msg.id];
+  const srcJid = msg.jid || msg.mediaJid || state.currentJid;
+  const stripCaption = Boolean(fwdStripCaption);
+  const fromStatus = Boolean(msg.fromStatus);
+
+  fwdSending = true;
+  fwdSyncHeaderAndBar();
+  try {
+    let okCount = 0;
+    let lastErr = null;
+    for (const target of targets) {
       try {
-        await postJson('/api/forward', { jid: srcJid, msgIds: [msg.id], toJid: c.jid });
-        toast(`Forwarded to ${c.name || c.number}`);
+        await postJson('/api/forward', { jid: srcJid, msgIds, toJid: target.jid, stripCaption });
+        okCount++;
       } catch (err) {
-        toast(err.message || 'Forward failed');
-      } finally {
-        msg?.onClose?.();
+        lastErr = err;
       }
-    });
-    box.appendChild(btn);
+    }
+    if (!okCount) {
+      toast(lastErr?.message || 'Forward failed');
+      fwdSending = false;
+      fwdSyncHeaderAndBar();
+      return;
+    }
+
+    const primary = targets[0];
+    if (fromStatus && primary) {
+      // Suspend Status Viewer into return stack BEFORE closing forward modal & opening target chat
+      // so pressing Back from the forwarded chat returns straight back to this Status!
+      svRemovePause('forward');
+      svSuspendForReturn('chat', primary.jid);
+      closeForwardModal(false, { skipOnClose: true, skipHistoryBack: true });
+      callbacks.onOpenChat?.(primary.jid, primary.name, primary.isGroup);
+      toast(targets.length === 1 ? `Forwarded to ${primary.name}` : `Forwarded to ${okCount} chats`);
+      return;
+    }
+
+    const willSwitchChat = Boolean(targets.length === 1 && primary && primary.jid !== state.currentJid);
+    closeForwardModal(false, { skipHistoryBack: willSwitchChat });
+    toast(targets.length === 1 ? `Forwarded to ${primary.name}` : `Forwarded to ${okCount} chats`);
+    if (willSwitchChat) {
+      callbacks.onOpenChat?.(primary.jid, primary.name, primary.isGroup);
+    }
+  } catch (err) {
+    toast(err?.message || 'Forward failed');
+    fwdSending = false;
+    fwdSyncHeaderAndBar();
   }
 }
 
@@ -255,7 +626,81 @@ let svPosterName = '';
 let svIsChannel = false;
 let svIsOwn = false;
 let svMenuOpen = false;
+let svReturnContext = null; // { kind: 'chat' | 'info', targetJid, snapshot }
 const svPausedReasons = new Set();
+
+function svSuspendForReturn(kind, targetJid) {
+  if (!svItems.length || !svSender) return;
+  svReturnContext = {
+    kind,
+    targetJid: String(targetJid || ''),
+    snapshot: {
+      items: svItems.slice(),
+      idx: svIdx,
+      sender: svSender,
+      queue: svQueue.slice(),
+      queueIdx: svQueueIdx,
+      posterName: svPosterName,
+      hidden: svHidden,
+      notifyEnabled: svNotifyEnabled,
+      isOwn: svIsOwn,
+      isChannel: svIsChannel,
+      canHide: svCanHide,
+      canNotify: svCanNotify,
+      didView: svDidView,
+    },
+  };
+  svStopClock();
+  svPausedReasons.clear();
+  if (svMedia) {
+    try { svMedia.pause(); } catch (_) {}
+    svMedia = null;
+  }
+  svResetCubeCards();
+  svSetMenuOpen(false);
+  svSetTrayOpen(false);
+  const viewer = $('status-viewer');
+  if (viewer) {
+    viewer.classList.remove('holding', 'seeking', 'swiping');
+    viewer.hidden = true;
+  }
+}
+
+export function restoreStatusViewerIfPending(kind) {
+  if (!svReturnContext || (kind && svReturnContext.kind !== kind)) return false;
+  const snap = svReturnContext.snapshot;
+  svReturnContext = null;
+  if (!snap || !snap.items?.length) return false;
+  svEnsureCarouselDom();
+  svLoadGen += 1;
+  svItems = snap.items;
+  svIdx = Math.min(Math.max(0, snap.idx), svItems.length - 1);
+  svSender = snap.sender;
+  svQueue = snap.queue;
+  svQueueIdx = snap.queueIdx;
+  svPosterName = snap.posterName;
+  svHidden = snap.hidden;
+  svNotifyEnabled = snap.notifyEnabled;
+  svIsOwn = snap.isOwn;
+  svIsChannel = snap.isChannel;
+  svCanHide = snap.canHide;
+  svCanNotify = snap.canNotify;
+  svDidView = snap.didView;
+  svPausedReasons.clear();
+  svApplyPosterHeader(svSender, svPosterName);
+  svSyncMenu(svItems[svIdx]);
+  svResetCubeCards();
+  const viewer = $('status-viewer');
+  if (viewer) viewer.hidden = false;
+  showStatusSlide();
+  return true;
+}
+
+export function clearStatusReturnContext(exceptJid = '') {
+  if (!svReturnContext) return;
+  if (exceptJid && svReturnContext.targetJid === String(exceptJid)) return;
+  svReturnContext = null;
+}
 
 function svAvatarFallbackDataUri(name) {
   const letters = String(name || '?').trim().replace(/[^a-zA-Z0-9]/g, '').slice(0, 2).toUpperCase() || '?';
@@ -682,6 +1127,11 @@ function svForwardCurrentStatus() {
   openForwardModal({
     id: item.id,
     jid: srcJid,
+    media: item.media || null,
+    text: item.text || '',
+    bgColor: item.bgColor || '',
+    textColor: item.textColor || '',
+    fromStatus: true,
     onClose: () => svRemovePause('forward'),
   });
 }
@@ -1077,7 +1527,7 @@ function svAnimateCubeSwitch(dir, { startAtEnd = false, width = 0 } = {}) {
 
 function bindStatusViewer() {
   svEnsureCarouselDom();
-  $('sv-close')?.addEventListener('click', closeStatusViewer);
+  $('sv-close')?.addEventListener('click', () => closeStatusViewer(false));
   const menuBtn = $('sv-menu-btn');
   menuBtn?.addEventListener('pointerdown', (ev) => ev.preventDefault());
   menuBtn?.addEventListener('click', (ev) => {
@@ -1103,8 +1553,9 @@ function bindStatusViewer() {
     const jid = svSender;
     const name = svPosterName || String(jid || '').split('@')[0];
     svSetMenuOpen(false);
-    closeStatusViewer();
-    if (jid) callbacks.onOpenChat?.(jid, name, false);
+    if (!jid) return;
+    svSuspendForReturn('chat', jid);
+    callbacks.onOpenChat?.(jid, name, false);
   });
   $('sv-menu-voice-call')?.addEventListener('click', (ev) => {
     ev.stopPropagation();
@@ -1124,8 +1575,9 @@ function bindStatusViewer() {
     ev.stopPropagation();
     const jid = svSender;
     svSetMenuOpen(false);
-    closeStatusViewer();
-    if (jid) callbacks.onOpenContactInfo?.(jid);
+    if (!jid) return;
+    svSuspendForReturn('info', jid);
+    callbacks.onOpenContactInfo?.(jid);
   });
   $('sv-menu-notify')?.addEventListener('click', (ev) => {
     ev.stopPropagation();
@@ -1519,6 +1971,12 @@ function bindStatusViewer() {
   });
 
   document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && isForwardModalOpen()) {
+      ev.preventDefault();
+      if (fwdSearchOpen) fwdSetSearchOpen(false);
+      else closeForwardModal(false);
+      return;
+    }
     const viewer = $('status-viewer');
     if (!viewer || viewer.hidden) return;
     const replyFocused = document.activeElement === $('sv-reply-input');
@@ -1663,6 +2121,7 @@ async function svSwitchContact(delta, { startAtEnd = false } = {}) {
 export async function openStatusViewer(poster) {
   const rawSender = poster?.sender || poster?.jid || '';
   if (!rawSender) { toast('No active status items'); return; }
+  svReturnContext = null;
   svEnsureCarouselDom();
   svSetMenuOpen(false);
   const gen = ++svLoadGen;
@@ -1860,8 +2319,9 @@ function stepStatus(delta) {
   }
 }
 
-export function closeStatusViewer() {
+export function closeStatusViewer(fromPopState = false) {
   svLoadGen += 1;
+  svReturnContext = null;
   svStopClock();
   svPausedReasons.clear();
   svQueue = [];
@@ -1886,6 +2346,9 @@ export function closeStatusViewer() {
   if (stage) stage.textContent = '';
   const burst = $('sv-burst');
   if (burst) burst.textContent = '';
+  if (wasOpen && !fromPopState && isTouchDevice() && history.state?.status) {
+    callbacks.onHistoryBack?.();
+  }
   if (wasOpen && svDidView) {
     svDidView = false;
     callbacks.onStatusViewed?.();

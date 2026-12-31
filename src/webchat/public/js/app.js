@@ -7,7 +7,7 @@ import { state, getTheme, setTheme, isTouchDevice, getNotifPrefs, getFestiveMode
 import { initChatList, loadChats, renderChats, highlightActiveChat, loadUpdates, renderUpdates, markUpdatesTabSeen, loadCalls, renderCalls, applyLiveChatStatus } from './chatList.js';
 import { initMessages, loadMessages, renderMessages, renderPresence, renderHeaderAbout, applyLivePresence, triggerBusinessIntro, resetBusinessIntro, resetThreadDom, hydrateCachedThread, renderThreadSkeleton, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup, applyLiveStatusUpdate } from './messages.js';
 import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
-import { initModals, openForwardModal, openInfoModal, openStatusViewer, openStatusComposer, closeNewChat, closeStatusViewer } from './modals.js';
+import { initModals, openForwardModal, closeForwardModal, isForwardModalOpen, openInfoModal, openStatusViewer, openStatusComposer, closeNewChat, closeStatusViewer, restoreStatusViewerIfPending, clearStatusReturnContext } from './modals.js';
 import { initChatInfo, openChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
 import { initSettings, openSettings, handleSettingsBack, isSettingsOpen } from './settings.js';
 import { initMetaAi, closeMetaAi, isMetaAiOpen, handleMetaAiProgress, handleMetaAiDone, handleMetaAiError, handleMetaAiSync } from './metaAi.js';
@@ -114,9 +114,20 @@ function syncHeadStatusRing() {
   }
 }
 
+let suppressPopCount = 0;
+function safeHistoryBack() {
+  suppressPopCount += 1;
+  try {
+    history.back();
+  } catch (_) {
+    suppressPopCount = Math.max(0, suppressPopCount - 1);
+  }
+}
+
 /* ── Open / Close Conversation ──────────────────────────────────────────── */
 function openChat(jid, name, isGroup, jumpMsgId = null) {
   if (!jid) return;
+  clearStatusReturnContext(jid);
   dismissNotificationBanner();
   dismissChatNotifications(jid);
   const switching = state.currentJid !== jid;
@@ -127,7 +138,7 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
     closeMenus();
     closeReactionsPopup();
     closeChatHeadMenu();
-    closeChatInfo();
+    closeChatInfo(false, { silent: true });
     if (state.selectMode) setSelectMode(false);
     resetThreadDom();
 
@@ -213,9 +224,13 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
   highlightActiveChat();
   syncChatHeaderCallButtons();
 
-  // Push mobile browser history state so hardware/gesture Back returns to chat list
-  if (isTouchDevice() && history.state?.chat !== jid) {
-    try { history.pushState({ chat: jid }, ''); } catch (_) {}
+  // Push mobile browser history state so hardware/gesture Back returns cleanly
+  if (isTouchDevice()) {
+    if (history.state?.forward) {
+      try { history.replaceState({ chat: jid }, ''); } catch (_) {}
+    } else if (history.state?.chat !== jid) {
+      try { history.pushState({ chat: jid }, ''); } catch (_) {}
+    }
   }
 
   const gen = state.historyGen;
@@ -297,7 +312,7 @@ function closeChat(fromPopState = false) {
   closeMenus();
   closeReactionsPopup();
   closeChatHeadMenu();
-  closeChatInfo();
+  closeChatInfo(false, { silent: true });
   if (state.selectMode) setSelectMode(false);
   resetThreadDom();
 
@@ -318,12 +333,14 @@ function closeChat(fromPopState = false) {
   highlightActiveChat();
 
   if (!fromPopState && isTouchDevice() && history.state?.chat) {
-    try { history.back(); } catch (_) {}
+    safeHistoryBack();
   }
+  restoreStatusViewerIfPending('chat');
 }
 
 /* ── Tabs (June Chat / Updates / Calls) ─────────────────────────────────── */
 function setTab(tab) {
+  clearStatusReturnContext();
   state.tab = tab;
   const titles = { chats: 'June Chat', updates: 'Updates', calls: 'Calls' };
   $('side-title').textContent = titles[tab] || 'June Chat';
@@ -363,13 +380,18 @@ $('blocked-delete-btn')?.addEventListener('click', () => deleteCurrentChat());
 $('blocked-unblock-btn')?.addEventListener('click', () => toggleBlockCurrent(false));
 
 window.addEventListener('popstate', () => {
+  if (suppressPopCount > 0) {
+    suppressPopCount -= 1;
+    return;
+  }
+  if (isForwardModalOpen()) { closeForwardModal(true); return; }
   if (!$('rx-list-modal').hidden) { closeReactionsPopup(); return; }
   if (!$('lightbox').hidden) { closeLightbox(); return; }
-  if (!$('status-viewer').hidden) { closeStatusViewer(); return; }
+  if (!$('status-viewer').hidden) { closeStatusViewer(true); return; }
   if (!$('new-chat-dialog').hidden) { closeNewChat(); return; }
   if (handleSettingsBack()) return;
   if (isMetaAiOpen()) { closeMetaAi(); return; }
-  if (isChatInfoOpen()) { closeChatInfo(); return; }
+  if (isChatInfoOpen()) { closeChatInfo(true); return; }
   if (state.selectMode) { setSelectMode(false); return; }
   if (state.currentJid && isTouchDevice()) closeChat(true);
 });
@@ -532,6 +554,7 @@ initModals({
   onOpenChat: openChat,
   onPlaceCall: (jid, opts) => placeCall(jid, opts),
   onOpenContactInfo: (jid) => openChatInfo(jid),
+  onHistoryBack: safeHistoryBack,
   onStatusPosted: () => { loadUpdates().then(syncHeadStatusRing); loadChats(); },
   onStatusViewed: () => { loadUpdates().then(syncHeadStatusRing); loadChats(true); },
   onRenderMessages: renderMessages,
@@ -541,6 +564,12 @@ initChatInfo({
   onOpenChat: openChat,
   onOpenStatus: openStatusViewer,
   onCloseChat: () => closeChat(false),
+  onCloseInfo: (fromPopState) => {
+    if (!fromPopState && isTouchDevice() && history.state?.chatInfo) {
+      safeHistoryBack();
+    }
+    restoreStatusViewerIfPending('info');
+  },
   onOpenSearch: openInChatSearch,
   onToggleSelectMode: setSelectMode,
   onToggleBlock: toggleBlockCurrent,

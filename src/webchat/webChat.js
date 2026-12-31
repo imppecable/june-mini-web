@@ -12003,6 +12003,7 @@ function attachChatUI(app, deps) {
             const body = req.body || {};
             const jid = typeof body.jid === 'string' ? body.jid : (typeof body.fromJid === 'string' ? body.fromJid : '');
             const toJid = body.toJid;
+            const stripCaption = Boolean(body.stripCaption);
             const msgIds = Array.isArray(body.msgIds)
                 ? body.msgIds
                 : (typeof body.msgId === 'string' && body.msgId ? [body.msgId] : []);
@@ -12035,7 +12036,7 @@ function attachChatUI(app, deps) {
                                     contextInfo: fwdCtx,
                                 };
                                 if (media.kind !== 'audio') {
-                                    const capText = media.caption || '';
+                                    const capText = stripCaption ? '' : (media.caption || '');
                                     if (capText) payload.caption = capText;
                                 } else {
                                     payload.ptt = Boolean(inner?.audioMessage?.ptt);
@@ -12066,7 +12067,25 @@ function attachChatUI(app, deps) {
                     }
                     const found = findStored(jid, id);
                     if (!found) { failed++; continue; }
-                    const sent = await sock.sendMessage(toJid, { forward: found.msg });
+                    let forwardMsg = found.msg;
+                    if (stripCaption && forwardMsg?.message) {
+                        try {
+                            const cloned = JSON.parse(JSON.stringify(forwardMsg));
+                            const m = cloned.message;
+                            for (const k of ['imageMessage', 'videoMessage', 'documentMessage']) {
+                                if (m[k] && typeof m[k].caption === 'string') m[k].caption = '';
+                            }
+                            if (m.ephemeralMessage?.message) {
+                                for (const k of ['imageMessage', 'videoMessage', 'documentMessage']) {
+                                    if (m.ephemeralMessage.message[k] && typeof m.ephemeralMessage.message[k].caption === 'string') {
+                                        m.ephemeralMessage.message[k].caption = '';
+                                    }
+                                }
+                            }
+                            forwardMsg = cloned;
+                        } catch (_) {}
+                    }
+                    const sent = await sock.sendMessage(toJid, { forward: forwardMsg });
                     afterOutgoing(toJid, sent);
                     forwarded++;
                 } catch (_) { failed++; }

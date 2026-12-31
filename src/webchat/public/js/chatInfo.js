@@ -1,7 +1,7 @@
 // Chat Header 3-Dot Menu & Right-Hand Contact Info / Group Info Drawer
 import { $, el, fmtTime, fmtBytes, createAvatar, toast } from './dom.js';
 import { api, postJson } from './api.js';
-import { state } from './state.js';
+import { state, isTouchDevice } from './state.js';
 import { iconHtml } from './icons.js';
 
 let callbacks = {};
@@ -345,12 +345,16 @@ export function isChatInfoOpen() {
   return !!state.infoOpen;
 }
 
-export function closeChatInfo() {
+export function closeChatInfo(fromPopState = false, { silent = false } = {}) {
+  const wasOpen = state.infoOpen;
   state.infoOpen = false;
   subView = null;
   const drawer = $('chat-info-drawer');
   if (drawer) drawer.hidden = true;
   $('app')?.classList.remove('info-open');
+  if (wasOpen && !silent) {
+    callbacks.onCloseInfo?.(fromPopState);
+  }
 }
 
 export async function openChatInfo(jid, opts = {}) {
@@ -378,6 +382,15 @@ export async function openChatInfo(jid, opts = {}) {
   drawer.hidden = false;
   $('app')?.classList.add('info-open');
   if (titleEl) titleEl.textContent = isGroup ? 'Group info' : (isChannel ? 'Channel info' : 'Contact info');
+  const closeBtn = $('ci-close');
+  if (closeBtn && isTouchDevice()) {
+    closeBtn.innerHTML = iconHtml('back');
+    closeBtn.setAttribute('aria-label', 'Back');
+    closeBtn.title = 'Back';
+  }
+  if (isTouchDevice() && history.state?.chatInfo !== targetJid) {
+    try { history.pushState({ chatInfo: targetJid }, ''); } catch (_) {}
+  }
 
   if (!state.infoData || state.infoData.jid !== targetJid || opts.force) {
     body.innerHTML = `<div class="ci-loading"><span class="spinner"></span><span>Loading info…</span></div>`;
@@ -418,9 +431,10 @@ function restoreMainDrawerHeader() {
   }
   if (closeBtn) {
     delete closeBtn.dataset.subBack;
-    closeBtn.innerHTML = iconHtml('close');
-    closeBtn.setAttribute('aria-label', 'Close');
-    closeBtn.title = 'Close';
+    const isTouch = isTouchDevice();
+    closeBtn.innerHTML = iconHtml(isTouch ? 'back' : 'close');
+    closeBtn.setAttribute('aria-label', isTouch ? 'Back' : 'Close');
+    closeBtn.title = isTouch ? 'Back' : 'Close';
   }
 }
 

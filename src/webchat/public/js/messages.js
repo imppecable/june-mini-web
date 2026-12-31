@@ -522,7 +522,7 @@ function bindSelectBar() {
     if (!ids.length) return;
     const first = findCurrentMsgById(ids[0]);
     setSelectMode(false);
-    if (first) callbacks.onForward(first);
+    if (first) callbacks.onForward({ ...first, msgIds: ids, multiCount: ids.length });
   });
 
   $('select-del')?.addEventListener('click', () => {
