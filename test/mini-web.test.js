@@ -7903,6 +7903,130 @@ test('37. Native WhatsApp PTT voice notes (16kHz SILK code-3 OGG/Opus + mediaCac
     }
 });
 
+test('38. Main WhatsApp Calls tab grouping parity (Wifey (8) mixed incoming/outgoing non-missed, Hope (5) video, declined vs missed arrows, day boundaries & full clock timestamps)', async () => {
+    const pubDir = path.join(__dirname, '..', 'src', 'webchat', 'public');
+    const chatListSrc = fs.readFileSync(path.join(pubDir, 'js', 'chatList.js'), 'utf8');
+    const domSrc = fs.readFileSync(path.join(pubDir, 'js', 'dom.js'), 'utf8');
+    const iconsSrc = fs.readFileSync(path.join(pubDir, 'js', 'icons.js'), 'utf8');
+
+    // Extract & execute the exact groupConsecutiveCalls + helpers from chatList.js
+    const helperMatch = chatListSrc.match(/function callDayKey[\s\S]*?export function groupConsecutiveCalls[\s\S]*?\n\}/);
+    assert.ok(helperMatch, 'chatList.js exports groupConsecutiveCalls with callDayKey & callVisualBucket');
+    const groupFn = new Function(`${helperMatch[0].replace(/^export\s+/m, '')}; return groupConsecutiveCalls;`)();
+
+    const day1 = new Date(2026, 11, 30, 22, 47).getTime();
+    const t = (h, m) => new Date(2026, 11, 30, h, m).getTime();
+    const prevDay = new Date(2026, 11, 29, 22, 0).getTime();
+    const wifey = '2348011111111@s.whatsapp.net';
+    const hope = '2348022222222@s.whatsapp.net';
+
+    // Exact call sequence matching Main WhatsApp screenshot rows 1..11
+    const rawCalls = [
+        { jid: wifey, direction: 'incoming', outcome: 'missed', isVideo: false, ts: day1 },
+        { jid: wifey, direction: 'incoming', outcome: 'answered', isVideo: false, durationSecs: 8, ts: t(22, 39) },
+        { jid: wifey, direction: 'incoming', outcome: 'declined', isVideo: false, ts: t(22, 30) },
+        { jid: wifey, direction: 'incoming', outcome: 'answered', isVideo: false, durationSecs: 56, ts: t(21, 13) },
+        { jid: wifey, direction: 'incoming', outcome: 'missed', isVideo: false, ts: t(21, 11) },
+        { jid: wifey, direction: 'incoming', outcome: 'missed', isVideo: false, ts: t(21, 10) },
+        { jid: wifey, direction: 'outgoing', outcome: 'answered', isVideo: false, durationSecs: 180, ts: t(20, 55) },
+        { jid: wifey, direction: 'incoming', outcome: 'missed', isVideo: false, ts: t(20, 54) },
+        // Wifey (8): 6 incoming answered + 1 outgoing no answer + 1 incoming 1s on same day
+        { jid: wifey, direction: 'incoming', outcome: 'answered', isVideo: false, ts: t(20, 53) },
+        { jid: wifey, direction: 'incoming', outcome: 'answered', isVideo: false, ts: t(20, 52) },
+        { jid: wifey, direction: 'incoming', outcome: 'answered', isVideo: false, ts: t(20, 51) },
+        { jid: wifey, direction: 'incoming', outcome: 'answered', isVideo: false, ts: t(20, 50) },
+        { jid: wifey, direction: 'incoming', outcome: 'answered', isVideo: false, ts: t(20, 49) },
+        { jid: wifey, direction: 'incoming', outcome: 'answered', isVideo: false, ts: t(20, 48) },
+        { jid: wifey, direction: 'outgoing', outcome: 'no answer', isVideo: false, ts: t(20, 47) },
+        { jid: wifey, direction: 'incoming', outcome: 'answered', isVideo: false, durationSecs: 1, ts: t(20, 46) },
+        // Wifey (2) missed + Wifey incoming 18s
+        { jid: wifey, direction: 'incoming', outcome: 'missed', isVideo: false, ts: t(18, 1) },
+        { jid: wifey, direction: 'incoming', outcome: 'missed', isVideo: false, ts: t(18, 0) },
+        { jid: wifey, direction: 'incoming', outcome: 'answered', isVideo: false, durationSecs: 18, ts: t(17, 58) },
+        // Hope (5) video calls (mixed incoming answered + outgoing no answer + outgoing answered)
+        { jid: hope, direction: 'incoming', outcome: 'answered', isVideo: true, durationSecs: 300, ts: t(16, 30) },
+        { jid: hope, direction: 'outgoing', outcome: 'no answer', isVideo: true, ts: t(16, 25) },
+        { jid: hope, direction: 'outgoing', outcome: 'answered', isVideo: true, durationSecs: 45, ts: t(16, 20) },
+        { jid: hope, direction: 'incoming', outcome: 'answered', isVideo: true, durationSecs: 12, ts: t(16, 15) },
+        { jid: hope, direction: 'outgoing', outcome: 'no answer', isVideo: true, ts: t(16, 10) },
+        // Previous day video call with Hope -> must NOT merge across calendar days!
+        { jid: hope, direction: 'incoming', outcome: 'answered', isVideo: true, durationSecs: 60, ts: prevDay },
+        // Voice call with Hope on same previous day -> must NOT merge across voice vs video!
+        { jid: hope, direction: 'incoming', outcome: 'answered', isVideo: false, durationSecs: 30, ts: prevDay - 60000 },
+    ];
+
+    const grouped = groupFn(rawCalls);
+    assert.deepEqual(
+        grouped.map((g) => [g.jid === wifey ? 'Wifey' : 'Hope', g.calls.length, g.outcome, g.isVideo]),
+        [
+            ['Wifey', 1, 'missed', false],
+            ['Wifey', 1, 'answered', false],
+            ['Wifey', 1, 'declined', false],
+            ['Wifey', 1, 'answered', false],
+            ['Wifey', 2, 'missed', false],
+            ['Wifey', 1, 'answered', false],
+            ['Wifey', 1, 'missed', false],
+            ['Wifey', 8, 'answered', false],
+            ['Wifey', 2, 'missed', false],
+            ['Wifey', 1, 'answered', false],
+            ['Hope', 5, 'answered', true],
+            ['Hope', 1, 'answered', true],
+            ['Hope', 1, 'answered', false],
+        ],
+        'Calls tab grouping matches Main WhatsApp row-for-row'
+    );
+
+    assert.ok(domSrc.includes('export function fmtCallTime'), 'dom.js exports fmtCallTime for date + clock time');
+    assert.ok(iconsSrc.includes('callArrowMissed') && iconsSrc.includes('callArrowIn') && iconsSrc.includes('callArrowOut'), 'icons.js includes crisp WhatsApp call arrows');
+
+    // Server-side: incoming REJECTED (callResult=1) persists as "declined" (distinct from MISSED=4)
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-t38-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        maxSessions: 5,
+        socketFactory: mock.factory,
+        silent: true,
+    });
+    try {
+        const base = `http://127.0.0.1:${srv.port}`;
+        const phone = '2348055667788';
+        const pairRes = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'TestPassword38!' },
+        });
+        const sock = mock.sockets.get(phone);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
+        sock.ev.emit('connection.update', { connection: 'open' });
+        const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pairRes.json.pairToken } });
+        const cookie = claim.cookie;
+        await new Promise((r) => setTimeout(r, 60));
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        sock.ev.emit('messaging-history.set', {
+            chats: [],
+            contacts: [],
+            messages: [],
+            callLogRecords: [
+                { callId: 'C38_MISSED', callCreatorJid: wifey, isIncoming: true, isVideo: false, callResult: 4, startTime: nowSec - 100, duration: 0 },
+                { callId: 'C38_DECLINED', callCreatorJid: wifey, isIncoming: true, isVideo: false, callResult: 1, startTime: nowSec - 200, duration: 0 },
+            ],
+        });
+        await new Promise((r) => setTimeout(r, 100));
+
+        const callsRes = await reqJson(base, '/api/calls', { cookie });
+        assert.equal(callsRes.status, 200);
+        const byId = new Map((callsRes.json.calls || []).map((c) => [c.id, c]));
+        assert.equal(byId.get('C38_MISSED')?.outcome, 'missed', 'incoming MISSED stays missed');
+        assert.equal(byId.get('C38_DECLINED')?.outcome, 'declined', 'incoming REJECTED stored as declined');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

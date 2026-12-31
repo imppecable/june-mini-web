@@ -3358,7 +3358,7 @@ function attachChatUI(app, deps) {
                 } else if (rawRes === 4 || rawRes === 'MISSED') {
                     outcome = outgoing ? 'no answer' : 'missed';
                 } else if (rawRes === 1 || rawRes === 'REJECTED') {
-                    outcome = outgoing ? 'rejected' : 'missed';
+                    outcome = outgoing ? 'rejected' : 'declined';
                 } else if (
                     rawRes === 2 || rawRes === 'CANCELLED' ||
                     rawRes === 6 || rawRes === 'UNAVAILABLE' ||
@@ -10480,7 +10480,7 @@ function attachChatUI(app, deps) {
         const activeStatusMap = buildActiveStatusMap(Date.now() - STATUS_WINDOW_MS);
         const rows = [];
         const seen = new Set();
-        for (const c of chatStore.listCalls(150)) {
+        for (const c of chatStore.listCalls(300)) {
             const canon = canonicalChat(c.jid) || c.jid;
             if (!canon || canon === 'status@broadcast' || canon.endsWith('@newsletter')) continue;
             // You cannot call yourself — filter out any legacy mirror rows attributed to self-chat.
@@ -10506,7 +10506,7 @@ function attachChatUI(app, deps) {
                 hasStatus: !!st,
                 statusViewed: !!st && st.unread === 0,
             });
-            if (rows.length >= 100) break;
+            if (rows.length >= 250) break;
         }
         res.json({ ok: true, calls: rows });
     });
@@ -13178,8 +13178,9 @@ function attachChatUI(app, deps) {
             } else if (call.status === 'timeout') {
                 finalOutcome = wasAccepted ? 'answered' : (outgoing ? 'no answer' : 'missed');
             } else if (call.status === 'reject') {
-                // Incoming rejects (cancelled by caller or declined on primary phone) show as missed in WhatsApp.
-                finalOutcome = wasAccepted ? 'answered' : (outgoing ? 'rejected' : 'missed');
+                // Distinguish caller-cancelled (missed) vs user-declined incoming calls.
+                const wasCancelled = reason === 'cancel' || reason === 'cancelled' || reason === 'timeout';
+                finalOutcome = wasAccepted ? 'answered' : (outgoing ? 'rejected' : (wasCancelled ? 'missed' : 'declined'));
             } else if (call.status === 'terminate') {
                 if (wasAccepted) {
                     entry.accepted = true;

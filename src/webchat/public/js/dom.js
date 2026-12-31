@@ -55,6 +55,23 @@ export function fmtWaLastSeen(ts) {
   return `on ${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} at ${t}`;
 }
 
+// Exact Main WhatsApp Calls tab format: "Today, 1:15 AM", "Yesterday, 10:47 PM", "Dec 29, 8:53 PM"
+export function fmtCallTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const now = new Date();
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (ts >= startToday) return `Today, ${t}`;
+  if (ts >= startToday - 86400000) return `Yesterday, ${t}`;
+  const datePart = d.toLocaleDateString([], {
+    month: 'short',
+    day: 'numeric',
+    ...(d.getFullYear() !== now.getFullYear() ? { year: 'numeric' } : {}),
+  });
+  return `${datePart}, ${t}`;
+}
+
 export function dayLabel(ts) {
   if (!ts) return '';
   const d = new Date(ts);

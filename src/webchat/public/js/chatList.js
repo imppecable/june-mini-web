@@ -1,7 +1,7 @@
 // Keyed Chat List, Search, Filter Pills, Swipe Actions, Calls & Updates Tabs
 
 import { api, postJson } from './api.js';
-import { $, el, fmtChatTime, fmtTime, createAvatar, updateAvatar, preloadAvatar, preloadAvatarsBatch, toast } from './dom.js';
+import { $, el, fmtChatTime, fmtTime, fmtCallTime, createAvatar, updateAvatar, preloadAvatar, preloadAvatarsBatch, toast } from './dom.js';
 import { iconHtml } from './icons.js';
 import { setFormattedSingleLine } from './format.js';
 import { state } from './state.js';
@@ -1048,23 +1048,40 @@ function formatCallTabDuration(secs) {
   return `${rem} sec`;
 }
 
+function callDayKey(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+// Match Main WhatsApp Calls tab visual buckets:
+// - 'in-missed': incoming missed/unanswered call (red name + bounced missed arrow)
+// - 'in-declined': incoming declined/rejected call (red name + straight red incoming arrow)
+// - 'normal': incoming answered + all outgoing calls (answered or unanswered; never red)
+function callVisualBucket(c) {
+  if (c.direction !== 'outgoing') {
+    if (c.outcome === 'declined' || c.outcome === 'rejected') return 'in-declined';
+    if (c.outcome === 'missed' || c.outcome === 'no answer' || c.outcome === 'busy') return 'in-missed';
+  }
+  return 'normal';
+}
+
 /**
- * WhatsApp collapses consecutive calls to the same person that share direction,
- * media type and state (e.g. five unanswered video calls) into one row with the
- * count in parentheses — "Hope (5)". Our list used to print every single call,
- * so the same contact could fill the whole tab.
+ * Main WhatsApp collapses consecutive calls with the same contact, same media
+ * type (voice vs video), same calendar day, and same missed-state bucket into
+ * one row with the count in parentheses — e.g. "Wifey (8)", "Hope (5)",
+ * "Wifey (2)" — using the newest call's direction arrow and timestamp.
  */
-function groupConsecutiveCalls(calls) {
-  const isMissed = (c) => c.outcome === 'missed' || c.outcome === 'no answer' || c.outcome === 'declined' || c.outcome === 'busy';
+export function groupConsecutiveCalls(calls) {
   const out = [];
   for (const c of calls || []) {
     const last = out[out.length - 1];
     if (
       last &&
       last.jid === c.jid &&
-      last.direction === c.direction &&
       Boolean(last.isVideo) === Boolean(c.isVideo) &&
-      isMissed(last) === isMissed(c)
+      callVisualBucket(last) === callVisualBucket(c) &&
+      callDayKey(last.ts) === callDayKey(c.ts)
     ) {
       last.calls.push(c);
       continue;
@@ -1085,30 +1102,40 @@ export function renderCalls() {
   box.appendChild(el('div', 'list-section-head', 'Recent'));
   for (const c of groupConsecutiveCalls(state.calls)) {
     const count = c.calls.length;
+    const bucket = callVisualBucket(c);
+    const isRed = bucket === 'in-missed' || bucket === 'in-declined';
     const row = el('div', 'call-row');
     // WhatsApp never draws the status ring in the Calls tab — a call row is a
     // call row. Tap targets for status live in the Updates tab only.
     const av = createAvatar(c.jid, c.name || c.number);
     row.appendChild(av);
     const meta = el('div', 'call-meta');
-    const missed = c.outcome === 'missed' || c.outcome === 'no answer' || c.outcome === 'declined';
-    const incomingMissed = missed && c.direction !== 'outgoing';
     const nameText = (c.name || c.number) + (count > 1 ? ` (${count})` : '');
-    meta.appendChild(el('div', 'call-name' + (incomingMissed ? ' missed' : ''), nameText));
-    const dirLabel = c.direction === 'outgoing' ? '↗ Outgoing' : '↙ Incoming';
-    const kindLabel = c.isVideo ? 'video' : 'voice';
+    meta.appendChild(el('div', 'call-name' + (isRed ? ' missed' : ''), nameText));
+
+    const sub = el('div', 'call-sub');
+    const arrowKey = bucket === 'in-missed'
+      ? 'callArrowMissed'
+      : (c.direction === 'outgoing' ? 'callArrowOut' : 'callArrowIn');
+    const arrow = el('span', 'call-arrow' + (isRed ? ' missed' : ''));
+    arrow.innerHTML = iconHtml(arrowKey);
+    sub.appendChild(arrow);
+
+    const timeText = fmtCallTime(c.ts) || fmtChatTime(c.ts) || fmtTime(c.ts);
     const durLabel = formatCallTabDuration(c.durationSecs);
-    const detail = durLabel || (
-      c.outcome === 'in_call' ? 'In call'
-        : c.outcome === 'answered_elsewhere' ? 'Answered on another device'
-        : c.outcome === 'no answer' ? 'No answer'
-        : c.outcome
-    );
-    meta.appendChild(el('div', 'call-sub' + (incomingMissed ? ' missed' : ''), `${dirLabel} ${kindLabel} · ${detail}`));
+    let extra = '';
+    if (c.outcome === 'in_call') extra = 'In call';
+    else if (durLabel) extra = durLabel;
+    else if (c.outcome === 'answered_elsewhere') extra = 'Answered elsewhere';
+    else if (count === 1 && c.direction === 'outgoing' && c.outcome === 'no answer') extra = 'No answer';
+    else if (count === 1 && bucket === 'in-declined') extra = 'Declined';
+    sub.appendChild(el('span', 'call-sub-txt', extra ? `${timeText} · ${extra}` : timeText));
+    meta.appendChild(sub);
+
     const right = el('div', 'call-right');
     const typeIco = document.createElement('button');
     typeIco.type = 'button';
-    typeIco.className = 'call-type-ico call-type-btn' + (incomingMissed ? ' missed' : '');
+    typeIco.className = 'call-type-ico call-type-btn';
     typeIco.title = c.isVideo ? 'Video call' : 'Voice call';
     typeIco.setAttribute('aria-label', c.isVideo ? `Video call ${c.name || c.number}` : `Voice call ${c.name || c.number}`);
     typeIco.innerHTML = iconHtml(c.isVideo ? 'mediaVideo' : 'mediaCall');
@@ -1122,7 +1149,7 @@ export function renderCalls() {
     } else {
       typeIco.disabled = true;
     }
-    right.append(el('div', 'call-time', fmtChatTime(c.ts) || fmtTime(c.ts)), typeIco);
+    right.appendChild(typeIco);
     row.append(meta, right);
     row.addEventListener('click', () => callbacks.onOpenChat(c.jid, c.name, !!c.isGroup));
     box.appendChild(row);
