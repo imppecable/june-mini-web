@@ -91,8 +91,12 @@ function createMessageStore({ maxChats = 120, maxPerChat = 150, getSelfJids = nu
             }
             // Update in place if already present so re-storing an outgoing command
             // (e.g. POST /api/send after messages.upsert + bot reply) NEVER moves it
-            // behind messages that arrived after it!
-            bucket.set(id, msg);
+            // behind messages that arrived after it. Also never overwrite an already
+            // captured message body with an empty revoke/stub frame.
+            const prev = bucket.get(id);
+            if (!(prev?.message && !msg?.message)) {
+                bucket.set(id, msg);
+            }
             while (bucket.size > maxPerChat) {
                 const drop = bucket.keys().next().value;
                 if (drop) bucket.delete(drop);

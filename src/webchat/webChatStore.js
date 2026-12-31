@@ -327,7 +327,12 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             from_me   = excluded.from_me,
             sender    = CASE WHEN excluded.sender <> '' THEN excluded.sender ELSE webchat_messages.sender END,
             push_name = CASE WHEN excluded.push_name <> '' THEN excluded.push_name ELSE webchat_messages.push_name END,
-            text      = CASE WHEN excluded.text <> '' THEN excluded.text ELSE webchat_messages.text END,
+            text      = CASE
+                            WHEN excluded.text <> ''
+                             AND NOT (webchat_messages.text <> '' AND excluded.text = 'This message was deleted')
+                            THEN excluded.text
+                            ELSE webchat_messages.text
+                        END,
             ts        = CASE WHEN webchat_messages.ts > 0 THEN webchat_messages.ts ELSE excluded.ts END`
     );
     const searchStmt = db.prepare(

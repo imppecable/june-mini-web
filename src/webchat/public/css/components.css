@@ -1313,6 +1313,110 @@
   color: var(--text-secondary);
 }
 
+.deleted-recover-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  padding: 4px 10px;
+  border: 1px solid rgba(37, 211, 102, 0.35);
+  border-radius: 999px;
+  background: rgba(37, 211, 102, 0.12);
+  color: var(--accent, #25d366);
+  font-style: normal;
+  font-size: 0.74rem;
+  font-weight: 600;
+  line-height: 1.25;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+}
+
+.deleted-recover-btn:hover {
+  background: rgba(37, 211, 102, 0.22);
+  border-color: rgba(37, 211, 102, 0.55);
+}
+
+.deleted-recover-btn:active {
+  transform: scale(0.97);
+}
+
+.deleted-recover-ico,
+.deleted-recovered-ico {
+  display: inline-flex;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.deleted-recover-ico svg,
+.deleted-recovered-ico svg {
+  width: 13px;
+  height: 13px;
+}
+
+.deleted-recovered-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  background: rgba(37, 211, 102, 0.14);
+  border: 1px solid rgba(37, 211, 102, 0.28);
+  font-style: normal;
+  font-size: 0.7rem;
+  line-height: 1.25;
+}
+
+.bubble.sticker-bubble .deleted-recovered-bar {
+  background: rgba(17, 27, 33, 0.84);
+  border-color: rgba(37, 211, 102, 0.36);
+  backdrop-filter: blur(6px);
+  border-radius: 999px;
+  padding: 4px 10px;
+}
+
+[data-theme="light"] .bubble.sticker-bubble .deleted-recovered-bar {
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
+}
+
+.deleted-recovered-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent, #25d366);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.deleted-hide-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 1px 4px;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.deleted-hide-btn:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+[data-theme="light"] .deleted-recover-btn {
+  color: #008069;
+  border-color: rgba(0, 128, 105, 0.32);
+  background: rgba(0, 128, 105, 0.09);
+}
+
+[data-theme="light"] .deleted-recovered-tag {
+  color: #008069;
+}
+
 .bubble.notice-msg {
   font-size: 0.84rem;
   color: var(--text-secondary);

@@ -210,6 +210,52 @@ function preloadEntryToSnapshot(entry) {
   };
 }
 
+// Client-side set of deleted message IDs the user chose to reveal in place.
+const revealedDeletedIds = new Set();
+
+export function hasRecoverableDeletedContent(m) {
+  if (!m || !m.deleted) return false;
+  if (
+    m.media ||
+    m.viewOnce ||
+    m.poll ||
+    m.event ||
+    (Array.isArray(m.contacts) && m.contacts.length) ||
+    m.callLog ||
+    m.groupInvite ||
+    m.statusMention
+  ) {
+    return true;
+  }
+  const t = String(m.text || '').trim();
+  if (!t) return false;
+  if (/^(this message was deleted|you deleted this message|message deleted|· unsupported message ·)$/i.test(t)) {
+    return false;
+  }
+  return true;
+}
+
+export function deletedRecoveryLabel(m) {
+  const kind = m?.media?.kind || '';
+  if (kind === 'sticker') return 'Recover sticker';
+  if (kind === 'image') return 'Recover photo';
+  if (kind === 'video') return m?.media?.ptv ? 'Recover video note' : 'Recover video';
+  if (kind === 'audio') return m?.media?.ptt ? 'Recover voice note' : 'Recover audio';
+  if (kind === 'document') return 'Recover document';
+  if (m?.viewOnce) return 'Recover view once';
+  if (m?.poll) return 'Recover poll';
+  return 'Recover message';
+}
+
+function toggleRecoverDeleted(m) {
+  const id = m?.id ? String(m.id) : '';
+  if (!id) return;
+  if (revealedDeletedIds.has(id)) revealedDeletedIds.delete(id);
+  else revealedDeletedIds.add(id);
+  lastMemorySig = '';
+  renderMessages(false);
+}
+
 // Chronological message sort with sub-second arrival sequence + causal quote-order repair.
 // Guarantees rapid bot replies (same WhatsApp 1-second timestamp) NEVER render above the command!
 export function sortMessageDtos(list) {
@@ -1146,9 +1192,9 @@ export function applyLiveMessageDelete(jid, msgId) {
     let hit = false;
     for (const m of list || []) {
       if (m && m.id === id) {
+        // Keep captured text/media intact on the DTO so the user can tap "Recover"
+        // right away without waiting for a reload (still renders as deleted by default).
         m.deleted = true;
-        m.text = '';
-        m.media = null;
         hit = true;
       }
     }
@@ -1535,6 +1581,7 @@ function rowSignature(m, cont) {
     m.callLog ? [m.callLog.outcome, m.callLog.durationSecs || 0, !!m.callLog.isVideo, !!m.callLog.missed] : null,
     m.groupInvite ? [m.groupInvite.code, m.groupInvite.name, !!m.groupInvite.urlOnly, !!m.groupInvite.thumbnail] : null,
     isJoinReqSys && state.groupAmAdmin && !state.currentSuspended ? 1 : 0,
+    !!(m.deleted && m.id && revealedDeletedIds.has(String(m.id))),
   ]);
 }
 
@@ -1807,14 +1854,19 @@ function buildMessageRow(m, cont) {
     }, true);
   }
 
+  const isDeleted = !!m.deleted;
+  const canRecoverDeleted = isDeleted && hasRecoverableDeletedContent(m);
+  const isRecoveredDeleted = !!(canRecoverDeleted && m.id && revealedDeletedIds.has(String(m.id)));
+  const hideDeleted = isDeleted && !isRecoveredDeleted;
+
   const isStandaloneSticker = !!(
-    m.media && m.media.kind === 'sticker' && !m.viewOnce && !m.text && !m.quoted && !m.forwarded && !m.deleted
+    m.media && m.media.kind === 'sticker' && !m.viewOnce && !m.text && !m.quoted && !m.forwarded && !hideDeleted
   );
   const isQuotedSticker = !!(
-    m.media && m.media.kind === 'sticker' && !m.viewOnce && !m.text && !m.deleted && !isStandaloneSticker
+    m.media && m.media.kind === 'sticker' && !m.viewOnce && !m.text && !hideDeleted && !isStandaloneSticker
   );
   const isPtv = !!(
-    m.media && m.media.kind === 'video' && m.media.ptv && !m.viewOnce && !m.deleted
+    m.media && m.media.kind === 'video' && m.media.ptv && !m.viewOnce && !hideDeleted
   );
   const isStandalonePtv = !!(
     isPtv && !m.text && !m.quoted && !m.forwarded
@@ -1823,13 +1875,30 @@ function buildMessageRow(m, cont) {
     'div',
     'bubble' +
       (m.pending ? ' is-pending' : '') +
-      (m.deleted ? ' deleted' : '') +
+      (hideDeleted ? ' deleted' : '') +
+      (isRecoveredDeleted ? ' deleted-recovered' : '') +
       (m.notice ? ' notice-msg' : '') +
       (isStandaloneSticker ? ' sticker-bubble' : '') +
       (isQuotedSticker ? ' quoted-sticker-bubble' : '') +
       (isStandalonePtv ? ' ptv-bubble' : '')
   );
   attachSwipeReply(row, bubble, m);
+
+  if (isRecoveredDeleted) {
+    const recBar = el('div', 'deleted-recovered-bar');
+    const tag = el('span', 'deleted-recovered-tag');
+    const ico = el('span', 'deleted-recovered-ico');
+    ico.innerHTML = iconHtml('eye');
+    tag.append(ico, document.createTextNode('Deleted · Recovered'));
+    const hideBtn = el('button', 'deleted-hide-btn', 'Hide');
+    hideBtn.type = 'button';
+    hideBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      toggleRecoverDeleted(m);
+    });
+    recBar.append(tag, hideBtn);
+    bubble.appendChild(recBar);
+  }
 
   if (showSenderHeader) {
     const colorKey = (hasRealSender ? (m.avatarJid || m.sender) : m.pushName) || '';
@@ -1858,7 +1927,7 @@ function buildMessageRow(m, cont) {
     }
   }
 
-  if (m.forwarded && !m.deleted) {
+  if (m.forwarded && !hideDeleted) {
     const fwdEl = el('div', 'msg-fwd');
     const fwdIco = el('span', 'msg-fwd-ico');
     fwdIco.innerHTML = iconHtml('forwardSmall');
@@ -1866,9 +1935,9 @@ function buildMessageRow(m, cont) {
     bubble.appendChild(fwdEl);
   }
 
-  if (m.question && m.question.kind === 'reply' && !m.deleted) {
+  if (m.question && m.question.kind === 'reply' && !hideDeleted) {
     bubble.appendChild(renderQuestionReplyBox(m.question));
-  } else if (m.quoted && !m.deleted) {
+  } else if (m.quoted && !hideDeleted) {
     const q = el('div', 'quote-card');
     if (m.quoted.id && !String(m.quoted.id).startsWith('ABOUT-')) {
       q.addEventListener('click', (ev) => { ev.stopPropagation(); jumpToMessage(m.quoted.id); });
@@ -1904,31 +1973,31 @@ function buildMessageRow(m, cont) {
     bubble.appendChild(q);
   }
 
-  if (m.poll && !m.deleted) {
+  if (m.poll && !hideDeleted) {
     bubble.appendChild(renderPoll(m));
-  } else if (m.event && !m.deleted) {
+  } else if (m.event && !hideDeleted) {
     bubble.appendChild(renderEventCard(m));
-  } else if (m.contacts && m.contacts.length && !m.deleted) {
+  } else if (m.contacts && m.contacts.length && !hideDeleted) {
     bubble.appendChild(renderContactCard(m));
-  } else if (m.callLog && !m.deleted) {
+  } else if (m.callLog && !hideDeleted) {
     bubble.classList.add('call-bubble');
     bubble.appendChild(renderCallLogCard(m));
-  } else if (m.statusMention && !m.deleted) {
+  } else if (m.statusMention && !hideDeleted) {
     bubble.appendChild(renderStatusMentionCard(m));
-  } else if (m.groupInvite && !m.deleted) {
+  } else if (m.groupInvite && !hideDeleted) {
     bubble.appendChild(renderGroupInviteCard(m));
     if (!m.groupInvite.urlOnly && m.text) {
       bubble.appendChild(renderBodyText(m.text, m.mentionMap));
     }
-  } else if (m.viewOnce && !m.deleted) {
+  } else if (m.viewOnce && !hideDeleted) {
     bubble.appendChild(renderViewOnce(m));
-  } else if (m.media && m.media.kind === 'audio' && !m.deleted) {
+  } else if (m.media && m.media.kind === 'audio' && !hideDeleted) {
     bubble.classList.add('voice-bubble');
     bubble.appendChild(renderVoicePlayer(m));
   } else if (isPtv) {
     bubble.appendChild(renderVideoNote(m));
     if (m.text) bubble.appendChild(renderBodyText(m.text, m.mentionMap));
-  } else if (m.media && !m.deleted) {
+  } else if (m.media && !hideDeleted) {
     if (isStandaloneSticker && !m.pending) {
       const stStage = el('div', 'sticker-stage');
       stStage.appendChild(renderMedia(m));
@@ -1950,18 +2019,30 @@ function buildMessageRow(m, cont) {
     }
     if (m.text) bubble.appendChild(renderBodyText(m.text, m.mentionMap));
   } else {
-    if (m.linkPreview && !m.deleted) {
+    if (m.linkPreview && !hideDeleted) {
       bubble.appendChild(renderLinkPreviewCard(m.linkPreview));
     }
-    bubble.appendChild(renderBodyText(m.deleted ? 'This message was deleted' : (m.text || ''), m.deleted ? null : m.mentionMap));
+    bubble.appendChild(renderBodyText(hideDeleted ? 'This message was deleted' : (m.text || ''), hideDeleted ? null : m.mentionMap));
+    if (hideDeleted && canRecoverDeleted) {
+      const recBtn = el('button', 'deleted-recover-btn');
+      recBtn.type = 'button';
+      const recIco = el('span', 'deleted-recover-ico');
+      recIco.innerHTML = iconHtml('eye');
+      recBtn.append(recIco, el('span', '', deletedRecoveryLabel(m)));
+      recBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        toggleRecoverDeleted(m);
+      });
+      bubble.appendChild(recBtn);
+    }
   }
 
-  const embedsOwnMeta = (m.callLog && !m.deleted) || (m.media && m.media.kind === 'audio' && !m.deleted);
+  const embedsOwnMeta = (m.callLog && !hideDeleted) || (m.media && m.media.kind === 'audio' && !hideDeleted);
   if (!embedsOwnMeta) {
     bubble.appendChild(renderMeta(m));
   }
 
-  if (m.question && m.question.kind === 'question' && !m.deleted) {
+  if (m.question && m.question.kind === 'question' && !hideDeleted) {
     const respLabel = m.channelResponses > 0
       ? `View responses (${formatCompactCount(m.channelResponses)})`
       : (state.channelCanPost ? 'View responses' : 'View question');
@@ -1974,12 +2055,12 @@ function buildMessageRow(m, cont) {
     bubble.appendChild(qFoot);
   }
 
-  if (!isChannel && m.reactions && m.reactions.length && !m.deleted) {
+  if (!isChannel && m.reactions && m.reactions.length && !hideDeleted) {
     row.classList.add('has-reactions');
     bubble.appendChild(renderReactions(m));
   }
 
-  if (m.groupInvite && m.groupInvite.code && !m.deleted) {
+  if (m.groupInvite && m.groupInvite.code && !hideDeleted) {
     const joinWrap = el('div', 'bubble-action-wrap');
     const joinBtn = el('button', 'bubble-action-btn', 'Join group');
     joinBtn.type = 'button';
@@ -2003,7 +2084,7 @@ function buildMessageRow(m, cont) {
     });
     joinWrap.appendChild(joinBtn);
     bubble.appendChild(joinWrap);
-  } else if (m.channel && m.channel.jid && !m.deleted) {
+  } else if (m.channel && m.channel.jid && !hideDeleted) {
     const chanWrap = el('div', 'bubble-action-wrap');
     const chanBtn = el('button', 'bubble-action-btn', 'View channel');
     chanBtn.type = 'button';
@@ -3939,10 +4020,19 @@ function openMessageContext(m, bubble) {
     menu.appendChild(btn);
   };
 
+  const canRecoverDel = !!(m.deleted && hasRecoverableDeletedContent(m));
+  const isRecoveredDel = !!(canRecoverDel && m.id && revealedDeletedIds.has(String(m.id)));
+  const hideDel = !!(m.deleted && !isRecoveredDel);
+
+  if (canRecoverDel) {
+    addItem(isRecoveredDel ? 'eyeOff' : 'eye', isRecoveredDel ? 'Hide deleted' : deletedRecoveryLabel(m), () => {
+      toggleRecoverDeleted(m);
+    });
+  }
   if (!m.deleted && !m.history && !state.readOnly && !state.currentBlocked) {
     addItem('reply', 'Reply', () => callbacks.onReply(m));
   }
-  if (m.text && !m.deleted) {
+  if (m.text && !hideDel) {
     addItem('copy', 'Copy', async () => {
       const ok = await copyToClipboard(m.text);
       toast(ok ? 'Copied to clipboard' : 'Copy unavailable');
@@ -3951,7 +4041,7 @@ function openMessageContext(m, bubble) {
   if (showRx && expandReactions) {
     addItem('emoji', 'React', () => expandReactions(), { keepOpen: true });
   }
-  if (!m.deleted && !m.history) {
+  if (!hideDel && !m.history) {
     addItem('forward', 'Forward', () => callbacks.onForward(m));
   }
   const canEdit = m.fromMe && !m.deleted && !m.media && !m.poll && !m.history && m.ts && (Date.now() - m.ts < MY_EDIT_MS);
@@ -3976,10 +4066,10 @@ function openMessageContext(m, bubble) {
       } catch (err) { toast(err.message || 'Star failed'); }
     });
   }
-  if (m.media && !m.deleted && !m.viewOnce && m.id) {
+  if (m.media && !hideDel && !m.viewOnce && m.id) {
     addItem('download', 'Download', () => {
       const a = document.createElement('a');
-      a.href = `/api/media?jid=${encodeURIComponent(state.currentJid)}&msgId=${encodeURIComponent(m.id)}`;
+      a.href = `/api/media?jid=${encodeURIComponent(state.currentJid)}&id=${encodeURIComponent(m.id)}&download=1`;
       a.download = m.media.fileName || `june-${m.media.kind || 'media'}-${m.id}`;
       document.body.appendChild(a);
       a.click();

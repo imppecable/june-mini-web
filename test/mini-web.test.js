@@ -9574,6 +9574,95 @@ test('47. Self-DM & Rapid Bot Command Ordering: monotonic seq (RAM + SQLite ON C
     }
 });
 
+test('48. In-Chat Deleted Message & Sticker Recovery: preserves raw sticker/text across revokes + tap-to-recover UI helpers', async () => {
+    const vm = require('vm');
+    const { createMessageStore } = require('../src/messageStore');
+    const { createWebChatStore } = require('../src/webchat/webChatStore');
+    const { slimMessage } = require('../src/webchat/webChatText');
+
+    const jid = '2348011112222@s.whatsapp.net';
+    const ram = createMessageStore({ maxChats: 20, maxPerChat: 50 });
+    const tsSec = Math.floor(Date.now() / 1000);
+    const stickerMsg = {
+        key: { remoteJid: jid, id: '3EB0STICKER0001', fromMe: false },
+        message: {
+            stickerMessage: {
+                url: 'https://mmg.whatsapp.net/o1/v/t62.15575-24/fake',
+                mimetype: 'image/webp',
+                mediaKey: Buffer.alloc(32, 7),
+                directPath: '/o1/v/t62.15575-24/fake',
+                fileLength: 12345,
+            },
+        },
+        messageTimestamp: tsSec,
+        pushName: 'Ayomide',
+    };
+    const textMsg = {
+        key: { remoteJid: jid, id: '3EB0TEXT0000002', fromMe: false },
+        message: { conversation: 'Secret message before delete' },
+        messageTimestamp: tsSec + 1,
+        pushName: 'Ayomide',
+    };
+
+    // 1. RAM store keeps rich sticker body even if a revoke stub arrives later for the same ID
+    ram.storeMessage(jid, stickerMsg);
+    ram.storeMessage(jid, { key: { remoteJid: jid, id: '3EB0STICKER0001', fromMe: false }, message: null, messageStubType: 1, messageTimestamp: tsSec });
+    assert.ok(ram.messages.get(jid).get('3EB0STICKER0001')?.message?.stickerMessage, 'RAM store preserves captured stickerMessage against empty revoke stub');
+
+    // 2. SQLite preserves raw sticker + original text across markIndexDeleted & revoke stub re-log
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-recover-'));
+    try {
+        const dbStore = createWebChatStore({
+            dbPath: path.join(tmpDir, 'webchat.sqlite'),
+            phonebookPath: path.join(tmpDir, 'phonebook.json'),
+            log: () => {},
+        });
+        await dbStore.ready;
+        dbStore.logMessage(stickerMsg);
+        dbStore.logMessage(textMsg);
+        dbStore.setMsgMeta(jid, '3EB0STICKER0001', { deleted: true });
+        dbStore.markIndexDeleted(jid, '3EB0STICKER0001');
+        dbStore.setMsgMeta(jid, '3EB0TEXT0000002', { deleted: true });
+        dbStore.markIndexDeleted(jid, '3EB0TEXT0000002');
+        // Simulate a HistorySync revoke stub arriving later for the deleted text
+        dbStore.logMessage({ key: { remoteJid: jid, id: '3EB0TEXT0000002', fromMe: false }, message: null, messageStubType: 1, messageTimestamp: tsSec + 1 });
+
+        const rawSticker = dbStore.getRaw(jid, '3EB0STICKER0001');
+        assert.ok(rawSticker?.message?.stickerMessage, 'webchat_raw keeps full deleted stickerMessage');
+        const dto = slimMessage(rawSticker, dbStore.getMsgMeta(jid, '3EB0STICKER0001'));
+        assert.strictEqual(dto.deleted, true);
+        assert.strictEqual(dto.media?.kind, 'sticker');
+
+        const pageRows = dbStore.pageBefore([jid], Number.MAX_SAFE_INTEGER, 10);
+        const textRow = pageRows.find((r) => r.id === '3EB0TEXT0000002');
+        assert.strictEqual(textRow?.text, 'Secret message before delete', 'Revoke stub text never overwrites captured original text');
+        dbStore.close();
+
+        // 3. Frontend helpers: hasRecoverableDeletedContent, deletedRecoveryLabel, live delete preservation & fixed /api/media?id= download link
+        const msgJs = fs.readFileSync(path.join(__dirname, '../src/webchat/public/js/messages.js'), 'utf8');
+        const fn1 = msgJs.match(/export function hasRecoverableDeletedContent\(m\)[\s\S]*?\n\}/);
+        const fn2 = msgJs.match(/export function deletedRecoveryLabel\(m\)[\s\S]*?\n\}/);
+        assert.ok(fn1 && fn2, 'messages.js exports recovery helpers');
+        const sb = {};
+        vm.runInNewContext(
+            `${fn1[0].replace(/^export\s+/, '')}\n${fn2[0].replace(/^export\s+/, '')}\nthis.hasRecoverableDeletedContent = hasRecoverableDeletedContent; this.deletedRecoveryLabel = deletedRecoveryLabel;`,
+            sb
+        );
+
+        assert.strictEqual(sb.hasRecoverableDeletedContent(dto), true, 'Deleted sticker with saved media is recoverable');
+        assert.strictEqual(sb.deletedRecoveryLabel(dto), 'Recover sticker');
+        assert.strictEqual(sb.hasRecoverableDeletedContent({ deleted: true, text: 'Secret message before delete' }), true, 'Deleted captured text is recoverable');
+        assert.strictEqual(sb.deletedRecoveryLabel({ deleted: true, text: 'Secret message before delete' }), 'Recover message');
+        assert.strictEqual(sb.hasRecoverableDeletedContent({ deleted: true, text: 'This message was deleted' }), false, 'Uncaptured revoke-only stub is not flagged recoverable');
+        assert.strictEqual(sb.hasRecoverableDeletedContent({ deleted: false, text: 'Normal' }), false);
+
+        assert.ok(!/m\.deleted = true;\s*m\.text = '';\s*m\.media = null;/.test(msgJs), 'applyLiveMessageDelete keeps captured text/media intact for immediate recovery');
+        assert.ok(msgJs.includes('&id=${encodeURIComponent(m.id)}&download=1'), 'Download context action uses /api/media?jid=...&id=...&download=1');
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
 
 
 
