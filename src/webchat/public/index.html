@@ -1230,13 +1230,22 @@
   </div>
 </aside>
 
-<!-- Active Live Call Dock + Expandable Full-Screen Video Stage -->
+<!-- Active Live Call Dock + Expandable Full-Screen Voice & Video Stage -->
 <aside id="voip-active-dock" class="voip-active-dock" role="region" aria-label="Active call" hidden>
   <div id="voip-video-stage" class="voip-video-stage" hidden>
     <canvas id="voip-remote-canvas" class="voip-remote-canvas" hidden></canvas>
     <div id="voip-video-placeholder" class="voip-video-placeholder">Waiting for video…</div>
     <video id="voip-local-video" class="voip-local-video" muted playsinline autoplay hidden></video>
-    <button id="voip-act-expand" class="voip-stage-btn" type="button" title="Full screen video" aria-label="Toggle full screen video" data-icon="expand"></button>
+  </div>
+  <div id="voip-voice-stage" class="voip-voice-stage" hidden>
+    <div class="voip-voice-avatar-wrap">
+      <span class="voip-voice-ring r1" aria-hidden="true"></span>
+      <span class="voip-voice-ring r2" aria-hidden="true"></span>
+      <div id="voip-voice-avatar" class="voip-voice-avatar"></div>
+    </div>
+    <div id="voip-voice-name" class="voip-voice-name"></div>
+    <div id="voip-voice-status" class="voip-voice-status">Calling…</div>
+    <div class="voip-voice-e2ee"><span data-icon="lock"></span><span>End-to-end encrypted</span></div>
   </div>
   <div id="voip-reconnecting" class="voip-reconnecting" hidden>
     <span class="voip-reconn-dot"></span>
@@ -1250,27 +1259,45 @@
     </div>
   </div>
   <div class="voip-act-top">
+    <button id="voip-act-collapse" class="voip-collapse-btn" type="button" title="Exit full screen" aria-label="Exit full screen" data-icon="minimize" hidden></button>
     <button id="voip-act-peer" class="voip-act-peer" type="button" title="Open conversation">
       <div id="voip-act-avatar" class="voip-act-avatar"></div>
       <div class="voip-act-meta">
         <div id="voip-act-name" class="voip-act-name"></div>
-        <div id="voip-act-status" class="voip-act-status">Connecting…</div>
+        <div id="voip-act-status" class="voip-act-status">Calling…</div>
       </div>
     </button>
-    <div class="voip-act-e2ee" title="End-to-end encrypted">E2EE</div>
+    <div class="voip-act-e2ee" title="End-to-end encrypted"><span data-icon="lock"></span><span>E2EE</span></div>
   </div>
-  <label class="voip-mic-row compact" aria-label="Switch microphone">
-    <span class="voip-mic-ico" data-icon="mic"></span>
-    <select id="voip-act-mic" class="voip-mic-select">
-      <option value="">Default microphone</option>
-    </select>
-  </label>
+  <div id="voip-more-menu" class="voip-more-menu" role="menu" aria-label="Call options" hidden>
+    <div class="voip-menu-section">
+      <div class="voip-menu-title"><span data-icon="mic"></span><span>Microphone</span></div>
+      <div id="voip-menu-mics" class="voip-menu-list"></div>
+    </div>
+    <div id="voip-menu-speakers-wrap" class="voip-menu-section" hidden>
+      <div class="voip-menu-title"><span data-icon="speaker"></span><span>Speaker</span></div>
+      <div id="voip-menu-speakers" class="voip-menu-list"></div>
+    </div>
+    <button id="voip-menu-open-chat" class="voip-menu-action" type="button" role="menuitem">Open conversation</button>
+  </div>
+  <select id="voip-act-mic" class="voip-mic-select" aria-label="Switch microphone" hidden>
+    <option value="">Default microphone</option>
+  </select>
   <div class="voip-act-controls">
+    <button id="voip-act-cam" class="voip-ctrl-btn is-off-pill" type="button" title="Turn camera on" aria-label="Toggle camera" aria-pressed="false" data-icon="callVideoOff"></button>
     <button id="voip-act-mute" class="voip-ctrl-btn" type="button" title="Mute microphone" aria-label="Mute microphone" aria-pressed="false" data-icon="mic"></button>
-    <button id="voip-act-cam" class="voip-ctrl-btn" type="button" title="Turn camera on" aria-label="Toggle camera" aria-pressed="false" data-icon="callVideo"></button>
     <button id="voip-act-flip" class="voip-ctrl-btn" type="button" title="Flip camera" aria-label="Flip front and back camera" hidden data-icon="flipCamera"></button>
-    <button id="voip-act-hangup" class="voip-ctrl-btn hangup" type="button" title="End call" aria-label="End call" data-icon="calls"></button>
+    <button id="voip-act-expand" class="voip-ctrl-btn" type="button" title="Expand to full screen" aria-label="Expand to full screen" aria-pressed="false" data-icon="expand"></button>
+    <button id="voip-act-more" class="voip-ctrl-btn" type="button" title="Audio & call options" aria-label="Audio and call options" aria-expanded="false" data-icon="moreVert"></button>
+    <button id="voip-act-hangup" class="voip-ctrl-btn hangup" type="button" title="End call" aria-label="End call" data-icon="callHangup"></button>
   </div>
+</aside>
+
+<!-- Official WhatsApp Web Ended-Call Status Pill ("No answer", "Declined", "Busy", "Call ended") -->
+<aside id="voip-ended-card" class="voip-ended-card" role="status" aria-live="polite" hidden>
+  <button id="voip-ended-close" class="voip-ended-close" type="button" title="Dismiss" aria-label="Dismiss call status" data-icon="close"></button>
+  <div id="voip-ended-title" class="voip-ended-title">Call ended</div>
+  <div id="voip-ended-sub" class="voip-ended-sub" hidden></div>
 </aside>
 
 <!-- Toast notification -->

@@ -9236,23 +9236,25 @@ html.kb-open .rec-bar {
   background: var(--accent);
 }
 
-/* Active Call Floating Dock + Video Stage */
+/* Official WhatsApp Web Floating Call Pill + Video/Voice Stages */
 .voip-active-dock {
   position: fixed;
   right: 18px;
   bottom: 18px;
   z-index: 1200;
-  width: min(336px, calc(100vw - 24px));
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
-  border-radius: 16px;
-  padding: 14px;
-  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.48);
+  width: min(344px, calc(100vw - 24px));
+  background: #14191c;
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 20px;
+  padding: 12px 14px 13px;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.56), 0 2px 10px rgba(0, 0, 0, 0.28);
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: 12px;
   animation: voipPopIn 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
+.voip-active-dock[hidden] { display: none; }
 
 .voip-active-dock.has-video {
   width: min(420px, calc(100vw - 24px));
@@ -9263,12 +9265,13 @@ html.kb-open .rec-bar {
   width: 100%;
   aspect-ratio: 4 / 3;
   background: #000000;
-  border-radius: 12px;
+  border-radius: 14px;
   overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
 }
+.voip-video-stage[hidden] { display: none; }
 
 .voip-remote-canvas {
   width: 100%;
@@ -9288,10 +9291,102 @@ html.kb-open .rec-bar {
   width: 106px;
   height: 80px;
   object-fit: cover;
-  border-radius: 8px;
+  border-radius: 10px;
   border: 1.5px solid rgba(255, 255, 255, 0.28);
   background: #000;
   transform: scaleX(-1);
+}
+
+/* Full-screen Voice Call Center Stage */
+.voip-voice-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  flex: 1;
+  width: 100%;
+  padding: 72px 24px 118px;
+  text-align: center;
+  gap: 10px;
+}
+.voip-voice-stage[hidden] { display: none; }
+
+.voip-voice-avatar-wrap {
+  position: relative;
+  width: 140px;
+  height: 140px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 10px;
+}
+
+.voip-voice-avatar {
+  position: relative;
+  z-index: 2;
+  width: 132px;
+  height: 132px;
+  border-radius: 50%;
+  overflow: hidden;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
+}
+.voip-voice-avatar .avatar {
+  width: 100%;
+  height: 100%;
+  font-size: 2.8rem;
+}
+
+.voip-voice-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 2px solid rgba(37, 211, 102, 0.42);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.voip-active-dock.is-ringing .voip-voice-ring.r1 {
+  animation: voipVoiceRipple 2.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+.voip-active-dock.is-ringing .voip-voice-ring.r2 {
+  animation: voipVoiceRipple 2.4s cubic-bezier(0.16, 1, 0.3, 1) 1.2s infinite;
+}
+@keyframes voipVoiceRipple {
+  0% { transform: scale(0.96); opacity: 0.75; }
+  100% { transform: scale(1.62); opacity: 0; }
+}
+
+.voip-voice-name {
+  font-size: 1.55rem;
+  font-weight: 600;
+  color: #ffffff;
+  max-width: min(480px, 88vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voip-voice-status {
+  font-size: 0.98rem;
+  color: rgba(241, 245, 249, 0.76);
+  font-variant-numeric: tabular-nums;
+}
+.voip-voice-status.is-live {
+  color: #25d366;
+  font-weight: 500;
+}
+
+.voip-voice-e2ee {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 0.78rem;
+  color: rgba(226, 232, 240, 0.56);
+}
+.voip-voice-e2ee svg {
+  width: 12px;
+  height: 12px;
 }
 
 .voip-video-upgrade {
@@ -9299,12 +9394,12 @@ html.kb-open .rec-bar {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  background: var(--accent-soft);
-  border: 1px solid var(--accent);
-  border-radius: 10px;
+  background: rgba(37, 211, 102, 0.14);
+  border: 1px solid rgba(37, 211, 102, 0.45);
+  border-radius: 12px;
   padding: 8px 10px;
   font-size: 0.82rem;
-  color: var(--text-primary);
+  color: #f8fafc;
 }
 
 .voip-upgrade-btns {
@@ -9317,12 +9412,12 @@ html.kb-open .rec-bar {
   border-radius: 999px;
   font-size: 0.78rem;
   font-weight: 600;
-  background: var(--bg-active);
-  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.14);
+  color: #f8fafc;
 }
 .voip-mini-btn.accept {
-  background: var(--accent);
-  color: #fff;
+  background: #25d366;
+  color: #0b141a;
 }
 
 .voip-act-top {
@@ -9332,6 +9427,21 @@ html.kb-open .rec-bar {
   gap: 10px;
 }
 
+.voip-collapse-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.12);
+  color: #f8fafc;
+  flex-shrink: 0;
+  transition: background 0.14s ease, transform 0.1s ease;
+}
+.voip-collapse-btn[hidden] { display: none; }
+.voip-collapse-btn:hover { background: rgba(255, 255, 255, 0.22); }
+
 .voip-act-peer {
   display: flex;
   align-items: center;
@@ -9339,63 +9449,287 @@ html.kb-open .rec-bar {
   min-width: 0;
   flex: 1;
   text-align: left;
+  color: #f8fafc;
+}
+
+.voip-act-avatar {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.voip-act-avatar .avatar {
+  width: 100%;
+  height: 100%;
+}
+
+.voip-act-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.voip-act-name {
+  font-size: 0.94rem;
+  font-weight: 600;
+  color: #ffffff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .voip-act-status {
-  font-size: 0.82rem;
-  color: var(--accent-text);
+  font-size: 0.8rem;
+  color: rgba(226, 232, 240, 0.72);
   font-variant-numeric: tabular-nums;
-  margin-top: 2px;
+  margin-top: 1px;
+}
+.voip-act-status.is-ringing {
+  color: rgba(248, 250, 252, 0.88);
+}
+.voip-act-status.is-live {
+  color: #25d366;
+  font-weight: 500;
 }
 
 .voip-act-e2ee {
-  font-size: 0.68rem;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  color: var(--text-e2e);
-  background: var(--bg-e2e);
-  border: 1px solid var(--border);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: rgba(226, 232, 240, 0.62);
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.08);
   padding: 3px 7px;
   border-radius: 999px;
   flex-shrink: 0;
+}
+.voip-act-e2ee svg {
+  width: 11px;
+  height: 11px;
 }
 
 .voip-act-controls {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 14px;
-  padding-top: 2px;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 1px;
 }
 
 .voip-ctrl-btn {
-  width: 44px;
-  height: 44px;
+  height: 38px;
+  min-width: 44px;
+  padding: 0 11px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.13);
+  color: #f8fafc;
+  transition: background 0.15s ease, color 0.15s ease, transform 0.1s ease, filter 0.14s ease;
+}
+.voip-ctrl-btn[hidden] { display: none; }
+.voip-ctrl-btn:hover { background: rgba(255, 255, 255, 0.22); }
+.voip-ctrl-btn:active { transform: scale(0.95); }
+.voip-ctrl-btn svg { width: 19px; height: 19px; }
+
+/* White pill state (muted mic OR camera-off button matching official web.whatsapp.com) */
+.voip-ctrl-btn.is-active,
+.voip-ctrl-btn.is-off-pill {
+  background: #f1f5f9;
+  color: #111b21;
+}
+.voip-ctrl-btn.is-active:hover,
+.voip-ctrl-btn.is-off-pill:hover {
+  background: #ffffff;
+}
+.voip-ctrl-btn.is-cam-on {
+  background: rgba(37, 211, 102, 0.24);
+  color: #25d366;
+}
+.voip-ctrl-btn.is-cam-on:hover {
+  background: rgba(37, 211, 102, 0.34);
+}
+.voip-ctrl-btn.hangup {
+  min-width: 58px;
+  background: #ea0038;
+  color: #ffffff;
+}
+.voip-ctrl-btn.hangup:hover {
+  background: #ff174e;
+}
+.voip-ctrl-btn.hangup svg {
+  width: 22px;
+  height: 22px;
+  transform: none;
+}
+
+/* 3-Dot Call Audio & Device Popover */
+.voip-more-menu {
+  position: absolute;
+  right: 12px;
+  bottom: 62px;
+  width: min(268px, calc(100% - 24px));
+  max-height: 280px;
+  overflow-y: auto;
+  background: #1f2c33;
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 14px;
+  padding: 6px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.56);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.voip-more-menu[hidden] { display: none; }
+
+.voip-menu-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.voip-menu-section[hidden] { display: none; }
+
+.voip-menu-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px 3px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: rgba(203, 213, 225, 0.65);
+}
+.voip-menu-title svg {
+  width: 14px;
+  height: 14px;
+}
+
+.voip-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.voip-menu-item,
+.voip-menu-action {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 9px;
+  border-radius: 9px;
+  font-size: 0.83rem;
+  color: #f1f5f9;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+.voip-menu-item:hover,
+.voip-menu-action:hover {
+  background: rgba(255, 255, 255, 0.09);
+}
+.voip-menu-item.selected {
+  color: #25d366;
+  font-weight: 600;
+}
+.voip-menu-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.voip-menu-check {
+  color: #25d366;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+.voip-menu-check svg {
+  width: 16px;
+  height: 16px;
+}
+.voip-menu-action {
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 0 0 9px 9px;
+  margin-top: 2px;
+  padding-top: 9px;
+  color: rgba(241, 245, 249, 0.88);
+}
+
+/* Official WhatsApp Web Ended-Call Status Pill ("No answer", "Declined", "Busy", "Call ended") */
+.voip-ended-card {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 1210;
+  width: min(326px, calc(100vw - 24px));
+  min-height: 92px;
+  background: #14191c;
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 20px;
+  padding: 20px 38px;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.56), 0 2px 10px rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  text-align: center;
+  animation: voipPopIn 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.voip-ended-card[hidden] { display: none; }
+
+.voip-ended-close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 28px;
+  height: 28px;
   border-radius: 50%;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: var(--bg-active);
-  color: var(--text-primary);
-  transition: background 0.14s ease, transform 0.1s ease;
+  color: rgba(241, 245, 249, 0.78);
+  transition: background 0.14s ease, color 0.14s ease;
 }
-.voip-ctrl-btn:hover { filter: brightness(1.12); }
-.voip-ctrl-btn:active { transform: scale(0.95); }
-.voip-ctrl-btn.is-active {
-  background: #f8fafc;
-  color: #050505;
-}
-.voip-ctrl-btn.hangup {
-  background: var(--danger);
+.voip-ended-close:hover {
+  background: rgba(255, 255, 255, 0.12);
   color: #ffffff;
 }
-.voip-ctrl-btn.hangup svg {
-  transform: rotate(135deg);
+.voip-ended-close svg {
+  width: 16px;
+  height: 16px;
 }
+
+.voip-ended-title {
+  font-size: 0.98rem;
+  font-weight: 600;
+  color: #ffffff;
+  letter-spacing: -0.01em;
+}
+
+.voip-ended-sub {
+  font-size: 0.8rem;
+  color: rgba(203, 213, 225, 0.72);
+  font-variant-numeric: tabular-nums;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.voip-ended-sub[hidden] { display: none; }
 
 @media (max-width: 680px) {
   .voip-incoming-popup,
-  .voip-active-dock {
+  .voip-active-dock,
+  .voip-ended-card {
     left: 12px;
     right: 12px;
     bottom: 12px;
@@ -9682,9 +10016,9 @@ html.kb-open .rec-bar {
   border-radius: 0;
   padding: 0;
   gap: 0;
-  background: #060d11;
+  background: radial-gradient(circle at 50% 38%, #162a33 0%, #0b141a 74%);
   border: 0;
-  z-index: 950;
+  z-index: 1250;
 }
 .voip-active-dock.expanded .voip-video-stage {
   position: absolute;
@@ -9696,8 +10030,8 @@ html.kb-open .rec-bar {
 }
 .voip-active-dock.expanded .voip-local-video {
   position: absolute;
-  top: calc(env(safe-area-inset-top, 0px) + 64px);
-  right: 14px;
+  top: calc(env(safe-area-inset-top, 0px) + 74px);
+  right: 16px;
   bottom: auto;
   width: 112px;
   height: 158px;
@@ -9706,45 +10040,57 @@ html.kb-open .rec-bar {
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
   z-index: 4;
 }
-.voip-active-dock.expanded .voip-stage-btn {
-  top: calc(env(safe-area-inset-top, 0px) + 14px);
-  left: auto;
-  right: 14px;
-  width: 40px;
-  height: 40px;
-  z-index: 6;
-}
 .voip-active-dock.expanded .voip-act-top {
   position: absolute;
-  top: calc(env(safe-area-inset-top, 0px) + 10px);
-  left: 14px;
-  right: 64px;
+  top: calc(env(safe-area-inset-top, 0px) + 14px);
+  left: 16px;
+  right: 16px;
   padding: 8px 12px;
   border-radius: 16px;
-  background: rgba(0, 0, 0, 0.58);
+  background: rgba(11, 20, 26, 0.58);
   backdrop-filter: blur(12px);
   z-index: 5;
   transition: opacity 0.22s ease, transform 0.22s ease;
 }
+.voip-active-dock.expanded.expanded-voice .voip-act-top {
+  background: transparent;
+  backdrop-filter: none;
+  padding: 4px 2px;
+}
+.voip-active-dock.expanded.expanded-voice .voip-act-peer {
+  opacity: 0;
+  pointer-events: none;
+}
+.voip-active-dock.expanded.expanded-voice .voip-act-e2ee {
+  display: none;
+}
 .voip-active-dock.expanded .voip-reconnecting {
   position: absolute;
-  top: calc(env(safe-area-inset-top, 0px) + 72px);
-  left: 14px;
+  top: calc(env(safe-area-inset-top, 0px) + 76px);
+  left: 50%;
+  transform: translateX(-50%);
   z-index: 6;
 }
-.voip-active-dock.expanded .voip-mic-row {
-  display: none;
+.voip-active-dock.expanded .voip-more-menu {
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%);
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 92px);
+  width: min(300px, calc(100vw - 32px));
+  z-index: 12;
 }
 .voip-active-dock.expanded .voip-act-controls {
   position: absolute;
   left: 50%;
-  bottom: calc(env(safe-area-inset-bottom, 0px) + 24px);
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 26px);
   transform: translateX(-50%);
-  padding: 10px 16px;
+  padding: 10px 14px;
+  gap: 10px;
   border-radius: 999px;
-  background: rgba(0, 0, 0, 0.72);
-  backdrop-filter: blur(14px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(20, 25, 28, 0.84);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.5);
   z-index: 5;
   transition: opacity 0.22s ease, transform 0.22s ease;
 }
@@ -9763,6 +10109,17 @@ html.kb-open .rec-bar {
     width: 148px;
     height: 204px;
     right: 22px;
+  }
+  .voip-active-dock.expanded .voip-act-controls {
+    gap: 12px;
+    padding: 12px 18px;
+  }
+  .voip-active-dock.expanded .voip-ctrl-btn {
+    height: 44px;
+    min-width: 52px;
+  }
+  .voip-active-dock.expanded .voip-ctrl-btn.hangup {
+    min-width: 68px;
   }
 }
 

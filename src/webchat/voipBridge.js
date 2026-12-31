@@ -280,12 +280,99 @@ function formatVoipErrorMessage(err) {
     return raw;
 }
 
+const OUTGOING_RINGING_TAGS = new Set([
+    'preaccept',
+    'relaylatency',
+    'transport',
+    'ringing',
+    'enc_rekey',
+    'offer_notice',
+    'offer_ack',
+]);
+
+/**
+ * Inspect an incoming WhatsApp <call> or <receipt> binary node for outgoing call
+ * ringing confirmation or remote termination reason.
+ */
+function extractCallSignalFromNode(node) {
+    if (!node || typeof node !== 'object') return null;
+    const tag = node.tag;
+    const attrs = node.attrs && typeof node.attrs === 'object' ? node.attrs : {};
+    const children = Array.isArray(node.content) ? node.content : [];
+
+    if (tag === 'receipt') {
+        let callId = attrs['call-id'] || null;
+        for (const ch of children) {
+            if (!ch || typeof ch !== 'object') continue;
+            if (ch.attrs?.['call-id']) {
+                callId = ch.attrs['call-id'];
+                break;
+            }
+        }
+        return {
+            kind: 'receipt',
+            stanzaId: attrs.id || null,
+            callId: callId || null,
+            receiptType: attrs.type || '',
+            from: attrs.from || null,
+        };
+    }
+
+    if (tag === 'call') {
+        for (const ch of children) {
+            if (!ch || typeof ch !== 'object') continue;
+            const ctag = String(ch.tag || '').toLowerCase();
+            const cid = ch.attrs?.['call-id'] || attrs['call-id'] || null;
+            if (OUTGOING_RINGING_TAGS.has(ctag)) {
+                return {
+                    kind: 'ringing',
+                    source: ctag,
+                    callId: cid,
+                    from: attrs.from || null,
+                };
+            }
+            if (ctag === 'reject' || ctag === 'terminate') {
+                return {
+                    kind: 'end_reason',
+                    source: ctag,
+                    callId: cid,
+                    reason: String(ch.attrs?.reason || ctag),
+                    from: attrs.from || null,
+                };
+            }
+        }
+    }
+    return null;
+}
+
+/**
+ * Normalize WhatsApp / baileys-voip call termination reasons into canonical UI codes:
+ * 'ended' | 'no_answer' | 'rejected' | 'busy' | 'answered_elsewhere' | 'cancelled' | 'disconnected' | 'missed'
+ */
+function normalizeCallEndReason({ wasActive = false, direction = 'outgoing', rawReason = '', remoteReason = '' } = {}) {
+    if (wasActive) return 'ended';
+    const raw = String(rawReason || '').toLowerCase().trim();
+    const remote = String(remoteReason || '').toLowerCase().trim();
+    const combined = `${remote} ${raw}`.trim();
+
+    if (/busy/.test(combined)) return 'busy';
+    if (/reject|declin/.test(combined)) return 'rejected';
+    if (/elsewhere|other_device|accepted_elsewhere/.test(combined)) return 'answered_elsewhere';
+    if (raw === 'hangup' || raw === 'cancelled' || raw === 'canceled') return 'cancelled';
+    if (/media_failed|disconnect|connection_closed/.test(combined)) return 'disconnected';
+    if (/timeout|no_answer|unanswered|offer_timeout/.test(combined)) {
+        return direction === 'outgoing' ? 'no_answer' : 'missed';
+    }
+    if (direction === 'outgoing') return 'no_answer';
+    return 'missed';
+}
+
 /**
  * Custom VoipHost built directly against @whiskeysockets/baileys (JuneX-baileys),
  * avoiding baileys-voip's static import of unscoped `'baileys'`.
  */
 function createJuneVoipHost(sock, baileysMod, dialRelay, hooks = {}) {
-    const { onRelayObserved, onCallAckWithoutRelay } = hooks || {};
+    const { onRelayObserved, onCallAckWithoutRelay, onOfferSent } = hooks || {};
     const {
         assertMeId,
         decodeBinaryNode,
@@ -446,6 +533,16 @@ function createJuneVoipHost(sock, baileysMod, dialRelay, hooks = {}) {
         },
         async sendNode(bytes) {
             const decoded = await decodeBinaryNode(Buffer.from(bytes));
+            if (decoded?.tag === 'call' && Array.isArray(decoded.content)) {
+                for (const ch of decoded.content) {
+                    if (ch?.tag === 'offer') {
+                        const callId = ch.attrs?.['call-id'] || decoded.attrs?.['call-id'] || null;
+                        const stanzaId = decoded.attrs?.id || null;
+                        try { onOfferSent?.({ stanzaId, callId, to: decoded.attrs?.to || null }); } catch (_) {}
+                        break;
+                    }
+                }
+            }
             await sock.sendNode(decoded);
         },
         watchAck(id) {
@@ -565,8 +662,60 @@ function createVoipBridge(opts = {}) {
     let untap = null;
     let onConnClose = null;
     let onSockCallEv = null;
+    let onCallReceipt = null;
     let ingestQueue = Promise.resolve();
     let destroyed = false;
+
+    // Outgoing call offer stanza -> callId tracking for authentic "Calling…" -> "Ringing…" transition
+    const pendingOfferByStanzaId = new Map(); // stanzaId -> { callId, peerJid, ts }
+    const pendingOfferByCallId = new Map();   // callId -> { stanzaId, peerJid, ts }
+    const ringingConfirmedIds = new Map();    // callId -> ts
+
+    function pruneOfferTracking() {
+        const cutoff = Date.now() - 90_000;
+        for (const [k, v] of pendingOfferByStanzaId) {
+            if ((v?.ts || 0) < cutoff) pendingOfferByStanzaId.delete(k);
+        }
+        for (const [k, v] of pendingOfferByCallId) {
+            if ((v?.ts || 0) < cutoff) pendingOfferByCallId.delete(k);
+        }
+        for (const [k, ts] of ringingConfirmedIds) {
+            if ((ts || 0) < cutoff) ringingConfirmedIds.delete(k);
+        }
+    }
+
+    function clearOfferTrackingForCall(callId) {
+        if (!callId) return;
+        const entry = pendingOfferByCallId.get(callId);
+        if (entry?.stanzaId) pendingOfferByStanzaId.delete(entry.stanzaId);
+        pendingOfferByCallId.delete(callId);
+        ringingConfirmedIds.delete(callId);
+    }
+
+    function isOfferingStatus(st) {
+        return !st || st === 'offering' || st === 'calling' || st === mods?.CallStatus?.Offering;
+    }
+
+    function promoteOutgoingToRinging(callId, source = 'signal') {
+        if (!callId) return false;
+        ringingConfirmedIds.set(callId, Date.now());
+        if (
+            active &&
+            active.id === callId &&
+            active.direction === 'outgoing' &&
+            !active.finalized &&
+            isOfferingStatus(active.status)
+        ) {
+            active.ringingConfirmed = true;
+            try { active.call.ringing?.(); } catch (_) {}
+            const after = active.call.status;
+            active.status = isOfferingStatus(after) ? 'ringing' : (after || 'ringing');
+            log(`[voip] Outgoing call ${callId} transitioned to ringing (via ${source})`);
+            emitState();
+            return true;
+        }
+        return false;
+    }
 
     // Active call state (1:1 or group)
     let active = null; // { call, id, peerJid, name, direction, isVideo, isGroup, status, startedAt, activeSinceMs, muted, videoEnabled, audioSub, videoSub, remoteAudioStream, remoteVideoStream }
@@ -859,6 +1008,8 @@ function createVoipBridge(opts = {}) {
         }
         clearMicBuffers();
         const peerJid = canonicalChat(meta.peerJid || call.peer || '');
+        const alreadyRinging = meta.direction === 'outgoing' && ringingConfirmedIds.has(call.id);
+        const initialStatus = call.status || (meta.direction === 'outgoing' ? 'offering' : 'connecting');
         const rec = {
             call,
             id: call.id,
@@ -868,7 +1019,9 @@ function createVoipBridge(opts = {}) {
             direction: meta.direction,
             isVideo: !!meta.isVideo,
             isGroup: !!meta.isGroup,
-            status: call.status || (meta.direction === 'outgoing' ? 'offering' : 'connecting'),
+            status: alreadyRinging && isOfferingStatus(initialStatus) ? 'ringing' : initialStatus,
+            ringingConfirmed: alreadyRinging,
+            lastRemoteReason: null,
             startedAt: meta.ts || Date.now(),
             activeSinceMs: null,
             notifiedActive: false,
@@ -881,6 +1034,9 @@ function createVoipBridge(opts = {}) {
             remoteVideoStream: null,
             finalized: false,
         };
+        if (alreadyRinging) {
+            try { call.ringing?.(); } catch (_) {}
+        }
         active = rec;
 
         const markActive = () => {
@@ -937,7 +1093,15 @@ function createVoipBridge(opts = {}) {
         call.on('stateChange', (_oldState, newState) => {
             if (active !== rec) return;
             const nextStatus = typeof newState === 'string' ? newState : newState?.status;
-            rec.status = nextStatus || call.status;
+            const resolved = nextStatus || call.status;
+            if (rec.ringingConfirmed && isOfferingStatus(resolved)) {
+                rec.status = 'ringing';
+            } else {
+                rec.status = resolved;
+                if (resolved === 'ringing' || resolved === mods?.CallStatus?.Ringing) {
+                    rec.ringingConfirmed = true;
+                }
+            }
             if (rec.status === 'active' || rec.status === mods?.CallStatus?.Active) {
                 markActive();
             }
@@ -986,7 +1150,8 @@ function createVoipBridge(opts = {}) {
             markActive();
         }
         try { call.refresh?.(); } catch (_) {}
-        rec.status = call.status || rec.status;
+        const refreshedStatus = call.status || rec.status;
+        rec.status = (rec.ringingConfirmed && isOfferingStatus(refreshedStatus)) ? 'ringing' : refreshedStatus;
         if (rec.status === 'ended' || rec.status === mods?.CallStatus?.Ended) {
             finalizeActiveCall(rec, call.state?.reason || call.state?.endReason || 'ended');
             return rec;
@@ -999,11 +1164,31 @@ function createVoipBridge(opts = {}) {
         if (!rec || rec.finalized) return;
         rec.finalized = true;
         detachActiveMedia(rec);
+        clearOfferTrackingForCall(rec.id);
         const wasActive = Boolean(rec.activeSinceMs);
         const durationSecs = wasActive
             ? Math.max(1, Math.round((Date.now() - rec.activeSinceMs) / 1000))
             : 0;
+        const endReason = normalizeCallEndReason({
+            wasActive,
+            direction: rec.direction,
+            rawReason: reason,
+            remoteReason: rec.lastRemoteReason,
+        });
         if (active === rec) active = null;
+        broadcastJson({
+            type: 'call_ended',
+            callId: rec.id,
+            peerJid: rec.peerJid,
+            name: rec.name,
+            direction: rec.direction,
+            isVideo: rec.isVideo,
+            isGroup: rec.isGroup,
+            wasActive,
+            durationSecs,
+            reason: endReason,
+            ts: Date.now(),
+        });
         emitState();
         try {
             onCallEnded({
@@ -1014,7 +1199,7 @@ function createVoipBridge(opts = {}) {
                 isGroup: rec.isGroup,
                 durationSecs,
                 wasActive,
-                reason: String(reason || 'ended'),
+                reason: endReason,
                 ts: rec.startedAt,
             });
         } catch (_) {}
@@ -1045,6 +1230,12 @@ function createVoipBridge(opts = {}) {
         const action = wire?.action;
         if (!action?.call_id) return;
         if (active && active.id === action.call_id && typeof active.call.signal === 'function') {
+            const actType = String(action.type || '').toLowerCase();
+            if (OUTGOING_RINGING_TAGS.has(actType)) {
+                promoteOutgoingToRinging(action.call_id, `dispatch:${actType}`);
+            } else if (actType === 'reject' || actType === 'terminate') {
+                active.lastRemoteReason = String(action.reason || actType);
+            }
             active.call.signal(action);
             return;
         }
@@ -1121,10 +1312,15 @@ function createVoipBridge(opts = {}) {
         if (attachedSock) {
             if (onConnClose) try { attachedSock.ev?.off?.('connection.update', onConnClose); } catch (_) {}
             if (onSockCallEv) try { attachedSock.ev?.off?.('call', onSockCallEv); } catch (_) {}
+            if (onCallReceipt) try { attachedSock.ws?.off?.('CB:receipt', onCallReceipt); } catch (_) {}
         }
         onConnClose = null;
         onSockCallEv = null;
+        onCallReceipt = null;
         attachedSock = null;
+        pendingOfferByStanzaId.clear();
+        pendingOfferByCallId.clear();
+        ringingConfirmedIds.clear();
         if (active) {
             try { active.call.connectionLost?.(); } catch (_) {}
             finalizeActiveCall(active, 'disconnected');
@@ -1166,6 +1362,19 @@ function createVoipBridge(opts = {}) {
                 log(`[voip] Observed <relay> (${hasAuth ? 'has auth_token -> DataChannel' : 'no auth_token -> plain UDP'})`);
             };
             const dialRelay = createSmartRelayDialer(mods, sock);
+            const recordOfferSent = ({ stanzaId, callId, to } = {}) => {
+                pruneOfferTracking();
+                const peerJid = to ? canonicalChat(to) : null;
+                const ts = Date.now();
+                if (stanzaId && callId) {
+                    pendingOfferByStanzaId.set(stanzaId, { callId, peerJid, ts });
+                    pendingOfferByCallId.set(callId, { stanzaId, peerJid, ts });
+                } else if (stanzaId) {
+                    pendingOfferByStanzaId.set(stanzaId, { callId: active?.id || null, peerJid, ts });
+                } else if (callId) {
+                    pendingOfferByCallId.set(callId, { stanzaId: null, peerJid, ts });
+                }
+            };
             const host = mods.createHostOverride
                 ? mods.createHostOverride(sock, dialRelay)
                 : createJuneVoipHost(sock, mods.baileysMod, dialRelay, {
@@ -1173,6 +1382,7 @@ function createVoipBridge(opts = {}) {
                     onCallAckWithoutRelay: (id, node) => {
                         log(`[voip] Call ack ${id} carried no <relay> (${summarizeNodeForLog(node)})`);
                     },
+                    onOfferSent: recordOfferSent,
                 });
 
             if (typeof mods.wasmMod?.forwardEngineLogs === 'function') {
@@ -1194,7 +1404,45 @@ function createVoipBridge(opts = {}) {
             }, (rawNode) => {
                 const relayAuth = detectRelayAuthToken(rawNode);
                 if (relayAuth !== null) observeRelay(relayAuth);
+                const sig = extractCallSignalFromNode(rawNode);
+                if (!sig) return;
+                if (sig.kind === 'ringing') {
+                    const targetCallId = sig.callId || (active?.direction === 'outgoing' ? active.id : null);
+                    if (targetCallId) promoteOutgoingToRinging(targetCallId, `call:${sig.source}`);
+                } else if (sig.kind === 'end_reason') {
+                    if (active && (!sig.callId || active.id === sig.callId)) {
+                        active.lastRemoteReason = sig.reason;
+                    }
+                }
             });
+
+            onCallReceipt = (rawNode) => {
+                try {
+                    const sig = extractCallSignalFromNode(rawNode);
+                    if (!sig || sig.kind !== 'receipt') return;
+                    // Ignore self-device sender receipts so an offline callee stays on "Calling…"
+                    if (String(sig.receiptType || '').toLowerCase() === 'sender') return;
+                    let matchedCallId = null;
+                    if (sig.stanzaId && pendingOfferByStanzaId.has(sig.stanzaId)) {
+                        const tracked = pendingOfferByStanzaId.get(sig.stanzaId);
+                        matchedCallId = tracked?.callId || (active?.direction === 'outgoing' ? active.id : null);
+                    } else if (sig.callId && (pendingOfferByCallId.has(sig.callId) || (active && active.id === sig.callId))) {
+                        matchedCallId = sig.callId;
+                    } else if (sig.stanzaId && active && active.direction === 'outgoing' && active.id === sig.stanzaId) {
+                        matchedCallId = active.id;
+                    } else if (
+                        sig.receiptType === 'offer' &&
+                        active &&
+                        active.direction === 'outgoing' &&
+                        isOfferingStatus(active.status)
+                    ) {
+                        matchedCallId = active.id;
+                    }
+                    if (matchedCallId) {
+                        promoteOutgoingToRinging(matchedCallId, sig.receiptType ? `receipt:${sig.receiptType}` : 'receipt');
+                    }
+                } catch (_) {}
+            };
 
             onConnClose = ({ connection } = {}) => {
                 if (connection !== 'close') return;
@@ -1208,21 +1456,14 @@ function createVoipBridge(opts = {}) {
             };
             onSockCallEv = (events) => {
                 for (const ev of events || []) {
-                    if (
-                        ev?.status === 'ringing' &&
-                        active &&
-                        active.id === ev.id &&
-                        active.direction === 'outgoing' &&
-                        (active.status === 'offering' || active.status === mods?.CallStatus?.Offering)
-                    ) {
-                        try { active.call.ringing?.(); } catch (_) {}
-                        active.status = active.call.status || 'ringing';
-                        emitState();
+                    if (ev?.status === 'ringing' && ev?.id) {
+                        promoteOutgoingToRinging(ev.id, 'sock_ev');
                     }
                 }
             };
             sock.ev?.on?.('connection.update', onConnClose);
             sock.ev?.on?.('call', onSockCallEv);
+            sock.ws?.on?.('CB:receipt', onCallReceipt);
 
             available = true;
             unavailableReason = null;
@@ -1546,6 +1787,8 @@ module.exports = {
     loadVoipModules,
     createJuneVoipHost,
     detectRelayAuthToken,
+    extractCallSignalFromNode,
+    normalizeCallEndReason,
     isAndroidSession,
     dialWithIsolatedEvents,
     formatVoipErrorMessage,

@@ -55,7 +55,9 @@ let micNode = null;
 let micWorkletUrl = null;
 let micMuted = false;
 let selectedMicId = '';
+let selectedSpeakerId = '';
 let audioDevices = [];
+let outputDevices = [];
 
 // Video capture & playback state (WebCodecs H.264 Constrained Baseline)
 let camStream = null;
@@ -65,10 +67,17 @@ let camReader = null;
 let camLoopActive = false;
 let videoDecoderNeedsKey = true;
 
-// Ringtone synthesizer (WebAudio)
+// Ringtone & outgoing ringback synthesizer (WebAudio)
 let ringCtx = null;
 let ringTimer = null;
 let ringingCallId = null;
+let ringbackCtx = null;
+let ringbackTimer = null;
+let ringbackCallId = null;
+
+// Ended-call status pill ("No answer", "Declined", "Busy", "Call ended")
+let endedCardTimer = null;
+let lastEndedCallId = null;
 
 // Live duration timer
 let activeTimer = null;
@@ -319,6 +328,10 @@ function handleJsonMessage(msg) {
     applyVoipState(msg);
     return;
   }
+  if (msg.type === 'call_ended') {
+    showEndedCard(msg);
+    return;
+  }
   if (msg.type === 'relay_dial' && msg.relayId && msg.endpoint) {
     openBrowserRelay(String(msg.relayId), msg.endpoint);
     return;
@@ -346,6 +359,9 @@ function ensurePlaybackCtx() {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return null;
     playCtx = new AC();
+    if (selectedSpeakerId && typeof playCtx.setSinkId === 'function') {
+      playCtx.setSinkId(selectedSpeakerId).catch(() => {});
+    }
   }
   if (playCtx.state === 'suspended') {
     playCtx.resume().catch(() => {});
@@ -544,9 +560,22 @@ function stopMicCapture() {
 
 async function switchMicDevice(deviceId) {
   selectedMicId = deviceId || '';
+  renderMicSelectors();
   if (voipState.active && micStream) {
     stopMicCapture();
     try { await startMicCapture(); } catch (err) { toast(err?.message || 'Could not switch microphone'); }
+  }
+}
+
+async function switchSpeakerDevice(deviceId) {
+  selectedSpeakerId = deviceId || '';
+  renderCallMoreMenu();
+  if (playCtx && typeof playCtx.setSinkId === 'function') {
+    try {
+      await playCtx.setSinkId(selectedSpeakerId);
+    } catch (err) {
+      toast(err?.message || 'Could not switch speaker');
+    }
   }
 }
 
@@ -555,6 +584,7 @@ async function refreshAudioDevices() {
   try {
     const list = await navigator.mediaDevices.enumerateDevices();
     audioDevices = list.filter((d) => d.kind === 'audioinput');
+    outputDevices = list.filter((d) => d.kind === 'audiooutput');
     renderMicSelectors();
   } catch (_) {}
 }
@@ -577,6 +607,99 @@ function renderMicSelectors() {
     });
     sel.value = selectedMicId;
   }
+  renderCallMoreMenu();
+}
+
+function renderCallMoreMenu() {
+  const micList = $('voip-menu-mics');
+  if (micList) {
+    micList.textContent = '';
+    const items = [
+      { id: '', label: 'Default microphone' },
+      ...audioDevices
+        .filter((d) => d.deviceId && d.deviceId !== 'default')
+        .map((d, i) => ({ id: d.deviceId, label: d.label || `Microphone ${i + 1}` })),
+    ];
+    for (const item of items) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'voip-menu-item' + (selectedMicId === item.id ? ' selected' : '');
+      btn.setAttribute('role', 'menuitemradio');
+      btn.setAttribute('aria-checked', selectedMicId === item.id ? 'true' : 'false');
+      const lbl = document.createElement('span');
+      lbl.className = 'voip-menu-label';
+      lbl.textContent = item.label;
+      btn.appendChild(lbl);
+      if (selectedMicId === item.id) {
+        const chk = document.createElement('span');
+        chk.className = 'voip-menu-check';
+        chk.innerHTML = iconHtml('check');
+        btn.appendChild(chk);
+      }
+      btn.addEventListener('click', () => {
+        switchMicDevice(item.id);
+        closeCallMoreMenu();
+      });
+      micList.appendChild(btn);
+    }
+  }
+
+  const spkWrap = $('voip-menu-speakers-wrap');
+  const spkList = $('voip-menu-speakers');
+  const supportsSink = typeof (window.AudioContext || window.webkitAudioContext)?.prototype?.setSinkId === 'function';
+  if (spkWrap && spkList) {
+    const validOutputs = outputDevices.filter((d) => d.deviceId && d.deviceId !== 'default');
+    spkWrap.hidden = !supportsSink || validOutputs.length === 0;
+    if (!spkWrap.hidden) {
+      spkList.textContent = '';
+      const items = [
+        { id: '', label: 'Default speaker' },
+        ...validOutputs.map((d, i) => ({ id: d.deviceId, label: d.label || `Speaker ${i + 1}` })),
+      ];
+      for (const item of items) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'voip-menu-item' + (selectedSpeakerId === item.id ? ' selected' : '');
+        btn.setAttribute('role', 'menuitemradio');
+        btn.setAttribute('aria-checked', selectedSpeakerId === item.id ? 'true' : 'false');
+        const lbl = document.createElement('span');
+        lbl.className = 'voip-menu-label';
+        lbl.textContent = item.label;
+        btn.appendChild(lbl);
+        if (selectedSpeakerId === item.id) {
+          const chk = document.createElement('span');
+          chk.className = 'voip-menu-check';
+          chk.innerHTML = iconHtml('check');
+          btn.appendChild(chk);
+        }
+        btn.addEventListener('click', () => {
+          switchSpeakerDevice(item.id);
+          closeCallMoreMenu();
+        });
+        spkList.appendChild(btn);
+      }
+    }
+  }
+}
+
+function closeCallMoreMenu() {
+  const menu = $('voip-more-menu');
+  const btn = $('voip-act-more');
+  if (menu) menu.hidden = true;
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
+function toggleCallMoreMenu() {
+  const menu = $('voip-more-menu');
+  const btn = $('voip-act-more');
+  if (!menu) return;
+  const opening = menu.hidden;
+  if (opening) {
+    refreshAudioDevices().catch(() => {});
+    renderCallMoreMenu();
+  }
+  menu.hidden = !opening;
+  if (btn) btn.setAttribute('aria-expanded', opening ? 'true' : 'false');
 }
 
 /* ── WebCodecs H.264 Video Send & Receive ───────────────────────────────── */
@@ -591,18 +714,35 @@ function syncReconnectBanner() {
   el.hidden = !(voipState.active && !wsReady);
 }
 
+function isVideoStageVisible(act) {
+  if (!act) return false;
+  return Boolean(act.isVideo || act.videoEnabled || act.peerVideo === 'enabled' || act.peerVideo === 'running');
+}
+
 function setVideoExpanded(on) {
   videoExpanded = Boolean(on);
+  closeCallMoreMenu();
   const dock = $('voip-active-dock');
   const btn = $('voip-act-expand');
+  const collapseBtn = $('voip-act-collapse');
+  const voiceStage = $('voip-voice-stage');
+  const showVideo = isVideoStageVisible(voipState.active);
   if (dock) {
     dock.classList.toggle('expanded', videoExpanded);
+    dock.classList.toggle('expanded-voice', videoExpanded && !showVideo);
     if (!videoExpanded) dock.classList.remove('controls-hidden');
+  }
+  if (voiceStage) {
+    voiceStage.hidden = !(videoExpanded && !showVideo && voipState.active);
   }
   if (btn) {
     btn.innerHTML = iconHtml(videoExpanded ? 'minimize' : 'expand');
-    btn.title = videoExpanded ? 'Exit full screen' : 'Full screen video';
-    btn.setAttribute('aria-label', videoExpanded ? 'Exit full screen' : 'Full screen video');
+    btn.title = videoExpanded ? 'Exit full screen' : 'Expand to full screen';
+    btn.setAttribute('aria-label', videoExpanded ? 'Exit full screen' : 'Expand to full screen');
+    btn.setAttribute('aria-pressed', videoExpanded ? 'true' : 'false');
+  }
+  if (collapseBtn) {
+    collapseBtn.hidden = !videoExpanded;
   }
 }
 
@@ -835,6 +975,142 @@ function stopRingtone() {
   }
 }
 
+/* ── Outgoing WhatsApp-style Ringback & Call-End Tones ──────────────────── */
+function startRingback(callId) {
+  if (ringbackCallId === callId) return;
+  stopRingback();
+  ringbackCallId = callId;
+  const pulse = () => {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!ringbackCtx) ringbackCtx = new AC();
+      if (ringbackCtx.state === 'suspended') ringbackCtx.resume().catch(() => {});
+      const now = ringbackCtx.currentTime;
+      const osc = ringbackCtx.createOscillator();
+      const gain = ringbackCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = 425;
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.042, now + 0.05);
+      gain.gain.setValueAtTime(0.042, now + 0.92);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 1.04);
+      osc.connect(gain);
+      gain.connect(ringbackCtx.destination);
+      osc.start(now);
+      osc.stop(now + 1.08);
+    } catch (_) {}
+  };
+  pulse();
+  ringbackTimer = setInterval(pulse, 3600);
+}
+
+function stopRingback() {
+  ringbackCallId = null;
+  if (ringbackTimer) {
+    clearInterval(ringbackTimer);
+    ringbackTimer = null;
+  }
+  if (ringbackCtx) {
+    try { ringbackCtx.close(); } catch (_) {}
+    ringbackCtx = null;
+  }
+}
+
+function playEndTone() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    const ctx = new AC();
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    const now = ctx.currentTime;
+    const notes = [
+      { freq: 440, start: 0, dur: 0.12 },
+      { freq: 330, start: 0.13, dur: 0.18 },
+    ];
+    for (const n of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = n.freq;
+      gain.gain.setValueAtTime(0.0001, now + n.start);
+      gain.gain.exponentialRampToValueAtTime(0.04, now + n.start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + n.start + n.dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + n.start);
+      osc.stop(now + n.start + n.dur + 0.02);
+    }
+    setTimeout(() => { try { ctx.close(); } catch (_) {} }, 500);
+  } catch (_) {}
+}
+
+/* ── Official WhatsApp Web Ended-Call Status Pill ───────────────────────── */
+export function formatCallEndedCopy(info = {}) {
+  const reason = String(info?.reason || 'ended').toLowerCase();
+  const dur = Math.max(0, Math.round(Number(info?.durationSecs) || 0));
+  const peer = String(info?.name || '').trim();
+  const wasActive = Boolean(info?.wasActive) || dur > 0;
+
+  if (wasActive || reason === 'ended') {
+    return {
+      title: 'Call ended',
+      sub: dur > 0 ? formatCallClock(dur * 1000) : peer,
+      autoHideMs: 4500,
+    };
+  }
+  switch (reason) {
+    case 'no_answer':
+      return { title: 'No answer', sub: peer, autoHideMs: 6500 };
+    case 'rejected':
+    case 'declined':
+      return { title: 'Declined', sub: peer, autoHideMs: 6000 };
+    case 'busy':
+      return { title: 'Busy', sub: peer, autoHideMs: 6000 };
+    case 'answered_elsewhere':
+      return { title: 'Answered on another device', sub: peer, autoHideMs: 5000 };
+    case 'disconnected':
+      return { title: 'Call disconnected', sub: peer, autoHideMs: 5500 };
+    case 'missed':
+      return { title: 'Missed call', sub: peer, autoHideMs: 5500 };
+    case 'cancelled':
+    case 'canceled':
+    case 'hangup':
+      return { title: 'Call ended', sub: peer, autoHideMs: 2800 };
+    default:
+      return { title: 'Call ended', sub: peer, autoHideMs: 4000 };
+  }
+}
+
+export function dismissEndedCard() {
+  clearTimeout(endedCardTimer);
+  endedCardTimer = null;
+  const card = $('voip-ended-card');
+  if (card) card.hidden = true;
+}
+
+function showEndedCard(info) {
+  if (!info) return;
+  if (info.callId) lastEndedCallId = info.callId;
+  stopRingback();
+  playEndTone();
+  const card = $('voip-ended-card');
+  if (!card) return;
+  const copy = formatCallEndedCopy(info);
+  const titleEl = $('voip-ended-title');
+  const subEl = $('voip-ended-sub');
+  if (titleEl) titleEl.textContent = copy.title;
+  if (subEl) {
+    subEl.textContent = copy.sub || '';
+    subEl.hidden = !copy.sub;
+  }
+  card.hidden = false;
+  clearTimeout(endedCardTimer);
+  endedCardTimer = setTimeout(() => {
+    dismissEndedCard();
+  }, copy.autoHideMs || 5000);
+}
+
 /* ── State Reconciliation & UI Rendering ────────────────────────────────── */
 function formatCallClock(ms) {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -846,15 +1122,17 @@ function formatCallClock(ms) {
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
-function statusLabelForActive(act) {
+export function statusLabelForActive(act) {
   if (!act) return '';
   if (act.status === 'active' && act.activeSinceMs) {
     return formatCallClock(Date.now() - act.activeSinceMs);
   }
   switch (act.status) {
-    case 'offering': return 'Calling…';
+    case 'offering':
+    case 'calling': return 'Calling…';
     case 'ringing': return 'Ringing…';
     case 'connecting':
+    case 'preaccept':
     case 'accepting': return 'Connecting…';
     case 'reconnecting': return 'Reconnecting…';
     default: return 'Connecting…';
@@ -871,6 +1149,7 @@ function renderIncomingPopup() {
     return;
   }
 
+  dismissEndedCard();
   popup.hidden = false;
   popup.dataset.callId = ring.id;
 
@@ -904,11 +1183,24 @@ function renderActiveDock() {
   const act = voipState.active;
   if (!act) {
     dock.hidden = true;
-    dock.classList.remove('has-video', 'expanded', 'controls-hidden');
+    dock.classList.remove('has-video', 'expanded', 'expanded-voice', 'controls-hidden', 'is-ringing', 'is-live');
     videoExpanded = false;
+    closeCallMoreMenu();
+    const voiceStage = $('voip-voice-stage');
+    if (voiceStage) voiceStage.hidden = true;
+    const collapseBtn = $('voip-act-collapse');
+    if (collapseBtn) collapseBtn.hidden = true;
+    const expandBtn = $('voip-act-expand');
+    if (expandBtn) {
+      expandBtn.innerHTML = iconHtml('expand');
+      expandBtn.title = 'Expand to full screen';
+      expandBtn.setAttribute('aria-label', 'Expand to full screen');
+      expandBtn.setAttribute('aria-pressed', 'false');
+    }
     syncReconnectBanner();
     clearInterval(activeTimer);
     activeTimer = null;
+    stopRingback();
     stopMicCapture();
     stopCameraCapture();
     stopVideoDecoder();
@@ -916,47 +1208,104 @@ function renderActiveDock() {
     return;
   }
 
+  dismissEndedCard();
   dock.hidden = false;
   syncReconnectBanner();
-  const showVideoStage = Boolean(act.isVideo || act.videoEnabled || act.peerVideo === 'enabled' || act.peerVideo === 'running');
+  const showVideoStage = isVideoStageVisible(act);
+  const isRingingPhase = act.status === 'offering' || act.status === 'calling' || act.status === 'ringing';
+  const isLivePhase = act.status === 'active';
+
   dock.classList.toggle('has-video', showVideoStage);
-  if (!showVideoStage && videoExpanded) setVideoExpanded(false);
+  dock.classList.toggle('expanded-voice', videoExpanded && !showVideoStage);
+  dock.classList.toggle('is-ringing', isRingingPhase);
+  dock.classList.toggle('is-live', isLivePhase);
+
   const videoStage = $('voip-video-stage');
   if (videoStage) videoStage.hidden = !showVideoStage;
+  const voiceStage = $('voip-voice-stage');
+  if (voiceStage) voiceStage.hidden = !(videoExpanded && !showVideoStage);
+
+  const displayName = act.name || act.peerJid.split('@')[0];
+  const statusText = statusLabelForActive(act);
 
   const avSlot = $('voip-act-avatar');
   if (avSlot && avSlot.dataset.jid !== act.peerJid) {
     avSlot.textContent = '';
     avSlot.dataset.jid = act.peerJid;
-    avSlot.appendChild(createAvatar(act.peerJid, act.name));
+    avSlot.appendChild(createAvatar(act.peerJid, displayName));
   }
+  const voiceAvSlot = $('voip-voice-avatar');
+  if (voiceAvSlot && voiceAvSlot.dataset.jid !== act.peerJid) {
+    voiceAvSlot.textContent = '';
+    voiceAvSlot.dataset.jid = act.peerJid;
+    voiceAvSlot.appendChild(createAvatar(act.peerJid, displayName));
+  }
+
   const nameEl = $('voip-act-name');
-  if (nameEl) nameEl.textContent = act.name || act.peerJid.split('@')[0];
+  if (nameEl) nameEl.textContent = displayName;
+  const voiceNameEl = $('voip-voice-name');
+  if (voiceNameEl) voiceNameEl.textContent = displayName;
 
   const statusEl = $('voip-act-status');
-  if (statusEl) statusEl.textContent = statusLabelForActive(act);
+  if (statusEl) {
+    statusEl.textContent = statusText;
+    statusEl.classList.toggle('is-live', isLivePhase);
+    statusEl.classList.toggle('is-ringing', act.status === 'ringing');
+  }
+  const voiceStatusEl = $('voip-voice-status');
+  if (voiceStatusEl) {
+    voiceStatusEl.textContent = statusText;
+    voiceStatusEl.classList.toggle('is-live', isLivePhase);
+  }
+
+  // Play gentle outgoing ringback ONLY when remote peer is genuinely ringing!
+  if (act.direction === 'outgoing' && act.status === 'ringing') {
+    startRingback(act.id);
+  } else {
+    stopRingback();
+  }
 
   const muteBtn = $('voip-act-mute');
   if (muteBtn) {
-    muteBtn.classList.toggle('is-active', Boolean(act.muted));
-    muteBtn.setAttribute('aria-pressed', act.muted ? 'true' : 'false');
-    muteBtn.title = act.muted ? 'Unmute microphone' : 'Mute microphone';
+    const muted = Boolean(act.muted);
+    muteBtn.classList.toggle('is-active', muted);
+    muteBtn.setAttribute('aria-pressed', muted ? 'true' : 'false');
+    muteBtn.title = muted ? 'Unmute microphone' : 'Mute microphone';
+    muteBtn.setAttribute('aria-label', muted ? 'Unmute microphone' : 'Mute microphone');
+    muteBtn.innerHTML = iconHtml(muted ? 'micOff' : 'mic');
   }
   const camBtn = $('voip-act-cam');
   if (camBtn) {
-    camBtn.classList.toggle('is-active', Boolean(act.videoEnabled));
-    camBtn.setAttribute('aria-pressed', act.videoEnabled ? 'true' : 'false');
-    camBtn.title = act.videoEnabled ? 'Turn camera off' : 'Turn camera on';
+    const camOn = Boolean(act.videoEnabled);
+    camBtn.classList.toggle('is-cam-on', camOn);
+    camBtn.classList.toggle('is-off-pill', !camOn);
+    camBtn.setAttribute('aria-pressed', camOn ? 'true' : 'false');
+    camBtn.title = camOn ? 'Turn camera off' : 'Turn camera on';
+    camBtn.setAttribute('aria-label', camOn ? 'Turn camera off' : 'Turn camera on');
+    camBtn.innerHTML = iconHtml(camOn ? 'callVideo' : 'callVideoOff');
   }
   const flipBtn = $('voip-act-flip');
   if (flipBtn) {
     flipBtn.hidden = !act.videoEnabled;
   }
+  const expandBtn = $('voip-act-expand');
+  if (expandBtn) {
+    expandBtn.innerHTML = iconHtml(videoExpanded ? 'minimize' : 'expand');
+    expandBtn.title = videoExpanded ? 'Exit full screen' : 'Expand to full screen';
+    expandBtn.setAttribute('aria-label', videoExpanded ? 'Exit full screen' : 'Expand to full screen');
+    expandBtn.setAttribute('aria-pressed', videoExpanded ? 'true' : 'false');
+  }
+  const collapseBtn = $('voip-act-collapse');
+  if (collapseBtn) collapseBtn.hidden = !videoExpanded;
 
   clearInterval(activeTimer);
   activeTimer = setInterval(() => {
+    if (!voipState.active) return;
+    const text = statusLabelForActive(voipState.active);
     const el = $('voip-act-status');
-    if (el && voipState.active) el.textContent = statusLabelForActive(voipState.active);
+    if (el) el.textContent = text;
+    const vel = $('voip-voice-status');
+    if (vel) vel.textContent = text;
   }, 500);
 }
 
@@ -967,8 +1316,9 @@ function showVideoUpgradePrompt() {
 
 export function applyVoipState(next) {
   if (!next || typeof next !== 'object') return;
-  const prevActiveId = voipState.active?.id || null;
-  const prevActiveStatus = voipState.active?.status || null;
+  const prevActive = voipState.active ? { ...voipState.active } : null;
+  const prevActiveId = prevActive?.id || null;
+  const prevActiveStatus = prevActive?.status || null;
   voipState = {
     available: Boolean(next.available),
     reason: next.reason || null,
@@ -982,6 +1332,23 @@ export function applyVoipState(next) {
   renderIncomingPopup();
   renderActiveDock();
   syncChatHeaderCallButtons();
+
+  // Fallback: if an active call ended via REST or disconnect without a preceding WS `call_ended`,
+  // still display the official WhatsApp-style ended-call pill.
+  if (prevActiveId && !nowActiveId && lastEndedCallId !== prevActiveId) {
+    const wasActive = Boolean(prevActive.activeSinceMs || prevActiveStatus === 'active');
+    const durationSecs = prevActive.activeSinceMs
+      ? Math.max(1, Math.round((Date.now() - prevActive.activeSinceMs) / 1000))
+      : 0;
+    showEndedCard({
+      callId: prevActiveId,
+      name: prevActive.name,
+      direction: prevActive.direction,
+      wasActive,
+      durationSecs,
+      reason: wasActive ? 'ended' : (prevActive.direction === 'outgoing' ? 'no_answer' : 'missed'),
+    });
+  }
 
   // Refresh Chats, Calls & open chat bubbles when a call becomes active ("In call") or finishes (real duration).
   if ((prevActiveId && !nowActiveId) || (nowActiveId && prevActiveStatus !== nowActiveStatus && nowActiveStatus === 'active')) {
@@ -1066,6 +1433,7 @@ export async function placeCall(jid, { video = false } = {}) {
     toast(voipState.reason || 'Voice calling engine is still initializing…');
     return;
   }
+  dismissEndedCard();
   ensurePlaybackCtx();
   try {
     await startMicCapture();
@@ -1192,18 +1560,52 @@ export function initVoip(opts = {}) {
     ev.stopPropagation();
     setVideoExpanded(!videoExpanded);
   });
+  $('voip-act-collapse')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    setVideoExpanded(false);
+  });
+  $('voip-act-more')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    toggleCallMoreMenu();
+  });
+  $('voip-menu-open-chat')?.addEventListener('click', () => {
+    closeCallMoreMenu();
+    const act = voipState.active;
+    if (act?.peerJid) {
+      if (videoExpanded) setVideoExpanded(false);
+      callbacks.onOpenChat(act.peerJid, act.name, !!act.isGroup);
+    }
+  });
+  $('voip-ended-close')?.addEventListener('click', () => dismissEndedCard());
+  document.addEventListener('click', (ev) => {
+    const menu = $('voip-more-menu');
+    if (!menu || menu.hidden) return;
+    const moreBtn = $('voip-act-more');
+    if (!menu.contains(ev.target) && (!moreBtn || !moreBtn.contains(ev.target))) {
+      closeCallMoreMenu();
+    }
+  });
   $('voip-video-stage')?.addEventListener('click', () => {
     if (!videoExpanded) return;
     $('voip-active-dock')?.classList.toggle('controls-hidden');
   });
   window.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && videoExpanded) setVideoExpanded(false);
+    if (ev.key !== 'Escape') return;
+    const menu = $('voip-more-menu');
+    if (menu && !menu.hidden) {
+      closeCallMoreMenu();
+      return;
+    }
+    if (videoExpanded) setVideoExpanded(false);
   });
   $('voip-act-hangup')?.addEventListener('click', () => hangupActiveCall());
   $('voip-act-mic')?.addEventListener('change', (ev) => switchMicDevice(ev.target.value));
   $('voip-act-peer')?.addEventListener('click', () => {
     const act = voipState.active;
-    if (act?.peerJid) callbacks.onOpenChat(act.peerJid, act.name, !!act.isGroup);
+    if (act?.peerJid) {
+      if (videoExpanded) setVideoExpanded(false);
+      callbacks.onOpenChat(act.peerJid, act.name, !!act.isGroup);
+    }
   });
 
   // Video upgrade request banner

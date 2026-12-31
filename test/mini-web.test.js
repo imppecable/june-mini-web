@@ -9234,6 +9234,258 @@ test('45. Instant 0ms SSE Live Messages (liveMsg + chatPatch), All-Chat Preloade
     }
 });
 
+test('46. WhatsApp Web Calling UX Parity: authentic Calling -> Ringing transition (CB:receipt & relaylatency/preaccept), voice+video fullscreen toggle, and No answer/Declined/Busy ended card', async () => {
+    const { EventEmitter } = require('events');
+    const vm = require('vm');
+    const {
+        createVoipBridge,
+        extractCallSignalFromNode,
+        normalizeCallEndReason,
+    } = require('../src/webchat/voipBridge');
+
+    // ── A. Unit checks for signal extraction & end-reason normalization ──
+    assert.deepStrictEqual(
+        extractCallSignalFromNode({
+            tag: 'receipt',
+            attrs: { id: 'OFFER_STZ_1', from: '2348011112222@s.whatsapp.net', type: 'offer' },
+            content: [],
+        }),
+        {
+            kind: 'receipt',
+            stanzaId: 'OFFER_STZ_1',
+            callId: null,
+            receiptType: 'offer',
+            from: '2348011112222@s.whatsapp.net',
+        }
+    );
+    assert.deepStrictEqual(
+        extractCallSignalFromNode({
+            tag: 'call',
+            attrs: { from: '2348011112222@s.whatsapp.net' },
+            content: [{ tag: 'relaylatency', attrs: { 'call-id': 'CALL_RING_1' } }],
+        }),
+        {
+            kind: 'ringing',
+            source: 'relaylatency',
+            callId: 'CALL_RING_1',
+            from: '2348011112222@s.whatsapp.net',
+        }
+    );
+    assert.deepStrictEqual(
+        extractCallSignalFromNode({
+            tag: 'call',
+            attrs: { from: '2348011112222@s.whatsapp.net' },
+            content: [{ tag: 'reject', attrs: { 'call-id': 'CALL_RING_1', reason: 'busy' } }],
+        }),
+        {
+            kind: 'end_reason',
+            source: 'reject',
+            callId: 'CALL_RING_1',
+            reason: 'busy',
+            from: '2348011112222@s.whatsapp.net',
+        }
+    );
+
+    assert.equal(normalizeCallEndReason({ wasActive: false, direction: 'outgoing', rawReason: 'ended' }), 'no_answer');
+    assert.equal(normalizeCallEndReason({ wasActive: false, direction: 'outgoing', rawReason: 'ended', remoteReason: 'busy' }), 'busy');
+    assert.equal(normalizeCallEndReason({ wasActive: false, direction: 'outgoing', rawReason: 'ended', remoteReason: 'reject' }), 'rejected');
+    assert.equal(normalizeCallEndReason({ wasActive: false, direction: 'outgoing', rawReason: 'hangup' }), 'cancelled');
+    assert.equal(normalizeCallEndReason({ wasActive: true, direction: 'outgoing', rawReason: 'hangup' }), 'ended');
+    assert.equal(normalizeCallEndReason({ wasActive: false, direction: 'incoming', rawReason: 'timeout' }), 'missed');
+
+    // ── B. Full bridge test: outgoing call transitions offering -> ringing via CB:receipt, never downgrades, broadcasts call_ended ──
+    const sentFrames = [];
+    const fakeWs = new EventEmitter();
+    fakeWs.readyState = 1;
+    fakeWs.send = (payload) => {
+        if (typeof payload === 'string') sentFrames.push(JSON.parse(payload));
+    };
+
+    const mockSockWs = new EventEmitter();
+    const mockSockEv = new EventEmitter();
+    let installedCallHandler = null;
+    const mockSock = {
+        ws: mockSockWs,
+        ev: mockSockEv,
+        setCallStanzaHandler(fn) { installedCallHandler = fn; },
+        sendNode: async () => {},
+        authState: { creds: { me: { id: '2348000000000:1@s.whatsapp.net' } }, keys: { get: async () => ({}) } },
+    };
+
+    let currentMockCall = null;
+    class MockCall extends EventEmitter {
+        constructor(wasmCall, direction) {
+            super();
+            this.id = wasmCall.id;
+            this.peer = wasmCall.peer;
+            this.direction = direction;
+            this.status = 'offering';
+            this.ringingCalls = 0;
+            this.state = {};
+            currentMockCall = this;
+        }
+        ringing() {
+            this.ringingCalls++;
+            // Simulate baileys-voip keeping status or setting ringing
+            this.status = 'ringing';
+        }
+        signal() {}
+        refresh() {}
+        async hangup() {
+            this.status = 'ended';
+        }
+    }
+
+    let offerHook = null;
+    const endedEvents = [];
+    const bridge = createVoipBridge({
+        getSock: () => mockSock,
+        canonicalChat: (j) => j,
+        displayNameFor: () => 'Israel',
+        onCallEnded: (ev) => endedEvents.push(ev),
+        voipRuntimeOverride: () => ({
+            Call: MockCall,
+            CallStatus: { Offering: 'offering', Ringing: 'ringing', Active: 'active', Ended: 'ended' },
+            AudioResource: class { constructor() { this.playbackDuration = 0; } },
+            createAudioPlayer: () => ({ play() {}, stop() {} }),
+            baileysMod: {
+                encodeBinaryNode: (n) => Buffer.from(JSON.stringify(n)),
+                decodeBinaryNode: async (b) => JSON.parse(b.toString('utf8')),
+                assertMeId: () => '2348000000000:1@s.whatsapp.net',
+                jidNormalizedUser: (j) => j,
+                isLidUser: () => false,
+                isPnUser: () => true,
+                isHostedLidUser: () => false,
+                isHostedPnUser: () => false,
+            },
+            wasm: {
+                VoipEngine: class {
+                    constructor(host) { this.host = host; }
+                    async call(target) {
+                        // Simulate outgoing <call><offer/></call> sent via host.sendNode
+                        await this.host.sendNode(Buffer.from(JSON.stringify({
+                            tag: 'call',
+                            attrs: { id: 'STZ_OUT_1', to: target },
+                            content: [{ tag: 'offer', attrs: { 'call-id': 'CALL_OUT_1' } }],
+                        })));
+                        return { id: 'CALL_OUT_1', peer: target };
+                    }
+                    async ingest() { return { ack: 'engine', notices: [], controls: [] }; }
+                    disconnect() {}
+                },
+            },
+            wasmMod: {},
+            createHostOverride: null,
+        }),
+    });
+
+    await bridge.attachSocket(mockSock);
+    bridge.attachWs(fakeWs);
+    sentFrames.length = 0;
+
+    // 1. Place outgoing voice call -> starts in 'offering' ("Calling…")
+    const placed = await bridge.placeCall('2348011112222@s.whatsapp.net', { video: false });
+    assert.equal(placed.active?.status, 'offering', 'Starts in offering (Calling…) before remote device acks');
+
+    // 1b. Self-device sender receipt must NOT falsely promote to 'ringing' while callee is offline!
+    mockSockWs.emit('CB:receipt', {
+        tag: 'receipt',
+        attrs: { id: 'STZ_OUT_1', from: '2348000000000@s.whatsapp.net', type: 'sender' },
+        content: [],
+    });
+    assert.equal(bridge.snapshotState().active?.status, 'offering', 'Ignores self-device sender receipt');
+
+    // 2. Remote phone delivers <receipt id="STZ_OUT_1"> -> IMMEDIATELY promotes to 'ringing' ("Ringing…")!
+    mockSockWs.emit('CB:receipt', {
+        tag: 'receipt',
+        attrs: { id: 'STZ_OUT_1', from: '2348011112222@s.whatsapp.net' },
+        content: [],
+    });
+    assert.equal(bridge.snapshotState().active?.status, 'ringing', 'Promotes to ringing on offer delivery receipt');
+    assert.equal(currentMockCall.ringingCalls, 1, 'Notifies Call.ringing()');
+
+    // 3. Stale 'offering' stateChange must NOT downgrade 'ringing' back to 'offering'!
+    currentMockCall.emit('stateChange', 'ringing', { status: 'offering' });
+    assert.equal(bridge.snapshotState().active?.status, 'ringing', 'Never downgrades ringing back to offering');
+
+    // 4. Remote phone sends <call><reject call-id="CALL_OUT_1" reason="busy"/> and call ends -> broadcasts call_ended with reason="busy"
+    assert.ok(typeof installedCallHandler === 'function', 'Call stanza handler installed');
+    await installedCallHandler({
+        tag: 'call',
+        attrs: { from: '2348011112222@s.whatsapp.net' },
+        content: [{ tag: 'reject', attrs: { 'call-id': 'CALL_OUT_1', reason: 'busy' } }],
+    });
+    currentMockCall.emit('stateChange', 'ringing', { status: 'ended', reason: 'ended' });
+
+    const callEndedMsg = sentFrames.find((m) => m.type === 'call_ended');
+    assert.ok(callEndedMsg, 'Broadcasts call_ended over /ws/call');
+    assert.equal(callEndedMsg.reason, 'busy', 'Preserves remote busy termination reason');
+    assert.equal(callEndedMsg.name, 'Israel');
+    assert.equal(endedEvents[0]?.reason, 'busy');
+
+    // 5. Second outgoing call promoted via <call><relaylatency> stanza & ends unanswered -> reason="no_answer"
+    sentFrames.length = 0;
+    await bridge.placeCall('2348011112222@s.whatsapp.net', { video: false });
+    assert.equal(bridge.snapshotState().active?.status, 'offering');
+    await installedCallHandler({
+        tag: 'call',
+        attrs: { from: '2348011112222@s.whatsapp.net' },
+        content: [{ tag: 'relaylatency', attrs: { 'call-id': 'CALL_OUT_1' } }],
+    });
+    assert.equal(bridge.snapshotState().active?.status, 'ringing', 'Promotes to ringing on <relaylatency> too');
+    currentMockCall.emit('stateChange', 'ringing', { status: 'ended', reason: 'timeout' });
+    const noAnswerMsg = sentFrames.find((m) => m.type === 'call_ended');
+    assert.equal(noAnswerMsg?.reason, 'no_answer', 'Unanswered outgoing call reports no_answer');
+    await bridge.destroy();
+
+    // ── C. Frontend Calling UX & Markup Parity Checks ──
+    const html = fs.readFileSync(path.join(__dirname, '../src/webchat/public/index.html'), 'utf8');
+    const voipJs = fs.readFileSync(path.join(__dirname, '../src/webchat/public/js/voip.js'), 'utf8');
+    const iconsJs = fs.readFileSync(path.join(__dirname, '../src/webchat/public/js/icons.js'), 'utf8');
+    const css = fs.readFileSync(path.join(__dirname, '../src/webchat/public/css/components.css'), 'utf8');
+
+    // Expand button must be inside .voip-act-controls (visible for BOTH voice AND video calls!)
+    const controlsBlock = html.match(/<div class="voip-act-controls">[\s\S]*?<\/div>/)?.[0] || '';
+    assert.match(controlsBlock, /id="voip-act-expand"/, 'Expand-to-fullscreen button sits in main control bar for voice + video calls');
+    assert.match(controlsBlock, /id="voip-act-more"/, '3-dot device/options menu button sits in main control bar');
+    assert.match(html, /id="voip-voice-stage"/, 'Full-screen voice stage exists in index.html');
+    assert.match(html, /id="voip-act-collapse"/, 'Full-screen minimize/collapse button exists');
+    assert.match(html, /id="voip-ended-card"/, 'Official ended-call dark card exists');
+    assert.match(html, /id="voip-ended-close"/, 'Ended-call card has top-right X dismiss button');
+    assert.doesNotMatch(voipJs, /if\s*\(!showVideoStage\s*&&\s*videoExpanded\)/, 'Voice calls are never blocked from full-screen expansion');
+    assert.match(voipJs, /function startRingback/, 'Outgoing ringback synthesizer present');
+    assert.match(iconsJs, /micOff:/, 'micOff icon defined');
+    assert.match(iconsJs, /callVideoOff:/, 'callVideoOff icon defined');
+    assert.match(iconsJs, /callHangup:/, 'callHangup icon defined');
+    assert.match(css, /\.voip-ended-card\s*\{/, 'Ended-call card styled in components.css');
+    assert.match(css, /\.voip-voice-stage\s*\{/, 'Full-screen voice stage styled in components.css');
+    assert.match(css, /@keyframes voipVoiceRipple/, 'Voice ringing ripple animation present');
+
+    // Evaluate formatCallEndedCopy & statusLabelForActive directly
+    const copyFn = voipJs.match(/export function formatCallEndedCopy[\s\S]*?\n\}/)?.[0];
+    const clockFn = voipJs.match(/function formatCallClock[\s\S]*?\n\}/)?.[0];
+    const statusFn = voipJs.match(/export function statusLabelForActive[\s\S]*?\n\}/)?.[0];
+    assert.ok(copyFn && clockFn && statusFn, 'Found exported voip.js helpers');
+    const sb = {};
+    vm.runInNewContext(
+        `${clockFn}\n${copyFn.replace(/^export\s+/, '')}\n${statusFn.replace(/^export\s+/, '')}\nthis.formatCallEndedCopy = formatCallEndedCopy; this.statusLabelForActive = statusLabelForActive;`,
+        sb
+    );
+    assert.equal(sb.statusLabelForActive({ status: 'offering' }), 'Calling…');
+    assert.equal(sb.statusLabelForActive({ status: 'ringing' }), 'Ringing…');
+    assert.equal(sb.formatCallEndedCopy({ reason: 'no_answer', name: 'Israel' }).title, 'No answer');
+    assert.equal(sb.formatCallEndedCopy({ reason: 'rejected', name: 'Israel' }).title, 'Declined');
+    assert.equal(sb.formatCallEndedCopy({ reason: 'busy', name: 'Israel' }).title, 'Busy');
+    assert.equal(sb.formatCallEndedCopy({ reason: 'answered_elsewhere' }).title, 'Answered on another device');
+    assert.deepStrictEqual(
+        {
+            title: sb.formatCallEndedCopy({ wasActive: true, durationSecs: 42 }).title,
+            sub: sb.formatCallEndedCopy({ wasActive: true, durationSecs: 42 }).sub,
+        },
+        { title: 'Call ended', sub: '00:42' }
+    );
+});
+
 
 
 
