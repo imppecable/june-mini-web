@@ -1313,60 +1313,61 @@
   color: var(--text-secondary);
 }
 
-.deleted-recover-btn {
+.bubble .deleted-recover-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  margin-top: 6px;
-  padding: 4px 10px;
-  border: 1px solid rgba(37, 211, 102, 0.35);
+  gap: 4px;
+  margin-top: 5px;
+  padding: 3px 9px;
+  min-height: 0;
+  border: 1px solid rgba(37, 211, 102, 0.32);
   border-radius: 999px;
-  background: rgba(37, 211, 102, 0.12);
+  background: rgba(37, 211, 102, 0.11);
   color: var(--accent, #25d366);
   font-style: normal;
-  font-size: 0.74rem;
+  font-size: 0.71rem;
   font-weight: 600;
-  line-height: 1.25;
+  line-height: 1.2;
   cursor: pointer;
   transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
 }
 
-.deleted-recover-btn:hover {
-  background: rgba(37, 211, 102, 0.22);
-  border-color: rgba(37, 211, 102, 0.55);
+.bubble .deleted-recover-btn:hover {
+  background: rgba(37, 211, 102, 0.2);
+  border-color: rgba(37, 211, 102, 0.5);
 }
 
-.deleted-recover-btn:active {
+.bubble .deleted-recover-btn:active {
   transform: scale(0.97);
 }
 
 .deleted-recover-ico,
 .deleted-recovered-ico {
   display: inline-flex;
-  width: 13px;
-  height: 13px;
+  width: 12px;
+  height: 12px;
   flex-shrink: 0;
 }
 
 .deleted-recover-ico svg,
 .deleted-recovered-ico svg {
-  width: 13px;
-  height: 13px;
+  width: 12px;
+  height: 12px;
 }
 
 .deleted-recovered-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 6px;
-  padding: 3px 8px;
+  gap: 6px;
+  margin-bottom: 5px;
+  padding: 2px 7px;
   border-radius: 8px;
   background: rgba(37, 211, 102, 0.14);
   border: 1px solid rgba(37, 211, 102, 0.28);
   font-style: normal;
-  font-size: 0.7rem;
-  line-height: 1.25;
+  font-size: 0.68rem;
+  line-height: 1.2;
 }
 
 .bubble.sticker-bubble .deleted-recovered-bar {
@@ -1374,7 +1375,7 @@
   border-color: rgba(37, 211, 102, 0.36);
   backdrop-filter: blur(6px);
   border-radius: 999px;
-  padding: 4px 10px;
+  padding: 3px 8px;
 }
 
 [data-theme="light"] .bubble.sticker-bubble .deleted-recovered-bar {
@@ -1391,26 +1392,28 @@
   white-space: nowrap;
 }
 
-.deleted-hide-btn {
+.bubble .deleted-hide-btn {
   border: 0;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 0.7rem;
+  font-size: 0.68rem;
   font-weight: 600;
-  padding: 1px 4px;
+  padding: 1px 6px;
+  min-height: 0;
+  gap: 0;
   cursor: pointer;
-  border-radius: 4px;
+  border-radius: 999px;
 }
 
-.deleted-hide-btn:hover {
+.bubble .deleted-hide-btn:hover {
   color: var(--text-primary);
   background: rgba(255, 255, 255, 0.08);
 }
 
-[data-theme="light"] .deleted-recover-btn {
+[data-theme="light"] .bubble .deleted-recover-btn {
   color: #008069;
-  border-color: rgba(0, 128, 105, 0.32);
-  background: rgba(0, 128, 105, 0.09);
+  border-color: rgba(0, 128, 105, 0.3);
+  background: rgba(0, 128, 105, 0.08);
 }
 
 [data-theme="light"] .deleted-recovered-tag {
@@ -10616,6 +10619,6 @@ button:focus-visible, .btn:focus-visible, a[class*="btn"]:focus-visible {
 
 /* June Mini padded round buttons + light/black polish */
 .btn,.button,.settings-btn,.modal-btn,.dialog-btn,.primary-btn,.secondary-btn,a[class*="btn"]:not(.icon-btn){border-radius:999px!important;padding:13px 24px!important;min-height:48px!important;display:inline-flex!important;align-items:center!important;justify-content:center!important;gap:8px!important;box-sizing:border-box!important}
-button[class*="-btn"]:not(.icon-btn):not(.rail-btn):not(.back-btn):not(.chat-item):not(.emoji-btn):not(.sticker-btn):not(.channel-icon-btn):not(.channel-fwd-btn):not(.voice-play-btn):not(.voice-speed-btn):not(.bubble-hover-btn):not(.sticker-fwd-btn):not(.scroll-bottom-btn):not(.comp-btn):not(.ci-circle-btn):not(.sv-circle-btn):not(.sv-rx-btn):not(.sv-del-btn):not(.sv-hide-btn):not(.sv-send-btn):not(.fwd-send-btn):not(.ptv-play-btn):not(.ptv-mute-btn):not(.lb-btn):not(.cap-btn):not(.cap-vo-btn):not(.voip-btn):not(.voip-ctrl-btn):not(.mai-send-btn):not(.notif-send-btn):not(.pin-btn):not(.del-btn):not(.swipe-btn):not(.ch-add-status-btn):not(.call-type-btn):not(.sc-voice-rec-btn){border-radius:999px!important;padding:11px 20px!important;min-height:44px}
+button[class*="-btn"]:not(.icon-btn):not(.rail-btn):not(.back-btn):not(.chat-item):not(.emoji-btn):not(.sticker-btn):not(.channel-icon-btn):not(.channel-fwd-btn):not(.voice-play-btn):not(.voice-speed-btn):not(.bubble-hover-btn):not(.sticker-fwd-btn):not(.scroll-bottom-btn):not(.comp-btn):not(.ci-circle-btn):not(.sv-circle-btn):not(.sv-rx-btn):not(.sv-del-btn):not(.sv-hide-btn):not(.sv-send-btn):not(.fwd-send-btn):not(.ptv-play-btn):not(.ptv-mute-btn):not(.lb-btn):not(.cap-btn):not(.cap-vo-btn):not(.voip-btn):not(.voip-ctrl-btn):not(.mai-send-btn):not(.notif-send-btn):not(.pin-btn):not(.del-btn):not(.swipe-btn):not(.ch-add-status-btn):not(.call-type-btn):not(.sc-voice-rec-btn):not(.deleted-recover-btn):not(.deleted-hide-btn){border-radius:999px!important;padding:11px 20px!important;min-height:44px}
 [data-theme="light"] .btn,[data-theme="light"] .settings-btn,[data-theme="light"] .secondary-btn{background:#fff!important;color:#075985!important;border:1px solid rgba(37,99,235,.32)!important}
 [data-theme="dark"] .btn,[data-theme="dark"] .settings-btn,[data-theme="dark"] .secondary-btn{background:#0a0a0a!important;color:#e0f2fe!important;border:1px solid rgba(56,189,248,.34)!important}
