@@ -199,9 +199,21 @@
   z-index: 2;
 }
 
+.chat-item .avatar.has-status {
+  width: 41px;
+  height: 41px;
+  margin: 4px;
+}
+
+.chat-item .avatar.has-status .wa-status-ring-svg {
+  inset: -4.5px;
+  width: calc(100% + 9px);
+  height: calc(100% + 9px);
+}
+
 .wa-ring-seg {
   fill: none;
-  stroke-width: 2.55;
+  stroke-width: 2.65;
   stroke-linecap: round;
   transition: stroke 0.18s ease;
 }

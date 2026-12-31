@@ -76,7 +76,7 @@ function buildChatRow(c) {
 
   av.addEventListener('click', (ev) => {
     const cur = entry.data;
-    if (!cur?.hasStatus) return;
+    if (!shouldShowChatListStatusRing(cur)) return;
     if (wrap.classList.contains('open-left') || wrap.classList.contains('open-right')) {
       ev.stopPropagation();
       closeSwipe(wrap);
@@ -210,6 +210,16 @@ function patchTick(tickEl, c) {
   }
 }
 
+function shouldShowChatListStatusRing(c) {
+  if (!c || !c.hasStatus) return false;
+  if (c.statusViewed) return false;
+  if (Array.isArray(c.statusSegments) && c.statusSegments.length > 0) {
+    return c.statusSegments.some(Boolean);
+  }
+  if (typeof c.statusUnread === 'number') return c.statusUnread > 0;
+  return true;
+}
+
 function patchChatRow(entry, c) {
   entry.data = c;
   const active = c.jid === state.currentJid;
@@ -223,14 +233,15 @@ function patchChatRow(entry, c) {
   const hasVisibleName = rawName.replace(INVISIBLE_NAME_RE, '').length > 0;
   const displayName = hasVisibleName ? rawName : (c.number || c.jid.split('@')[0]);
   updateAvatar(entry.av, c.jid, displayName);
+  const showRing = shouldShowChatListStatusRing(c);
   applyAvatarStatusRing(entry.av, {
-    hasStatus: !!c.hasStatus,
+    hasStatus: showRing,
     count: c.statusCount,
     unread: c.statusUnread,
     viewed: !!c.statusViewed,
     segments: c.statusSegments,
   });
-  if (c.hasStatus) {
+  if (showRing) {
     entry.av.setAttribute('role', 'button');
     entry.av.setAttribute('aria-label', `View ${displayName}'s status`);
     entry.av.title = `View ${displayName}'s status`;

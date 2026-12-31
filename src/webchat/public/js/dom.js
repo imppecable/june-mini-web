@@ -358,7 +358,7 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 // Normalize per-status viewed/unviewed segments (0 = viewed gray, 1 = unviewed green)
 // in chronological order starting at 12 o'clock clockwise — matching official WhatsApp Web.
 export function normalizeStatusRingSegments(info = {}) {
-  const MAX_SEGS = 28;
+  const MAX_SEGS = 32;
   let segs = null;
   if (Array.isArray(info.segments) && info.segments.length > 0) {
     segs = info.segments.map((v) => (v ? 1 : 0));
@@ -376,7 +376,7 @@ export function normalizeStatusRingSegments(info = {}) {
   }
   if (info.own) segs = segs.map(() => 1);
   if (segs.length <= MAX_SEGS) return segs;
-  // Downsample proportionally when a contact has >28 active statuses so gaps stay sharp.
+  // Downsample proportionally when a contact has >32 active statuses so gaps stay crisp.
   const out = [];
   for (let i = 0; i < MAX_SEGS; i++) {
     const start = Math.floor((i * segs.length) / MAX_SEGS);
@@ -397,7 +397,8 @@ export function buildStatusRingSvg(segs) {
   svg.setAttribute('aria-hidden', 'true');
   const cx = 32;
   const cy = 32;
-  const r = 29.8;
+  const r = 29.6;
+  const strokeW = 2.65;
   const n = segs.length;
   if (n <= 1) {
     const c = document.createElementNS(SVG_NS, 'circle');
@@ -409,12 +410,22 @@ export function buildStatusRingSvg(segs) {
     return svg;
   }
   const step = 360 / n;
-  const gapDeg = n <= 3 ? 11 : (n <= 6 ? 9 : (n <= 12 ? 7 : (n <= 20 ? 5.5 : 4.5)));
-  const arcSpan = Math.max(2, step - gapDeg);
+  // Account for stroke-linecap="round" extending each arc by strokeW/2 on both ends,
+  // so every count from 2 up to 32 (including 20+ status bursts) preserves crisp empty gaps.
+  const capDeg = (strokeW / r) * (180 / Math.PI);
+  let visGapDeg;
+  if (n === 2) visGapDeg = 9.5;
+  else if (n <= 6) visGapDeg = 10.5;
+  else if (n <= 10) visGapDeg = 9.5;
+  else if (n <= 16) visGapDeg = 8.2;
+  else visGapDeg = Math.min(7.5, Math.max(4.6, step * 0.46));
+  const pathGapDeg = visGapDeg + capDeg;
+  const arcSpan = Math.max(0.6, step - pathGapDeg);
   const largeArc = arcSpan > 180 ? 1 : 0;
   for (let i = 0; i < n; i++) {
-    const a0 = (-90 + i * step + gapDeg / 2) * (Math.PI / 180);
-    const a1 = (-90 + (i + 1) * step - gapDeg / 2) * (Math.PI / 180);
+    const midDeg = -90 + (i + 0.5) * step;
+    const a0 = (midDeg - arcSpan / 2) * (Math.PI / 180);
+    const a1 = (midDeg + arcSpan / 2) * (Math.PI / 180);
     const x0 = cx + r * Math.cos(a0);
     const y0 = cy + r * Math.sin(a0);
     const x1 = cx + r * Math.cos(a1);

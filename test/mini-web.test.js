@@ -9108,6 +9108,91 @@ test('45. Instant 0ms SSE Live Messages (liveMsg + chatPatch), All-Chat Preloade
             assert.equal(lordSt.unread, 1);
             assert.deepStrictEqual(lordSt.segments, [0, 0, 0, 1], '/api/updates exposes exact segments array');
 
+            // 3b) Multi-photo burst regression (22 uncaptioned photos in 2 bursts + 1 identical fileSha256 LID echo):
+            // dedupStatusItems MUST keep all 22 distinct photos (NOT collapse them into 2!) and slide-by-slide
+            // /api/updates/viewed MUST mark only viewed slides gray!
+            const israelPn = '2348099990001@s.whatsapp.net';
+            const israelLid = '999888777666111@lid';
+            sock.ev.emit('contacts.upsert', [{ id: israelPn, lid: israelLid, name: 'Israel' }]);
+            sock.ev.emit('messages.upsert', {
+                type: 'notify',
+                messages: [{
+                    key: { id: 'MSG_ISRAEL_CHAT', remoteJid: israelPn, fromMe: false },
+                    pushName: 'Israel',
+                    messageTimestamp: nowSec - 120,
+                    message: { conversation: 'Bhhhh' },
+                }],
+            });
+            const burst1Ts = nowSec - 100;
+            const burst2Ts = nowSec - 20;
+            const burstMsgs = [];
+            for (let i = 0; i < 11; i++) {
+                burstMsgs.push({
+                    key: { id: `ST_ISR_A_${i}`, remoteJid: 'status@broadcast', participant: israelPn, fromMe: false },
+                    pushName: 'Israel',
+                    messageTimestamp: burst1Ts,
+                    message: { imageMessage: { mimetype: 'image/jpeg', fileSha256: Buffer.from(`sha-a-${i}`), directPath: `/v/a-${i}.enc` } },
+                });
+            }
+            // Add 1 true LID echo of ST_ISR_A_0 with identical fileSha256 -> MUST collapse!
+            burstMsgs.push({
+                key: { id: 'ST_ISR_A_0_LID_ECHO', remoteJid: 'status@broadcast', participant: israelLid, fromMe: false },
+                pushName: 'Israel',
+                messageTimestamp: burst1Ts + 1,
+                message: { imageMessage: { mimetype: 'image/jpeg', fileSha256: Buffer.from('sha-a-0'), directPath: '/v/a-0.enc' } },
+            });
+            for (let i = 0; i < 11; i++) {
+                burstMsgs.push({
+                    key: { id: `ST_ISR_B_${i}`, remoteJid: 'status@broadcast', participant: israelPn, fromMe: false },
+                    pushName: 'Israel',
+                    messageTimestamp: burst2Ts,
+                    message: { imageMessage: { mimetype: 'image/jpeg', fileSha256: Buffer.from(`sha-b-${i}`), directPath: `/v/b-${i}.enc` } },
+                });
+            }
+            sock.ev.emit('messages.upsert', { type: 'notify', messages: burstMsgs });
+            await new Promise((r) => setTimeout(r, 80));
+
+            // View ONLY the first 11 statuses slide-by-slide via POST /api/updates/viewed
+            for (let i = 0; i < 11; i++) {
+                const vRes = await reqJson(base, '/api/updates/viewed', {
+                    method: 'POST',
+                    cookie,
+                    body: { sender: israelPn, id: `ST_ISR_A_${i}` },
+                });
+                assert.equal(vRes.status, 200);
+            }
+
+            const burstChats = await reqJson(base, '/api/chats?limit=50', { cookie });
+            const israelChat = burstChats.json.chats.find((c) => c.jid === israelPn);
+            assert.ok(israelChat, 'Found Israel in /api/chats');
+            assert.equal(israelChat.statusCount, 22, 'All 22 distinct burst photos preserved (only identical fileSha256 LID echo collapsed)');
+            assert.equal(israelChat.statusUnread, 11, 'Slide-by-slide viewing leaves remaining 11 statuses unviewed');
+            assert.deepStrictEqual(
+                israelChat.statusSegments,
+                [...Array(11).fill(0), ...Array(11).fill(1)],
+                'Exact 22-segment ring [11 viewed gray, 11 unviewed green]'
+            );
+
+            // Revoking 1 status removes it from count immediately (22 -> 21)
+            sock.ev.emit('messages.upsert', {
+                type: 'notify',
+                messages: [{
+                    key: { id: 'REV_ISR_B_10', remoteJid: 'status@broadcast', participant: israelPn, fromMe: false },
+                    messageTimestamp: nowSec - 1,
+                    message: {
+                        protocolMessage: {
+                            type: 0,
+                            key: { id: 'ST_ISR_B_10', remoteJid: 'status@broadcast', participant: israelPn, fromMe: false },
+                        },
+                    },
+                }],
+            });
+            await new Promise((r) => setTimeout(r, 50));
+            const afterRevChats = await reqJson(base, '/api/chats?limit=50', { cookie });
+            const israelAfterRev = afterRevChats.json.chats.find((c) => c.jid === israelPn);
+            assert.equal(israelAfterRev.statusCount, 21, 'Revoked status immediately removed from segmented ring count');
+            assert.equal(israelAfterRev.statusUnread, 10, 'Revoked unviewed status immediately removed from unread count');
+
             // 4) Verify frontend modules & segmented SVG math
             const domJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'webchat', 'public', 'js', 'dom.js'), 'utf8');
             const msgJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'webchat', 'public', 'js', 'messages.js'), 'utf8');
@@ -9117,13 +9202,16 @@ test('45. Instant 0ms SSE Live Messages (liveMsg + chatPatch), All-Chat Preloade
 
             assert.match(domJs, /export function applyAvatarStatusRing/, 'dom.js exports applyAvatarStatusRing');
             assert.match(domJs, /wa-status-ring-svg/, 'dom.js builds segmented SVG ring');
+            assert.match(domJs, /capDeg/, 'dom.js compensates for stroke-linecap="round" endcap overhang so 22+ dots never touch');
             assert.match(compCss, /\.wa-status-ring-svg/, 'CSS styles segmented WhatsApp status ring');
+            assert.match(compCss, /\.chat-item \.avatar\.has-status/, 'CSS insets ringed chat-list avatar to match official WhatsApp proportions');
             assert.match(compCss, /\.wa-ring-seg\.unread/, 'CSS styles green unviewed ring segments');
             assert.match(compCss, /\.wa-ring-seg\.viewed/, 'CSS styles muted gray viewed ring segments');
             assert.match(msgJs, /export function applyLiveMessage/, 'messages.js applies SSE liveMsg in 0ms');
             assert.match(msgJs, /export function preloadAllChatThreads/, 'messages.js batch-preloads all chats');
             assert.match(msgJs, /june_web_threads_v1/, 'messages.js persists preloaded threads in IndexedDB');
             assert.match(chatListJs, /export function applyLiveChatPatch/, 'chatList.js applies SSE chatPatch in 0ms');
+            assert.match(chatListJs, /shouldShowChatListStatusRing/, 'chatList.js hides all-viewed gray rings in Chats list matching web.whatsapp.com');
             assert.match(appJs, /applyLiveChatPatch\(payload\.chatPatch\)/, 'app.js wires instant chatPatch on SSE message');
             assert.match(appJs, /applyLiveMessage\(payload\.jid, payload\.liveMsg\)/, 'app.js wires instant liveMsg on SSE message');
 
@@ -9135,7 +9223,8 @@ test('45. Instant 0ms SSE Live Messages (liveMsg + chatPatch), All-Chat Preloade
             assert.deepStrictEqual(Array.from(sb.normalizeStatusRingSegments({ segments: [0, 0, 0, 1] })), [0, 0, 0, 1]);
             assert.deepStrictEqual(Array.from(sb.normalizeStatusRingSegments({ count: 4, unread: 1 })), [0, 0, 0, 1]);
             assert.deepStrictEqual(Array.from(sb.normalizeStatusRingSegments({ count: 3, own: true })), [1, 1, 1]);
-            assert.equal(sb.normalizeStatusRingSegments({ count: 50, unread: 5 }).length, 28, 'Caps ultra-long status rings at 28 legible segments');
+            assert.equal(sb.normalizeStatusRingSegments({ count: 22, unread: 11 }).length, 22, '22-status burst renders all 22 distinct segments');
+            assert.equal(sb.normalizeStatusRingSegments({ count: 50, unread: 5 }).length, 32, 'Caps ultra-long status rings at 32 legible segments');
         } finally {
             try { sseReq.req.destroy(); } catch (_) {}
         }

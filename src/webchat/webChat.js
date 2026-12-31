@@ -1805,7 +1805,9 @@ function attachChatUI(app, deps) {
         const posterMaxTs = new Map(); // posterCanon -> maxTsMs
         const statusMem = store?.messages?.get('status@broadcast');
 
+        const posterMarkedIds = new Map(); // posterCanon -> Set<string>
         for (const id of ids) {
+            chatStore.setMsgMeta('status@broadcast', id, { statusViewed: true });
             let poster = '';
             let tsMs = 0;
             const mem = statusMem?.get(id);
@@ -1826,6 +1828,8 @@ function attachChatUI(app, deps) {
                 if (canonP && !isOwnCallJid(canonP)) {
                     const effectiveTs = tsMs || toTsMs(fallbackTs) || Date.now();
                     posterMaxTs.set(canonP, Math.max(posterMaxTs.get(canonP) || 0, effectiveTs));
+                    if (!posterMarkedIds.has(canonP)) posterMarkedIds.set(canonP, new Set());
+                    posterMarkedIds.get(canonP).add(id);
                 }
             }
         }
@@ -1842,12 +1846,27 @@ function attachChatUI(app, deps) {
         for (const [posterCanon, viewedTs] of posterMaxTs) {
             const related = relatedStatusJids(posterCanon, since);
             const prevMax = maxStatusReadTs(related);
-            const nextTs = Math.max(prevMax, viewedTs);
-            if (nextTs > prevMax) {
-                for (const j of related) {
-                    chatStore.setRead('status:' + j, nextTs);
+            const markedSet = posterMarkedIds.get(posterCanon);
+            let didAdvance = false;
+            if (markedSet && markedSet.size > 0) {
+                // Only advance whole-timestamp cutoff up to timestamps where no unviewed sibling
+                // shares the exact same second (prevents same-second burst items from turning gray early).
+                const allItems = dedupStatusItems(chatStore.statusItems(related, since));
+                const metasById = chatStore.getMsgMetas?.('status@broadcast', allItems.map((i) => String(i.id))) || new Map();
+                const hasUnviewedAtOrBefore = allItems.some((it) =>
+                    (Number(it.ts) || 0) <= viewedTs && !metasById.get(String(it.id))?.statusViewed && !markedSet.has(String(it.id))
+                );
+                if (!hasUnviewedAtOrBefore && viewedTs > prevMax) {
+                    for (const j of related) chatStore.setRead('status:' + j, viewedTs);
                 }
+                didAdvance = true;
+            } else if (viewedTs > prevMax) {
+                for (const j of related) chatStore.setRead('status:' + j, viewedTs);
+                didAdvance = true;
+            }
+            if (didAdvance) {
                 updated++;
+                storeVersion++;
                 dismissPushedTag(`june-status-${posterCanon}`, posterCanon, { tab: 'updates' });
                 emitEvent('updates', { sender: posterCanon, action: 'read' });
                 emitEvent('chats', { statusViewed: posterCanon });
@@ -2001,11 +2020,23 @@ function attachChatUI(app, deps) {
                 // (including decrypted secretEncryptedMessage MESSAGE_EDIT updates!).
                 if (update && update.message === null && update.messageStubType === 1) {
                     const chats = addressesOf(key.remoteJid, key.remoteJidAlt, chatJid);
+                    let touchedStatus = false;
                     for (const c of chats) {
                         chatStore.setMsgMeta(c, msgId, { deleted: true });
                         chatStore.markIndexDeleted(c, msgId);
-                        emitEvent('message', { jid: c, deleteId: msgId });
-                        emitEvent('chats', { jid: c });
+                        if (c === 'status@broadcast') {
+                            touchedStatus = true;
+                            try { store?.messages?.get('status@broadcast')?.delete(msgId); } catch (_) {}
+                            try { chatStore.deleteStatusItem?.('status@broadcast', msgId); } catch (_) {}
+                        } else {
+                            emitEvent('message', { jid: c, deleteId: msgId });
+                            emitEvent('chats', { jid: c });
+                        }
+                    }
+                    if (touchedStatus) {
+                        storeVersion++;
+                        emitEvent('updates', { id: msgId, deleted: true });
+                        emitEvent('chats', { statusUpdated: true });
                     }
                     continue;
                 }
@@ -2014,11 +2045,23 @@ function attachChatUI(app, deps) {
                     if (parsedUpd?.kind === 'revoke') {
                         const targetId = String(parsedUpd.targetKey?.id || msgId);
                         const chats = addressesOf(parsedUpd.targetKey?.remoteJid, key.remoteJid, key.remoteJidAlt, chatJid);
+                        let touchedStatus = false;
                         for (const c of chats) {
                             chatStore.setMsgMeta(c, targetId, { deleted: true });
                             chatStore.markIndexDeleted(c, targetId);
-                            emitEvent('message', { jid: c, deleteId: targetId });
-                            emitEvent('chats', { jid: c });
+                            if (c === 'status@broadcast') {
+                                touchedStatus = true;
+                                try { store?.messages?.get('status@broadcast')?.delete(targetId); } catch (_) {}
+                                try { chatStore.deleteStatusItem?.('status@broadcast', targetId); } catch (_) {}
+                            } else {
+                                emitEvent('message', { jid: c, deleteId: targetId });
+                                emitEvent('chats', { jid: c });
+                            }
+                        }
+                        if (touchedStatus) {
+                            storeVersion++;
+                            emitEvent('updates', { id: targetId, deleted: true });
+                            emitEvent('chats', { statusUpdated: true });
                         }
                         continue;
                     }
@@ -3322,6 +3365,9 @@ function attachChatUI(app, deps) {
 
                     // Preserve viewed/unviewed status ring state synced from primary phone.
                     if (!normalizedKey.fromMe && cleanPart && ts > 0) {
+                        if (raw.statusAlreadyViewed === true) {
+                            chatStore.setMsgMeta('status@broadcast', String(normalizedKey.id), { statusViewed: true });
+                        }
                         const posterCanon = canonicalChat(cleanPart) || cleanPart;
                         let tr = viewedTracker.get(posterCanon);
                         if (!tr) {
@@ -7581,6 +7627,38 @@ function attachChatUI(app, deps) {
     }
 
     const GHOST_STATUS_RE = /^(· Unsupported message ·|⚙️ System message|🔒\s*Waiting for this message|Message deleted|This message was deleted)$/i;
+    const GENERIC_STATUS_MEDIA_TEXTS = new Set([
+        '🖼️ Photo', '📷 Photo', 'Photo',
+        '🎬 Video', '🎥 Video', 'Video',
+        '🎵 Audio', '🎤 Voice message', 'Audio',
+        '🩹 Sticker', '✨ Sticker', 'Sticker',
+        '📄 Document', 'Document',
+    ]);
+
+    function unwrapStatusPayload(message) {
+        if (!message || typeof message !== 'object') return null;
+        let inner = unwrapMessage(message);
+        if (inner?.statusMentionMessage?.message) inner = unwrapMessage(inner.statusMentionMessage.message) || inner.statusMentionMessage.message;
+        else if (inner?.statusQuotedMessage?.message) inner = unwrapMessage(inner.statusQuotedMessage.message) || inner.statusQuotedMessage.message;
+        return inner;
+    }
+
+    function statusMediaFingerprint(raw) {
+        if (!raw?.message) return '';
+        const inner = unwrapStatusPayload(raw.message);
+        const media = inner ? extractMedia(inner) : null;
+        const c = media?.content;
+        if (!c || typeof c !== 'object') return '';
+        const sha = c.fileSha256 || c.fileEncSha256 || c.mediaKey;
+        if (sha) {
+            if (Buffer.isBuffer(sha)) return `${media.kind}:sha:${sha.toString('base64')}`;
+            if (sha instanceof Uint8Array) return `${media.kind}:sha:${Buffer.from(sha).toString('base64')}`;
+            if (typeof sha === 'string' && sha) return `${media.kind}:sha:${sha}`;
+        }
+        if (typeof c.directPath === 'string' && c.directPath) return `${media.kind}:dp:${c.directPath}`;
+        if (typeof c.url === 'string' && c.url) return `${media.kind}:url:${c.url}`;
+        return '';
+    }
 
     function isDisplayableStatusRow(item) {
         if (!item || !item.id) return false;
@@ -7591,7 +7669,7 @@ function attachChatUI(app, deps) {
             null;
         if (raw) {
             if (!raw.message || Number(raw.messageStubType) > 0 || isSilentRow(raw)) return false;
-            const inner = unwrapMessage(raw.message);
+            const inner = unwrapStatusPayload(raw.message);
             if (!inner || inner.protocolMessage || inner.reactionMessage) return false;
             if (extractMedia(inner)) return true;
             const hasText = Boolean(
@@ -7605,6 +7683,7 @@ function attachChatUI(app, deps) {
 
     function dedupStatusItems(rawItems) {
         const out = [];
+        const outMeta = [];
         const seenIds = new Set();
         for (const item of (rawItems || [])) {
             if (!isDisplayableStatusRow(item)) continue;
@@ -7612,17 +7691,46 @@ function attachChatUI(app, deps) {
             if (seenIds.has(id)) continue;
             const normTxt = String(item.text || '').trim();
             const ts = Number(item.ts) || 0;
-            // Collapse LID/PN echo or duplicate retry frames with identical text within 3 seconds.
-            const dup = out.some((prev) =>
-                Math.abs((prev.ts || 0) - ts) <= 3000 &&
-                String(prev.text || '').trim() === normTxt &&
-                normTxt.length > 0
-            );
+            const raw = (store?.messages?.get('status@broadcast')?.get(id)) ||
+                (chatStore.getRaw?.('status@broadcast', id)) ||
+                null;
+            const mediaSig = statusMediaFingerprint(raw);
+            const isGenericMedia = GENERIC_STATUS_MEDIA_TEXTS.has(normTxt);
+            // Collapse true LID/PN echo duplicates (identical media fileSha256/directPath within 30s,
+            // or identical non-generic text within 3s), while NEVER collapsing multi-photo/video
+            // status bursts whose placeholder text is "🖼️ Photo" / "🎬 Video" and whose media differs!
+            let dup = false;
+            for (let i = 0; i < out.length; i++) {
+                const prev = out[i];
+                const pm = outMeta[i];
+                if (mediaSig && pm.mediaSig) {
+                    if (mediaSig === pm.mediaSig && Math.abs((prev.ts || 0) - ts) <= 30000) {
+                        dup = true;
+                        break;
+                    }
+                    // Distinct media fingerprints => guaranteed distinct photo/video/audio statuses!
+                    continue;
+                }
+                if (!mediaSig && !pm.mediaSig && !isGenericMedia && normTxt.length > 0) {
+                    if (Math.abs((prev.ts || 0) - ts) <= 3000 && pm.normTxt === normTxt) {
+                        dup = true;
+                        break;
+                    }
+                }
+            }
             if (dup) continue;
             seenIds.add(id);
             out.push(item);
+            outMeta.push({ mediaSig, normTxt });
         }
         return out;
+    }
+
+    function isStatusItemViewed(item, metasById, cutoff) {
+        if (!item) return false;
+        const meta = metasById?.get?.(String(item.id));
+        if (meta?.statusViewed) return true;
+        return (Number(item.ts) || 0) <= cutoff;
     }
 
     function hexToArgbInt(hex) {
@@ -7714,11 +7822,13 @@ function attachChatUI(app, deps) {
                 }
                 const readTs = maxStatusReadTs(allJids);
                 const cutoff = Math.max(readTs, since);
+                const metasById = chatStore.getMsgMetas?.('status@broadcast', cleanItems.map((it) => String(it.id))) || new Map();
+                const segs = cleanItems.map((it) => (isStatusItemViewed(it, metasById, cutoff) ? 0 : 1));
                 entry.count = cleanItems.length;
                 entry.lastTs = cleanItems[cleanItems.length - 1].ts || entry.lastTs;
                 entry.readTs = readTs;
-                entry.unread = cleanItems.filter((it) => (it.ts || 0) > cutoff).length;
-                entry.segments = cleanItems.map((it) => ((it.ts || 0) > cutoff ? 1 : 0));
+                entry.unread = segs.reduce((acc, v) => acc + v, 0);
+                entry.segments = segs;
                 entry.hidden = !isOwnCallJid(canon) && isStatusHiddenFor(allJids);
             }
         } catch (_) {}
@@ -8103,7 +8213,9 @@ function attachChatUI(app, deps) {
         const canon = canonicalChat(sender) || sender;
         const rawItems = dedupStatusItems(chatStore.statusItems(related, since));
         const readTs = maxStatusReadTs(related);
-        const firstUnread = rawItems.findIndex((i) => (i.ts || 0) > Math.max(readTs, since));
+        const cutoff = Math.max(readTs, since);
+        const metasById = chatStore.getMsgMetas?.('status@broadcast', rawItems.map((i) => String(i.id))) || new Map();
+        const firstUnread = rawItems.findIndex((i) => !isStatusItemViewed(i, metasById, cutoff));
         res.json({
             ok: true,
             sender: canon,
@@ -8219,23 +8331,46 @@ function attachChatUI(app, deps) {
         const related = relatedStatusJids(sender, since);
         const canon = canonicalChat(sender) || sender;
         const readBefore = maxStatusReadTs(related);
-        const items = chatStore.statusItems(related, Math.max(readBefore, since));
+        const allItems = dedupStatusItems(chatStore.statusItems(related, since));
         const nowTs = Date.now();
-        for (const j of related) {
-            chatStore.setRead('status:' + j, nowTs);
+        let targetItems = [];
+        if (typeof viewedId === 'string' && viewedId) {
+            const idx = allItems.findIndex((i) => String(i.id) === viewedId);
+            if (idx >= 0) {
+                chatStore.setMsgMeta('status@broadcast', String(viewedId), { statusViewed: true });
+                targetItems = [allItems[idx]];
+                // Only advance the whole-poster read cutoff when all items have been viewed.
+                const metasById = chatStore.getMsgMetas?.('status@broadcast', allItems.map((i) => String(i.id))) || new Map();
+                const cutoff = Math.max(readBefore, since);
+                const anyRemaining = allItems.some((it) => !isStatusItemViewed(it, metasById, cutoff));
+                if (!anyRemaining) {
+                    for (const j of related) chatStore.setRead('status:' + j, nowTs);
+                }
+            } else {
+                chatStore.setMsgMeta('status@broadcast', String(viewedId), { statusViewed: true });
+            }
+        } else {
+            targetItems = allItems.filter((i) => (i.ts || 0) > Math.max(readBefore, since));
+            for (const it of allItems) {
+                chatStore.setMsgMeta('status@broadcast', String(it.id), { statusViewed: true });
+            }
+            for (const j of related) {
+                chatStore.setRead('status:' + j, nowTs);
+            }
         }
         try {
             const sock = getSock();
-            if (sock && items.length && typeof sock.readMessages === 'function') {
+            if (sock && targetItems.length && typeof sock.readMessages === 'function') {
                 // WhatsApp shows the poster that they were viewed, as WhatsApp Web does.
-                await sock.readMessages(items.slice(-50).map((i) => ({
+                await sock.readMessages(targetItems.slice(-50).map((i) => ({
                     remoteJid: 'status@broadcast', id: i.id, participant: i.sender || sender, fromMe: false,
                 })));
             }
         } catch (_) {}
+        storeVersion++;
         emitEvent('updates', { sender: canon });
         emitEvent('chats', { statusViewed: canon });
-        res.json({ ok: true, viewed: items.length });
+        res.json({ ok: true, viewed: targetItems.length });
     });
 
     app.post('/api/updates/reply', requireAuth, jsonParser, async (req, res) => {
@@ -14024,10 +14159,11 @@ function attachChatUI(app, deps) {
                 // Only real displayable statuses (media or text) belong in status@broadcast;
                 // ignore decryption stubs (messageStubType) and unsupported control frames so
                 // ghost status bars never inflate a contact's status count!
-                const hasStatusMedia = Boolean(extractMedia(inner));
+                const statusInner = unwrapStatusPayload(msg.message) || inner;
+                const hasStatusMedia = Boolean(extractMedia(statusInner));
                 const hasStatusText = Boolean(
-                    (typeof inner?.conversation === 'string' && inner.conversation.trim()) ||
-                    (typeof inner?.extendedTextMessage?.text === 'string' && inner.extendedTextMessage.text.trim())
+                    (typeof statusInner?.conversation === 'string' && statusInner.conversation.trim()) ||
+                    (typeof statusInner?.extendedTextMessage?.text === 'string' && statusInner.extendedTextMessage.text.trim())
                 );
                 if (!msg.message || Number(msg.messageStubType) > 0 || (!hasStatusMedia && !hasStatusText)) {
                     return;
@@ -14557,9 +14693,22 @@ function attachChatUI(app, deps) {
         const chats = addressesOf(target.remoteJid, msg?.key?.remoteJid);
         const id = String(target.id);
         if (type === 0) { // REVOKE — "delete for everyone"
+            let touchedStatus = false;
             for (const c of chats) {
                 chatStore.setMsgMeta(c, id, { deleted: true });
                 chatStore.markIndexDeleted(c, id);
+                if (c === 'status@broadcast') {
+                    touchedStatus = true;
+                    try { store?.messages?.get('status@broadcast')?.delete(id); } catch (_) {}
+                    try { chatStore.deleteStatusItem?.('status@broadcast', id); } catch (_) {}
+                }
+            }
+            if (touchedStatus) {
+                storeVersion++;
+                if (!silent) {
+                    emitEvent('updates', { id, deleted: true });
+                    emitEvent('chats', { statusUpdated: true });
+                }
             }
             return;
         }

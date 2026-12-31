@@ -1375,6 +1375,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             myChannelReaction: typeof extra.myChannelReaction === 'string' ? extra.myChannelReaction : '',
             starred: !!extra.starred,
             statusLiked: !!extra.statusLiked,
+            statusViewed: !!extra.statusViewed,
             statusReaction: typeof extra.statusReaction === 'string' ? extra.statusReaction : '',
             waveform: Array.isArray(extra.waveform) ? extra.waveform : null,
         };
@@ -1416,7 +1417,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 channelViews: null, channelResponses: null, channelForwards: null,
                 channelPollHashes: null, channelPollCounts: null, myChannelPollVote: null,
                 channelReactions: null, myChannelReaction: '',
-                starred: false, statusLiked: false, statusReaction: '',
+                starred: false, statusLiked: false, statusViewed: false, statusReaction: '',
                 waveform: null,
             };
             let status = existing.status;
@@ -1453,6 +1454,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 myChannelReaction: pick('myChannelReaction'),
                 starred: !!pick('starred'),
                 statusLiked: !!pick('statusLiked'),
+                statusViewed: !!pick('statusViewed'),
                 statusReaction: String(pick('statusReaction') || ''),
                 waveform: Array.isArray(pick('waveform')) ? pick('waveform') : null,
             };
