@@ -8370,6 +8370,167 @@ test('41. Main WhatsApp Forward to… full-screen picker (sections, preview dock
     }
 });
 
+test('42. Saved Contact Name Priority over @username + Boot Auto-Heal + Status Quick Contact Profile Sheet', async () => {
+    const publicDir = path.join(__dirname, '..', 'src', 'webchat', 'public');
+    const html = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8');
+    const css = fs.readFileSync(path.join(publicDir, 'css', 'components.css'), 'utf8');
+    const modalsJs = fs.readFileSync(path.join(publicDir, 'js', 'modals.js'), 'utf8');
+    const appJs = fs.readFileSync(path.join(publicDir, 'js', 'app.js'), 'utf8');
+
+    // 1. Status Quick Contact Profile Bottom Sheet DOM / CSS / JS wiring
+    assert.ok(html.includes('id="sv-profile-trigger"'), 'Status header avatar+name wrapped in clickable #sv-profile-trigger');
+    assert.ok(html.includes('id="sv-profile-backdrop"'), 'Profile sheet scrim exists outside #status-viewer');
+    assert.ok(html.includes('id="sv-profile-sheet"'), 'Quick Contact Profile Bottom Sheet exists');
+    for (const id of ['svp-avatar-ring', 'svp-avatar', 'svp-name', 'svp-sub', 'svp-act-msg', 'svp-act-voice', 'svp-act-video', 'svp-row-info', 'svp-row-security']) {
+        assert.ok(html.includes(`id="${id}"`), `index.html has #${id}`);
+    }
+    assert.ok(css.includes('#sv-profile-sheet') && css.includes('.svp-avatar-ring') && css.includes('.svp-act-circle'), 'components.css styles Quick Contact Profile Bottom Sheet');
+    assert.ok(modalsJs.includes('export function isStatusProfileOpen()'), 'modals.js exports isStatusProfileOpen');
+    assert.ok(modalsJs.includes('export function closeStatusProfileSheet('), 'modals.js exports closeStatusProfileSheet');
+    assert.ok(modalsJs.includes("svAddPause('profile')") && modalsJs.includes("svRemovePause('profile')"), 'Opening profile sheet pauses status and closing resumes it');
+    assert.ok(modalsJs.includes('openStatusProfileSheet()'), 'Tapping #sv-profile-trigger opens profile sheet');
+    assert.ok(appJs.includes('if (isStatusProfileOpen()) { closeStatusProfileSheet(true); return; }'), 'Android Back closes Quick Contact Profile Sheet before Status Viewer');
+
+    // 2. Unit test: webChatStore boot-time auto-heal for legacy "@username" poisoned phonebook.json
+    const { createWebChatStore } = require('../src/webchat/webChatStore');
+    const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-pb-heal-'));
+    try {
+        const shenksJid = '2348144239258@s.whatsapp.net';
+        const onlyUserJid = '2348099887766@s.whatsapp.net';
+        const dbPath = path.join(storeDir, 'webchat.sqlite');
+        const pbPath = path.join(storeDir, 'phonebook.json');
+        const s1 = createWebChatStore({ dbPath, phonebookPath: pbPath });
+        await s1.ready;
+        s1.logMessage({
+            key: { remoteJid: shenksJid, id: 'HEAL_MSG_1', fromMe: false },
+            pushName: '☆Supreme ☆SHENKs',
+            messageTimestamp: Math.floor(Date.now() / 1000),
+            message: { conversation: 'Yo bro!' },
+        });
+        s1.close();
+
+        // Simulate legacy poisoned phonebook.json where "@tristancage" was saved as saved:true
+        fs.writeFileSync(pbPath, JSON.stringify({
+            '2348144239258': { name: '@tristancage', saved: true, updated: Date.now() - 5000 },
+            '2348099887766': { name: '@onlyhandle', saved: true, updated: Date.now() - 5000 },
+        }));
+
+        const s2 = createWebChatStore({ dbPath, phonebookPath: pbPath });
+        await s2.ready;
+        assert.equal(s2.phonebookRealName(shenksJid), '☆Supreme ☆SHENKs', 'Boot auto-heal restores real push_name from messages');
+        assert.equal(s2.phonebookUsername(shenksJid), '@tristancage', 'Boot auto-heal preserves @username in separate username field');
+        assert.equal(s2.phonebookName(shenksJid), '☆Supreme ☆SHENKs', 'Real name beats @username in phonebookName');
+        assert.equal(s2.phonebookRealName(onlyUserJid), null, 'Contact with only @username has null phonebookRealName');
+        assert.equal(s2.phonebookName(onlyUserJid), '@onlyhandle', 'Contact with no real name falls back to @onlyhandle');
+
+        // Verify setContactName("@someone") never overwrites a real saved name
+        s2.setContactName(shenksJid, '☆Supreme ☆SHENKs');
+        s2.setContactName(shenksJid, '@tristancage');
+        assert.equal(s2.phonebookEntry(shenksJid)?.name, '☆Supreme ☆SHENKs', '@username cannot overwrite saved contact name');
+        assert.equal(s2.phonebookEntry(shenksJid)?.saved, true, 'saved flag remains true for real contact name');
+        assert.equal(s2.phonebookUsername(shenksJid), '@tristancage', 'username handle stored alongside saved name');
+
+        // Verify real name upgrades a username-only entry
+        s2.setPushName(onlyUserJid, 'Real Name');
+        assert.equal(s2.phonebookName(onlyUserJid), 'Real Name', 'Real pushName immediately upgrades @onlyhandle');
+        s2.close();
+    } finally {
+        fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+
+    // 3. End-to-end server test: HistorySync + chats.upsert with c.username NEVER clobbers saved name,
+    //    and GET /api/updates/status returns formatted phone + username for Quick Contact Profile Sheet.
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-username-e2e-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        maxSessions: 5,
+        socketFactory: mock.factory,
+        silent: true,
+    });
+    try {
+        const base = `http://127.0.0.1:${srv.port}`;
+        const phone = '2348090009942';
+        const pairRes = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'test-password-42' },
+        });
+        assert.equal(pairRes.status, 200);
+        const sock = mock.sockets.get(phone);
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
+        sock.ev.emit('connection.update', { connection: 'open' });
+        const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pairRes.json.pairToken } });
+        const cookie = claim.cookie;
+        await new Promise((r) => setTimeout(r, 60));
+
+        const shenksPn = '2348144239258@s.whatsapp.net';
+        const shenksLid = '157890123456@lid';
+        const nowS = Math.floor(Date.now() / 1000);
+
+        // HistorySync sends saved contact name in `contacts` AND username on `chats` Conversation object
+        sock.ev.emit('messaging-history.set', {
+            syncType: 0,
+            contacts: [
+                { id: shenksPn, lid: shenksLid, name: '☆Supreme ☆SHENKs', notify: 'Tristan' },
+            ],
+            chats: [
+                { id: shenksPn, lidJid: shenksLid, username: 'tristancage', conversationTimestamp: nowS },
+            ],
+            messages: [
+                {
+                    key: { remoteJid: shenksPn, id: 'SHENK_1', fromMe: false },
+                    messageTimestamp: nowS,
+                    pushName: 'Tristan',
+                    message: { conversation: 'What’s up!' },
+                },
+            ],
+            isLatest: true,
+        });
+        await new Promise((r) => setTimeout(r, 120));
+
+        // Even a subsequent chats.upsert carrying ONLY username must NOT clobber "☆Supreme ☆SHENKs"
+        sock.ev.emit('chats.upsert', [
+            { id: shenksPn, username: '@tristancage', conversationTimestamp: nowS + 1 },
+        ]);
+        await new Promise((r) => setTimeout(r, 80));
+
+        const chatsRes = await reqJson(base, '/api/chats', { cookie });
+        const row = (chatsRes.json.chats || []).find((c) => c.jid === shenksPn);
+        assert.ok(row, 'contact chat exists');
+        assert.equal(row.name, '☆Supreme ☆SHENKs', 'Saved contact name wins over Conversation.username (@tristancage)');
+
+        // Status from the same contact returns formatted phone + username for the Quick Contact Profile Sheet
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { remoteJid: 'status@broadcast', participant: shenksPn, id: 'ST_SHENK_1', fromMe: false },
+                messageTimestamp: nowS + 2,
+                pushName: 'Tristan',
+                message: { extendedTextMessage: { text: 'Quick profile sheet test!' } },
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 80));
+
+        const stRes = await reqJson(base, `/api/updates/status?sender=${encodeURIComponent(shenksPn)}`, { cookie });
+        assert.equal(stRes.status, 200);
+        assert.equal(stRes.json.name, '☆Supreme ☆SHENKs', 'Status viewer resolves saved contact name');
+        assert.equal(stRes.json.phone, '+234 814 423 9258', 'Status viewer returns pretty-formatted phone for Quick Contact Profile Sheet');
+        assert.equal(stRes.json.username, '@tristancage', 'Status viewer preserves @username separately');
+
+        const infoRes = await reqJson(base, `/api/chat/info?jid=${encodeURIComponent(shenksPn)}`, { cookie });
+        assert.equal(infoRes.status, 200);
+        assert.equal(infoRes.json.name, '☆Supreme ☆SHENKs', 'Chat info shows saved contact name');
+        assert.equal(infoRes.json.phone, '+234 814 423 9258', 'Chat info shows pretty phone');
+        assert.equal(infoRes.json.username, '@tristancage', 'Chat info returns @username metadata');
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+
 
 
 

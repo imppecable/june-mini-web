@@ -23,6 +23,8 @@ const {
     msgSenderOf,
     unwrapMessage,
     cleanDisplayName,
+    isUsernameHandle,
+    normalizeUsernameHandle,
     formatCallDurationLabel,
     parseCallDurationText,
 } = require('./webChatText');
@@ -425,15 +427,64 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         phonebook = JSON.parse(fs.readFileSync(phonebookPath, 'utf8')) || {};
     } catch (_) {}
     let phonebookDirty = false;
+    const healPushStmt = db.prepare(
+        `SELECT push_name FROM webchat_messages
+          WHERE from_me = 0 AND push_name <> ''
+            AND (sender LIKE ? OR chat_jid LIKE ?)
+          ORDER BY ts DESC LIMIT 8`
+    );
+    const healedPending = [];
     for (const [k, v] of Object.entries(phonebook)) {
         const cleaned = cleanDisplayName(v?.name || '');
-        if (!cleaned) {
+        const existingUser = normalizeUsernameHandle(v?.username || '');
+        if (!cleaned && !existingUser) {
             delete phonebook[k];
             phonebookDirty = true;
-        } else if (cleaned !== v.name) {
-            phonebook[k] = { ...v, name: cleaned };
+            continue;
+        }
+        // Auto-heal legacy entries poisoned when WhatsApp's `Conversation.username`
+        // (e.g. "@tristancage") was stored as a saved address-book contact name.
+        if (cleaned && isUsernameHandle(cleaned)) {
+            const handle = normalizeUsernameHandle(cleaned) || existingUser;
+            phonebook[k] = {
+                username: handle,
+                saved: false,
+                updated: v?.updated || Date.now(),
+            };
+            healedPending.push(k);
+            phonebookDirty = true;
+        } else if (cleaned !== (v?.name || '') || (existingUser && existingUser !== v?.username)) {
+            phonebook[k] = {
+                ...v,
+                ...(cleaned ? { name: cleaned } : {}),
+                ...(existingUser ? { username: existingUser } : {}),
+            };
             phonebookDirty = true;
         }
+    }
+    function recoverHealedPhonebookNames() {
+        if (!healedPending.length) return;
+        for (const k of healedPending) {
+            const cur = phonebook[k];
+            if (!cur || (cur.name && !isUsernameHandle(cur.name))) continue;
+            try {
+                const pat = `${k}@%`;
+                const rows = healPushStmt.all(pat, pat);
+                for (const row of rows) {
+                    const candidate = cleanDisplayName(row?.push_name || '');
+                    if (candidate && !isUsernameHandle(candidate)) {
+                        phonebook[k] = { ...cur, name: candidate, saved: false };
+                        phonebookDirty = true;
+                        break;
+                    }
+                }
+            } catch (_) {}
+        }
+    }
+    if (db.driver === 'sql.js' && storeReady && typeof storeReady.then === 'function') {
+        storeReady = storeReady.then(() => { recoverHealedPhonebookNames(); }).catch(() => {});
+    } else {
+        recoverHealedPhonebookNames();
     }
 
     let phonebookWriting = false;
@@ -497,10 +548,22 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             if (!msg.key.fromMe && push) {
                 const targetJid = hasParticipant ? sender : (!jid.endsWith('@g.us') ? jid : '');
                 const num = targetJid ? digits(targetJid) : '';
-                // A saved contact name (from the address book) always wins over a profile name.
-                if (num && !phonebook[num]?.saved && phonebook[num]?.name !== push) {
-                    phonebook[num] = { name: push, updated: Date.now() };
-                    phonebookDirty = true;
+                if (num) {
+                    if (isUsernameHandle(push)) {
+                        setUsername(targetJid, push);
+                    } else {
+                        const prev = phonebook[num];
+                        const hasRealSaved = Boolean(prev?.saved && prev?.name && !isUsernameHandle(prev.name));
+                        // A saved contact name (from the address book) always wins over a profile name.
+                        if (!hasRealSaved && prev?.name !== push) {
+                            phonebook[num] = {
+                                ...(prev?.username ? { username: prev.username } : {}),
+                                name: push,
+                                updated: Date.now(),
+                            };
+                            phonebookDirty = true;
+                        }
+                    }
                 }
             }
         } catch (_) {}
@@ -853,13 +916,36 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         }
     }
 
+    // WhatsApp username handle (e.g. "@tristancage"): stored separately so it never
+    // overwrites a saved address-book name or profile push name, and only serves as fallback.
+    function setUsername(jid, username) {
+        const num = digits(jid);
+        const handle = normalizeUsernameHandle(username);
+        if (!num || !handle) return;
+        const prev = phonebook[num] || {};
+        if (prev.username === handle) return;
+        phonebook[num] = { ...prev, username: handle, updated: Date.now() };
+        phonebookDirty = true;
+    }
+
     // Saved contact name from WhatsApp's address book (contacts.upsert / contacts.update).
     function setContactName(jid, name) {
         const num = digits(jid);
         const clean = cleanDisplayName(name);
         if (!num || !clean) return;
-        if (phonebook[num]?.saved && phonebook[num].name === clean) return;
-        phonebook[num] = { name: clean, saved: true, updated: Date.now() };
+        // Never allow a WhatsApp "@username" handle to masquerade as a saved contact name.
+        if (isUsernameHandle(clean)) {
+            setUsername(jid, clean);
+            return;
+        }
+        const prev = phonebook[num] || {};
+        if (prev.saved && prev.name === clean) return;
+        phonebook[num] = {
+            ...(prev.username ? { username: prev.username } : {}),
+            name: clean,
+            saved: true,
+            updated: Date.now(),
+        };
         phonebookDirty = true;
     }
 
@@ -868,9 +954,18 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         const num = digits(jid);
         const clean = cleanDisplayName(name);
         if (!num || !clean) return;
-        if (phonebook[num]?.saved) return;
-        if (phonebook[num]?.name === clean) return;
-        phonebook[num] = { name: clean, updated: Date.now() };
+        if (isUsernameHandle(clean)) {
+            setUsername(jid, clean);
+            return;
+        }
+        const prev = phonebook[num] || {};
+        if (prev.saved && prev.name && !isUsernameHandle(prev.name)) return;
+        if (prev.name === clean) return;
+        phonebook[num] = {
+            ...(prev.username ? { username: prev.username } : {}),
+            name: clean,
+            updated: Date.now(),
+        };
         phonebookDirty = true;
     }
 
@@ -1201,16 +1296,28 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         return row ? row.push_name : '';
     }
 
+    function phonebookRealName(jid) {
+        const raw = cleanDisplayName(phonebook[digits(jid)]?.name || '');
+        return raw && !isUsernameHandle(raw) ? raw : null;
+    }
+
+    function phonebookUsername(jid) {
+        const entry = phonebook[digits(jid)];
+        if (!entry) return null;
+        return normalizeUsernameHandle(entry.username || (isUsernameHandle(entry.name || '') ? entry.name : '')) || null;
+    }
+
     function phonebookName(jid) {
-        const name = phonebook[digits(jid)]?.name;
-        return cleanDisplayName(name) || null;
+        return phonebookRealName(jid) || phonebookUsername(jid) || null;
     }
 
     function phonebookEntry(jid) {
         const entry = phonebook[digits(jid)];
         if (!entry) return null;
-        const name = cleanDisplayName(entry.name);
-        return name ? { name, saved: !!entry.saved } : null;
+        const name = phonebookRealName(jid);
+        if (!name) return null;
+        const username = phonebookUsername(jid) || '';
+        return { name, saved: !!entry.saved, ...(username ? { username } : {}) };
     }
 
     // Last WhatsApp display name seen for a sender address (LID or PN).
@@ -2452,9 +2559,12 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         countSince,
         senderName,
         phonebookName,
+        phonebookRealName,
+        phonebookUsername,
         phonebookEntry,
         setContactName,
         setPushName,
+        setUsername,
         phonebookSize,
         upsertChat,
         setLastReaction,

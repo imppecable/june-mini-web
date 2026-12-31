@@ -623,9 +623,13 @@ let svCanHide = false;
 let svNotifyEnabled = false;
 let svCanNotify = false;
 let svPosterName = '';
+let svPosterPhone = '';
+let svPosterUsername = '';
+let svPosterSubscribers = 0;
 let svIsChannel = false;
 let svIsOwn = false;
 let svMenuOpen = false;
+let svProfileOpen = false;
 let svReturnContext = null; // { kind: 'chat' | 'info', targetJid, snapshot }
 const svPausedReasons = new Set();
 
@@ -641,6 +645,9 @@ function svSuspendForReturn(kind, targetJid) {
       queue: svQueue.slice(),
       queueIdx: svQueueIdx,
       posterName: svPosterName,
+      posterPhone: svPosterPhone,
+      posterUsername: svPosterUsername,
+      posterSubscribers: svPosterSubscribers,
       hidden: svHidden,
       notifyEnabled: svNotifyEnabled,
       isOwn: svIsOwn,
@@ -658,6 +665,7 @@ function svSuspendForReturn(kind, targetJid) {
   }
   svResetCubeCards();
   svSetMenuOpen(false);
+  closeStatusProfileSheet(true, { skipHistoryBack: true });
   svSetTrayOpen(false);
   const viewer = $('status-viewer');
   if (viewer) {
@@ -679,6 +687,9 @@ export function restoreStatusViewerIfPending(kind) {
   svQueue = snap.queue;
   svQueueIdx = snap.queueIdx;
   svPosterName = snap.posterName;
+  svPosterPhone = snap.posterPhone || '';
+  svPosterUsername = snap.posterUsername || '';
+  svPosterSubscribers = snap.posterSubscribers || 0;
   svHidden = snap.hidden;
   svNotifyEnabled = snap.notifyEnabled;
   svIsOwn = snap.isOwn;
@@ -1025,6 +1036,114 @@ function svSetMenuOpen(open) {
     svAddPause('menu');
   } else {
     svRemovePause('menu');
+  }
+}
+
+function svFormatPhoneFromJid(jid) {
+  const s = String(jid || '');
+  if (!s.endsWith('@s.whatsapp.net')) return '';
+  const d = s.split('@')[0].replace(/\D+/g, '');
+  if (!d) return '';
+  if (d.length === 13 && d.startsWith('234')) {
+    return `+234 ${d.slice(3, 6)} ${d.slice(6, 9)} ${d.slice(9)}`;
+  }
+  if (d.length === 11 && d.startsWith('1')) {
+    return `+1 ${d.slice(1, 4)} ${d.slice(4, 7)} ${d.slice(7)}`;
+  }
+  if (d.length >= 10 && d.length <= 15) {
+    const ccLen = d.length >= 12 ? 3 : (d.length === 11 ? 2 : 1);
+    const cc = d.slice(0, ccLen);
+    const rest = d.slice(ccLen);
+    const chunks = rest.length >= 9
+      ? [rest.slice(0, 3), rest.slice(3, 6), rest.slice(6)]
+      : [rest.slice(0, 3), rest.slice(3)];
+    return `+${cc} ${chunks.filter(Boolean).join(' ')}`;
+  }
+  return `+${d}`;
+}
+
+function svFormatSubscribers(count) {
+  const n = Number(count) || 0;
+  if (n <= 0) return 'Channel';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M followers`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}K followers`;
+  return `${n} ${n === 1 ? 'follower' : 'followers'}`;
+}
+
+export function isStatusProfileOpen() {
+  return svProfileOpen && !$('sv-profile-sheet')?.hidden;
+}
+
+function openStatusProfileSheet() {
+  if (!svSender || svIsOwn) return;
+  const sheet = $('sv-profile-sheet');
+  const backdrop = $('sv-profile-backdrop');
+  if (!sheet || !backdrop) return;
+  svSetMenuOpen(false);
+  svSetTrayOpen(false);
+
+  const displayName = svPosterName || String(svSender).split('@')[0];
+  const av = $('svp-avatar');
+  if (av) {
+    const fallback = svAvatarFallbackDataUri(displayName);
+    av.onerror = () => { av.onerror = null; av.src = fallback; };
+    av.src = `/api/avatar?jid=${encodeURIComponent(svSender)}`;
+    av.alt = displayName;
+  }
+  const ring = $('svp-avatar-ring');
+  if (ring) {
+    ring.classList.toggle('viewed', Boolean(svHidden));
+    ring.classList.toggle('no-ring', false);
+  }
+  const nameEl = $('svp-name');
+  if (nameEl) nameEl.textContent = displayName;
+
+  const subEl = $('svp-sub');
+  const phone = svPosterPhone || svFormatPhoneFromJid(svSender);
+  const subText = svIsChannel
+    ? svFormatSubscribers(svPosterSubscribers)
+    : (phone || svPosterUsername || '');
+  if (subEl) {
+    subEl.textContent = subText;
+    subEl.hidden = !subText || subText === displayName;
+  }
+
+  const msgLabel = $('svp-act-msg-label');
+  if (msgLabel) msgLabel.textContent = svIsChannel ? 'Open' : 'Message';
+  const voiceBtn = $('svp-act-voice');
+  if (voiceBtn) voiceBtn.hidden = svIsChannel;
+  const videoBtn = $('svp-act-video');
+  if (videoBtn) videoBtn.hidden = svIsChannel;
+  const infoLabel = $('svp-row-info-label');
+  if (infoLabel) infoLabel.textContent = svIsChannel ? 'Channel info' : 'Info';
+  const secRow = $('svp-row-security');
+  if (secRow) secRow.hidden = svIsChannel;
+
+  sheet.style.transform = '';
+  sheet.classList.remove('dragging', 'spring');
+  backdrop.hidden = false;
+  sheet.hidden = false;
+  svProfileOpen = true;
+  svAddPause('profile');
+  if (isTouchDevice() && history.state?.svProfile !== svSender) {
+    try { history.pushState({ svProfile: svSender }, ''); } catch (_) {}
+  }
+}
+
+export function closeStatusProfileSheet(fromPopState = false, { skipHistoryBack = false } = {}) {
+  const sheet = $('sv-profile-sheet');
+  const backdrop = $('sv-profile-backdrop');
+  const wasOpen = svProfileOpen || (sheet && !sheet.hidden);
+  svProfileOpen = false;
+  if (sheet) {
+    sheet.hidden = true;
+    sheet.style.transform = '';
+    sheet.classList.remove('dragging', 'spring');
+  }
+  if (backdrop) backdrop.hidden = true;
+  svRemovePause('profile');
+  if (wasOpen && !fromPopState && !skipHistoryBack && isTouchDevice() && history.state?.svProfile) {
+    callbacks.onHistoryBack?.();
   }
 }
 
@@ -1528,6 +1647,107 @@ function svAnimateCubeSwitch(dir, { startAtEnd = false, width = 0 } = {}) {
 function bindStatusViewer() {
   svEnsureCarouselDom();
   $('sv-close')?.addEventListener('click', () => closeStatusViewer(false));
+  const profileTrigger = $('sv-profile-trigger');
+  profileTrigger?.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+  profileTrigger?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    openStatusProfileSheet();
+  });
+  $('sv-profile-backdrop')?.addEventListener('click', () => closeStatusProfileSheet(false));
+  $('svp-act-msg')?.addEventListener('click', () => {
+    const jid = svSender;
+    const name = svPosterName || String(jid || '').split('@')[0];
+    if (!jid) return;
+    if (isTouchDevice() && history.state?.svProfile) {
+      try { history.replaceState({ chat: jid }, ''); } catch (_) {}
+    }
+    closeStatusProfileSheet(true, { skipHistoryBack: true });
+    svSuspendForReturn('chat', jid);
+    callbacks.onOpenChat?.(jid, name, false);
+  });
+  $('svp-act-voice')?.addEventListener('click', () => {
+    const jid = svSender;
+    if (!jid) return;
+    const hadProfileHist = isTouchDevice() && Boolean(history.state?.svProfile);
+    closeStatusProfileSheet(true, { skipHistoryBack: true });
+    closeStatusViewer(true);
+    if (hadProfileHist) {
+      callbacks.onHistoryBack?.();
+      callbacks.onHistoryBack?.();
+    } else if (isTouchDevice() && history.state?.status) {
+      callbacks.onHistoryBack?.();
+    }
+    callbacks.onPlaceCall?.(jid, { video: false });
+  });
+  $('svp-act-video')?.addEventListener('click', () => {
+    const jid = svSender;
+    if (!jid) return;
+    const hadProfileHist = isTouchDevice() && Boolean(history.state?.svProfile);
+    closeStatusProfileSheet(true, { skipHistoryBack: true });
+    closeStatusViewer(true);
+    if (hadProfileHist) {
+      callbacks.onHistoryBack?.();
+      callbacks.onHistoryBack?.();
+    } else if (isTouchDevice() && history.state?.status) {
+      callbacks.onHistoryBack?.();
+    }
+    callbacks.onPlaceCall?.(jid, { video: true });
+  });
+  $('svp-row-info')?.addEventListener('click', () => {
+    const jid = svSender;
+    if (!jid) return;
+    if (isTouchDevice() && history.state?.svProfile) {
+      try { history.replaceState({ chatInfo: jid }, ''); } catch (_) {}
+    }
+    closeStatusProfileSheet(true, { skipHistoryBack: true });
+    svSuspendForReturn('info', jid);
+    callbacks.onOpenContactInfo?.(jid);
+  });
+  $('svp-row-security')?.addEventListener('click', () => {
+    const who = svPosterName || String(svSender || '').split('@')[0] || 'this contact';
+    closeStatusProfileSheet(false);
+    toast(`Messages and calls with ${who} are end-to-end encrypted`);
+  });
+
+  // Swipe-down gesture to dismiss Quick Contact Profile Bottom Sheet smoothly
+  const profSheet = $('sv-profile-sheet');
+  if (profSheet) {
+    let sheetPtr = null;
+    let startY = 0;
+    let lastDy = 0;
+    profSheet.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+      if (ev.target?.closest?.('button')) return;
+      sheetPtr = ev.pointerId;
+      startY = ev.clientY;
+      lastDy = 0;
+      profSheet.classList.add('dragging');
+      profSheet.classList.remove('spring');
+      try { profSheet.setPointerCapture(sheetPtr); } catch (_) {}
+    });
+    profSheet.addEventListener('pointermove', (ev) => {
+      if (sheetPtr === null || ev.pointerId !== sheetPtr) return;
+      const dy = Math.max(0, ev.clientY - startY);
+      lastDy = dy;
+      profSheet.style.transform = dy > 0 ? `translate3d(0, ${dy}px, 0)` : '';
+    });
+    const endSheetDrag = (ev) => {
+      if (sheetPtr === null || (ev && ev.pointerId !== sheetPtr)) return;
+      try { profSheet.releasePointerCapture(sheetPtr); } catch (_) {}
+      sheetPtr = null;
+      profSheet.classList.remove('dragging');
+      if (lastDy > 64) {
+        closeStatusProfileSheet(false);
+      } else {
+        profSheet.classList.add('spring');
+        profSheet.style.transform = '';
+      }
+      lastDy = 0;
+    };
+    profSheet.addEventListener('pointerup', endSheetDrag);
+    profSheet.addEventListener('pointercancel', endSheetDrag);
+  }
+
   const menuBtn = $('sv-menu-btn');
   menuBtn?.addEventListener('pointerdown', (ev) => ev.preventDefault());
   menuBtn?.addEventListener('click', (ev) => {
@@ -1982,6 +2202,7 @@ function bindStatusViewer() {
     const replyFocused = document.activeElement === $('sv-reply-input');
     if (ev.key === 'Escape') {
       ev.preventDefault();
+      if (isStatusProfileOpen()) { closeStatusProfileSheet(false); return; }
       if (svMenuOpen) { svSetMenuOpen(false); return; }
       if (replyFocused) { $('sv-reply-input').blur(); svSetTrayOpen(false); return; }
       const tray = $('sv-react-tray');
@@ -1989,7 +2210,7 @@ function bindStatusViewer() {
       closeStatusViewer();
       return;
     }
-    if (replyFocused || svMenuOpen) return;
+    if (replyFocused || svMenuOpen || isStatusProfileOpen()) return;
     if (ev.key === 'ArrowRight' && ev.shiftKey) { ev.preventDefault(); svAnimateCubeSwitch(1, { startAtEnd: false }); }
     else if (ev.key === 'ArrowLeft' && ev.shiftKey) { ev.preventDefault(); svAnimateCubeSwitch(-1, { startAtEnd: false }); }
     else if (ev.key === 'ArrowRight') { ev.preventDefault(); stepStatus(1); }
@@ -2051,6 +2272,12 @@ function svApplyPosterHeader(sender, displayName) {
     avImg.onerror = () => { avImg.onerror = null; avImg.src = fallback; };
     avImg.src = `/api/avatar?jid=${encodeURIComponent(sender)}`;
   }
+  const trigger = $('sv-profile-trigger');
+  if (trigger) {
+    const canOpen = Boolean(sender && !svIsOwn);
+    trigger.disabled = !canOpen;
+    trigger.setAttribute('aria-label', canOpen ? `View ${displayName || 'contact'} profile` : 'My status');
+  }
 }
 
 async function svSwitchContact(delta, { startAtEnd = false } = {}) {
@@ -2072,6 +2299,7 @@ async function svSwitchContact(delta, { startAtEnd = false } = {}) {
     svMedia = null;
   }
   svSetMenuOpen(false);
+  closeStatusProfileSheet(true, { skipHistoryBack: true });
   svSetTrayOpen(false);
   const replyInput = $('sv-reply-input');
   if (replyInput) replyInput.value = '';
@@ -2100,6 +2328,9 @@ async function svSwitchContact(delta, { startAtEnd = false } = {}) {
       svIdx = svLandingSlideIndex(r, startAtEnd);
       const displayName = target.name || r.name || svSender.split('@')[0];
       svPosterName = displayName;
+      svPosterPhone = r.phone || '';
+      svPosterUsername = r.username || '';
+      svPosterSubscribers = Number(r.subscribers) || 0;
       svApplyPosterHeader(svSender, displayName);
       svSyncMenu(svItems[svIdx]);
       // Paint new active slide FIRST (reusing preloaded video from peek card seamlessly!),
@@ -2154,6 +2385,9 @@ export async function openStatusViewer(poster) {
     svIdx = svLandingSlideIndex(r, false);
     const displayName = poster?.name || r.name || svSender.split('@')[0];
     svPosterName = displayName;
+    svPosterPhone = r.phone || '';
+    svPosterUsername = r.username || '';
+    svPosterSubscribers = Number(r.subscribers) || 0;
     svApplyPosterHeader(svSender, displayName);
     svSyncMenu(svItems[svIdx]);
     svResetCubeCards();
@@ -2335,6 +2569,7 @@ export function closeStatusViewer(fromPopState = false) {
   svActiveFill = null;
   svShowSeekHud('');
   svSetMenuOpen(false);
+  closeStatusProfileSheet(true, { skipHistoryBack: true });
   svSetTrayOpen(false);
   const viewer = $('status-viewer');
   const wasOpen = viewer && !viewer.hidden;

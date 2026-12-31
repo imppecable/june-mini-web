@@ -163,6 +163,24 @@ function cleanDisplayName(raw) {
     return trimmed;
 }
 
+// WhatsApp username handles look like "@tristancage" (letters, digits, '.', '_' — 3..35 chars).
+// They are secondary handles, NOT address-book saved contact names, and must never overwrite
+// a saved contact name or profile push name.
+const USERNAME_HANDLE_RE = /^@[a-z0-9._]{3,35}$/i;
+const USERNAME_BODY_RE = /^[a-z0-9._]{3,35}$/i;
+function isUsernameHandle(name) {
+    if (typeof name !== 'string') return false;
+    const trimmed = name.trim();
+    return USERNAME_HANDLE_RE.test(trimmed);
+}
+function normalizeUsernameHandle(raw) {
+    const clean = cleanDisplayName(raw);
+    if (!clean) return '';
+    const body = clean.startsWith('@') ? clean.slice(1) : clean;
+    if (!USERNAME_BODY_RE.test(body)) return '';
+    return `@${body}`;
+}
+
 // Unwrap ephemeral / view-once / document-with-caption / bot / group-status wrappers.
 function unwrapMessage(m) {
     let inner = m || {};
@@ -1629,4 +1647,6 @@ module.exports = {
     secretEditOf,
     toLongNumber,
     slimMessage,
+    isUsernameHandle,
+    normalizeUsernameHandle,
 };

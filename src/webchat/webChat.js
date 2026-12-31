@@ -54,7 +54,8 @@ const { createVoipBridge } = require('./voipBridge');
 const { createWebPushManager } = require('./webPush');
 const {
     unwrapMessage, extractMedia, slimMessage, msgTs, STATUS, normalizeStatus,
-    extractMessageStatus, cleanDisplayName, applyReaction, quotedFromContext,
+    extractMessageStatus, cleanDisplayName, isUsernameHandle, normalizeUsernameHandle,
+    applyReaction, quotedFromContext,
     quotedDescriptor, editedTextFromProtocol, digits, msgSenderOf, protoTypeOf, secretEditOf,
     messageText, mediaKindOf, isSilentRow, extractMentions, isSystemStub,
     isSystemNoticeText, normalizeStubNoticeText, forwardedNewsletterOf,
@@ -2443,9 +2444,16 @@ function attachChatUI(app, deps) {
             let changed = 0;
             for (const c of (Array.isArray(list) ? list : [])) {
                 if (!c) continue;
-                const name = cleanDisplayName(c.name);
-                const notify = cleanDisplayName(c.notify);
+                const rawName = cleanDisplayName(c.name);
+                const name = rawName && !isUsernameHandle(rawName) ? rawName : '';
+                const rawNotify = cleanDisplayName(c.notify);
+                const notify = rawNotify && !isUsernameHandle(rawNotify) ? rawNotify : '';
                 const verified = cleanDisplayName(c.verifiedName);
+                const username = normalizeUsernameHandle(
+                    c.username ||
+                    (isUsernameHandle(rawName) ? rawName : '') ||
+                    (isUsernameHandle(rawNotify) ? rawNotify : '')
+                );
                 // A contact can arrive under its LID, its phone number, or both. Save the name
                 // under every address we know, so the chat shows it whichever address it uses.
                 const addresses = new Set();
@@ -2466,6 +2474,9 @@ function attachChatUI(app, deps) {
                 }
                 if (verified) {
                     for (const j of addresses) chatStore.setFlag(j, 'business', true);
+                }
+                if (username) {
+                    for (const j of addresses) chatStore.setUsername?.(j, username);
                 }
                 if (name) {
                     for (const j of addresses) chatStore.setContactName(j, name);
@@ -2939,6 +2950,9 @@ function attachChatUI(app, deps) {
                 if (c.pnhDuplicateLidThread === true) continue;
                 const rawId = String(c.id);
                 if (rawId === 'status@broadcast' || rawId.endsWith('@broadcast')) continue;
+                const rawDisplayName = cleanDisplayName(c.name || c.displayName || '');
+                const dmName = isUsernameHandle(rawDisplayName) ? '' : rawDisplayName;
+                const dmUsername = normalizeUsernameHandle(c.username || (isUsernameHandle(rawDisplayName) ? rawDisplayName : ''));
                 const displayName = cleanDisplayName(c.name || c.displayName || c.username || '');
                 if (rawId.endsWith('@newsletter')) {
                     const nlTs = toTsMs(c.conversationTimestamp || c.lastMessageRecvTimestamp || c.t || c.lastMsgTimestamp || 0);
@@ -2961,14 +2975,15 @@ function attachChatUI(app, deps) {
                 }
                 const canon = canonicalChat(rawId);
                 const isGroup = canon.endsWith('@g.us');
-                if (isGroup && displayName) {
-                    groupNames.set(canon, displayName);
-                } else if (!isGroup && displayName && !isMetaAiJid(canon)) {
+                if (isGroup && rawDisplayName) {
+                    groupNames.set(canon, rawDisplayName);
+                } else if (!isGroup && !isMetaAiJid(canon) && (dmName || dmUsername || c.lidJid || c.accountLid || c.pnJid)) {
                     handleContacts([{
                         id: rawId,
                         lid: c.lidJid || c.accountLid,
                         phoneNumber: c.pnJid,
-                        name: displayName,
+                        ...(dmName ? { name: dmName } : {}),
+                        ...(dmUsername ? { username: dmUsername } : {}),
                     }]);
                 }
 
@@ -4763,6 +4778,25 @@ function attachChatUI(app, deps) {
         } catch (_) { return null; }
     }
 
+    function prettyPhoneFor(jid) {
+        const canon = canonicalChat(jid);
+        if (!canon || canon.endsWith('@g.us') || canon.endsWith('@newsletter')) return '';
+        const cands = [canon, String(jid || ''), ...getJidMap().related(canon)];
+        const pn = cands.find((j) => typeof j === 'string' && j.endsWith('@s.whatsapp.net'));
+        return pn ? formatPhonePretty(digits(pn)) : '';
+    }
+
+    function usernameFor(jid) {
+        const canon = canonicalChat(jid);
+        if (!canon || canon.endsWith('@g.us') || canon.endsWith('@newsletter')) return '';
+        const cands = [canon, String(jid || ''), ...getJidMap().related(canon)];
+        for (const c of cands) {
+            const u = chatStore.phonebookUsername?.(c);
+            if (u) return u;
+        }
+        return '';
+    }
+
     function chatDisplayName(jid, lastMsg) {
         const canon = canonicalChat(jid);
         if (canon.endsWith('@g.us')) return cleanDisplayName(groupNames.get(canon)) || null;
@@ -4772,11 +4806,26 @@ function attachChatUI(app, deps) {
         if (isMetaAiJid(canon)) return 'Meta AI';
         const own = ownChatLabel(canon);
         if (own) return own;
+        const aliases = Array.from(new Set([canon, String(jid || ''), ...getJidMap().related(canon)].filter(Boolean)));
+        // Priority 1: saved address-book contact name across any PN/LID alias.
+        for (const a of aliases) {
+            const entry = chatStore.phonebookEntry?.(a);
+            if (entry?.saved && entry.name && !isUsernameHandle(entry.name)) return entry.name;
+        }
+        // Priority 2: real non-username push / profile name across aliases.
+        for (const a of aliases) {
+            const real = chatStore.phonebookRealName?.(a);
+            if (real && !isUsernameHandle(real)) return real;
+        }
+        for (const a of aliases) {
+            const n = cleanDisplayName(notifyNames.get(a));
+            if (n && !isUsernameHandle(n)) return n;
+        }
         // lastMsg must be the other side's message: our own pushName is our name, not theirs.
-        return cleanDisplayName(chatStore.phonebookName(canon)) ||
-            cleanDisplayName(notifyNames.get(canon)) ||
-            cleanDisplayName(lastMsg?.pushName) ||
-            null;
+        const msgPush = cleanDisplayName(lastMsg?.pushName);
+        if (msgPush && !isUsernameHandle(msgPush)) return msgPush;
+        // Priority 3 (fallback only): WhatsApp "@username" handle when no saved or profile name exists.
+        return usernameFor(canon) || msgPush || null;
     }
 
     /* ── static UI assets (lightweight CSS/JS modules, cacheable) ─────────── */
@@ -7252,7 +7301,7 @@ function attachChatUI(app, deps) {
     }
     const statusNameFor = (sender, pushName) => {
         const canon = canonicalChat(sender);
-        return chatDisplayName(canon, null) ||
+        return chatDisplayName(canon, pushName ? { pushName } : null) ||
             chatStore.phonebookName(canon) ||
             chatStore.phonebookName(sender) ||
             cleanDisplayName(pushName || '') ||
@@ -7817,6 +7866,7 @@ function attachChatUI(app, deps) {
                 sender,
                 isChannelStatus: true,
                 name: meta.name || channelNames.get(sender) || sender.split('@')[0],
+                subscribers: Number(meta.subscribers) || 0,
                 firstUnreadIndex: firstUnread >= 0 ? firstUnread : 0,
                 hidden: isStatusHiddenFor([sender]),
                 notifyEnabled: isStatusNotifyFor([sender]),
@@ -7832,6 +7882,8 @@ function attachChatUI(app, deps) {
             ok: true,
             sender: canon,
             name: statusNameFor(canon, rawItems[rawItems.length - 1]?.pushName),
+            phone: prettyPhoneFor(canon),
+            username: usernameFor(canon),
             firstUnreadIndex: firstUnread >= 0 ? firstUnread : 0,
             hidden: !isOwnCallJid(canon) && isStatusHiddenFor(related),
             notifyEnabled: !isOwnCallJid(canon) && isStatusNotifyFor(related),
@@ -11534,7 +11586,8 @@ function attachChatUI(app, deps) {
                 isGroup,
                 isChannel,
                 name: chatDisplayName(canon, null) || cleanDisplayName(chatRow?.name) || canon.split('@')[0],
-                phone: (!isGroup && !isChannel && canon.endsWith('@s.whatsapp.net')) ? formatPhonePretty(digits(canon)) : '',
+                phone: (!isGroup && !isChannel) ? prettyPhoneFor(canon) : '',
+                username: (!isGroup && !isChannel) ? usernameFor(canon) : '',
                 muted,
                 muteEnd: muted ? muteEnd : 0,
                 archived,
@@ -12881,6 +12934,9 @@ function attachChatUI(app, deps) {
                 if (!c?.id) continue;
                 const rawId = String(c.id);
                 if (rawId === 'status@broadcast' || rawId.endsWith('@broadcast')) continue;
+                const rawDisplayName = cleanDisplayName(c.name || c.displayName || '');
+                const dmName = isUsernameHandle(rawDisplayName) ? '' : rawDisplayName;
+                const dmUsername = normalizeUsernameHandle(c.username || (isUsernameHandle(rawDisplayName) ? rawDisplayName : ''));
                 const displayName = cleanDisplayName(c.name || c.displayName || c.username || '');
                 if (rawId.endsWith('@newsletter')) {
                     const nlTs = toTsMs(c.conversationTimestamp || c.lastMessageRecvTimestamp || c.t || c.lastMsgTimestamp || 0);
@@ -12912,8 +12968,16 @@ function attachChatUI(app, deps) {
                 const canon = canonicalChat(rawId);
                 const isGroup = canon.endsWith('@g.us');
 
-                if (isGroup && displayName) groupNames.set(canon, displayName);
-                else if (!isGroup && displayName && !isMetaAiJid(canon)) handleContacts([{ id: rawId, name: displayName }]);
+                if (isGroup && rawDisplayName) groupNames.set(canon, rawDisplayName);
+                else if (!isGroup && !isMetaAiJid(canon) && (dmName || dmUsername || c.lidJid || c.accountLid || c.pnJid)) {
+                    handleContacts([{
+                        id: rawId,
+                        lid: c.lidJid || c.accountLid,
+                        phoneNumber: c.pnJid,
+                        ...(dmName ? { name: dmName } : {}),
+                        ...(dmUsername ? { username: dmUsername } : {}),
+                    }]);
+                }
 
                 if ('pinned' in c && c.pinned !== undefined) {
                     const isPinned = c.pinned === true || toTsMs(c.pinned) > 0;

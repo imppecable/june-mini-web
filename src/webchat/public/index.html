@@ -632,11 +632,13 @@
   <div id="sv-seek-hud" hidden></div>
   <div class="sv-head">
     <button id="sv-close" class="icon-btn lb-btn" type="button" aria-label="Close" data-icon="back"></button>
-    <img id="sv-avatar" class="sv-av" alt="">
-    <div class="sv-who">
-      <div id="sv-name"></div>
-      <div id="sv-time"></div>
-    </div>
+    <button id="sv-profile-trigger" class="sv-profile-trigger" type="button" aria-label="View contact profile">
+      <img id="sv-avatar" class="sv-av" alt="">
+      <div class="sv-who">
+        <div id="sv-name"></div>
+        <div id="sv-time"></div>
+      </div>
+    </button>
     <button id="sv-menu-btn" class="icon-btn lb-btn sv-menu-btn" type="button" title="More options" aria-label="More options" aria-haspopup="menu" aria-expanded="false" data-icon="moreVert"></button>
   </div>
   <div id="sv-menu-backdrop" hidden></div>
@@ -681,6 +683,43 @@
       <button type="button" id="sv-reshare-btn" class="sv-circle-btn" hidden title="Reshare to your status" aria-label="Reshare to your status" data-icon="reshare"></button>
       <button type="button" id="sv-like-btn" class="sv-circle-btn" title="Like status" aria-label="Like status" data-icon="heart"></button>
     </div>
+  </div>
+</div>
+
+<!-- Status Quick Contact Profile Bottom Sheet (Main WhatsApp style) -->
+<div id="sv-profile-backdrop" hidden></div>
+<div id="sv-profile-sheet" role="dialog" aria-modal="true" aria-labelledby="svp-name" hidden>
+  <div class="svp-grab-wrap"><span class="svp-grab" aria-hidden="true"></span></div>
+  <div class="svp-hero">
+    <div id="svp-avatar-ring" class="svp-avatar-ring">
+      <img id="svp-avatar" class="svp-avatar" alt="">
+    </div>
+    <h2 id="svp-name" class="svp-name"></h2>
+    <div id="svp-sub" class="svp-sub" hidden></div>
+  </div>
+  <div class="svp-actions">
+    <button id="svp-act-msg" class="svp-act" type="button">
+      <span class="svp-act-circle" data-icon="chats"></span>
+      <span id="svp-act-msg-label" class="svp-act-label">Message</span>
+    </button>
+    <button id="svp-act-voice" class="svp-act" type="button">
+      <span class="svp-act-circle" data-icon="calls"></span>
+      <span class="svp-act-label">Voice</span>
+    </button>
+    <button id="svp-act-video" class="svp-act" type="button">
+      <span class="svp-act-circle" data-icon="callVideo"></span>
+      <span class="svp-act-label">Video</span>
+    </button>
+  </div>
+  <div class="svp-list">
+    <button id="svp-row-info" class="svp-row" type="button">
+      <span class="svp-row-ico" data-icon="info"></span>
+      <span id="svp-row-info-label" class="svp-row-label">Info</span>
+    </button>
+    <button id="svp-row-security" class="svp-row" type="button">
+      <span class="svp-row-ico" data-icon="lock"></span>
+      <span class="svp-row-label">Verify security code</span>
+    </button>
   </div>
 </div>
 

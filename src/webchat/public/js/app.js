@@ -7,7 +7,7 @@ import { state, getTheme, setTheme, isTouchDevice, getNotifPrefs, getFestiveMode
 import { initChatList, loadChats, renderChats, highlightActiveChat, loadUpdates, renderUpdates, markUpdatesTabSeen, loadCalls, renderCalls, applyLiveChatStatus } from './chatList.js';
 import { initMessages, loadMessages, renderMessages, renderPresence, renderHeaderAbout, applyLivePresence, triggerBusinessIntro, resetBusinessIntro, resetThreadDom, hydrateCachedThread, renderThreadSkeleton, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup, applyLiveStatusUpdate } from './messages.js';
 import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
-import { initModals, openForwardModal, closeForwardModal, isForwardModalOpen, openInfoModal, openStatusViewer, openStatusComposer, closeNewChat, closeStatusViewer, restoreStatusViewerIfPending, clearStatusReturnContext } from './modals.js';
+import { initModals, openForwardModal, closeForwardModal, isForwardModalOpen, openInfoModal, openStatusViewer, openStatusComposer, closeNewChat, closeStatusViewer, isStatusProfileOpen, closeStatusProfileSheet, restoreStatusViewerIfPending, clearStatusReturnContext } from './modals.js';
 import { initChatInfo, openChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
 import { initSettings, openSettings, handleSettingsBack, isSettingsOpen } from './settings.js';
 import { initMetaAi, closeMetaAi, isMetaAiOpen, handleMetaAiProgress, handleMetaAiDone, handleMetaAiError, handleMetaAiSync } from './metaAi.js';
@@ -385,6 +385,7 @@ window.addEventListener('popstate', () => {
     return;
   }
   if (isForwardModalOpen()) { closeForwardModal(true); return; }
+  if (isStatusProfileOpen()) { closeStatusProfileSheet(true); return; }
   if (!$('rx-list-modal').hidden) { closeReactionsPopup(); return; }
   if (!$('lightbox').hidden) { closeLightbox(); return; }
   if (!$('status-viewer').hidden) { closeStatusViewer(true); return; }
