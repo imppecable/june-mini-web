@@ -164,6 +164,11 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             muted      INTEGER NOT NULL DEFAULT 1,
             updated_ts INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS webchat_status_notify (
+            jid        TEXT PRIMARY KEY,
+            enabled    INTEGER NOT NULL DEFAULT 1,
+            updated_ts INTEGER NOT NULL DEFAULT 0
+        );
         CREATE TABLE IF NOT EXISTS webchat_avatars (
             jid        TEXT PRIMARY KEY,
             mime       TEXT NOT NULL DEFAULT 'image/jpeg',
@@ -1116,6 +1121,56 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         try {
             return db.prepare('SELECT jid, muted, updated_ts FROM webchat_status_mutes').all()
                 .map((r) => ({ jid: r.jid, muted: !!r.muted, updatedTs: Number(r.updated_ts || 0) }));
+        } catch (_) {
+            return [];
+        }
+    }
+
+    function setStatusNotify(jid, enabled, updatedTs = Date.now()) {
+        if (!jid) return false;
+        const key = String(jid);
+        const val = enabled ? 1 : 0;
+        const ts = Math.max(0, Number(updatedTs) || 0) || Date.now();
+        try {
+            const cur = db.prepare('SELECT enabled, updated_ts FROM webchat_status_notify WHERE jid = ?').get(key);
+            const changed = !cur || Number(cur.enabled) !== val;
+            db.prepare(
+                `INSERT INTO webchat_status_notify (jid, enabled, updated_ts)
+                 VALUES (?, ?, ?)
+                 ON CONFLICT(jid) DO UPDATE SET
+                   enabled = excluded.enabled,
+                   updated_ts = CASE WHEN excluded.updated_ts >= webchat_status_notify.updated_ts
+                                     THEN excluded.updated_ts ELSE webchat_status_notify.updated_ts END`
+            ).run(key, val, ts);
+            return changed;
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function getStatusNotifyRows(jids) {
+        const list = Array.from(new Set((Array.isArray(jids) ? jids : [jids]).filter(Boolean).map(String)));
+        const rows = [];
+        for (const j of list) {
+            try {
+                const r = db.prepare('SELECT jid, enabled, updated_ts FROM webchat_status_notify WHERE jid = ?').get(j);
+                if (r) rows.push({ jid: r.jid, enabled: !!r.enabled, updatedTs: Number(r.updated_ts || 0) });
+            } catch (_) {}
+        }
+        return rows;
+    }
+
+    function isStatusNotifyEnabled(jids) {
+        const rows = getStatusNotifyRows(jids);
+        if (!rows.length) return false;
+        rows.sort((a, b) => (b.updatedTs || 0) - (a.updatedTs || 0));
+        return Boolean(rows[0].enabled);
+    }
+
+    function listStatusNotifies() {
+        try {
+            return db.prepare('SELECT jid, enabled, updated_ts FROM webchat_status_notify').all()
+                .map((r) => ({ jid: r.jid, enabled: !!r.enabled, updatedTs: Number(r.updated_ts || 0) }));
         } catch (_) {
             return [];
         }
@@ -2416,6 +2471,10 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         getStatusMuteRows,
         isStatusMuted,
         listStatusMutes,
+        setStatusNotify,
+        getStatusNotifyRows,
+        isStatusNotifyEnabled,
+        listStatusNotifies,
         chatCount,
         clearSyncedUnread,
         lastIncomingName,

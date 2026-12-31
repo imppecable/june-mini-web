@@ -8093,6 +8093,181 @@ test('39. Main WhatsApp 3D Cube Status Viewer carousel (fixed #000 stage, preloa
     assert.equal(active.style.transform, 'translate3d(39.6px, 0, 0) rotateY(1.54deg)');
 });
 
+test('40. Status Viewer 3-dot dropdown menu: Forward to, Download/Save, Message/Calls/View contact, Get notifications (SQLite + Push + SSE), Hide & Delete', async () => {
+    const pubDir = path.join(__dirname, '..', 'src', 'webchat', 'public');
+    const htmlSrc = fs.readFileSync(path.join(pubDir, 'index.html'), 'utf8');
+    const modalsSrc = fs.readFileSync(path.join(pubDir, 'js', 'modals.js'), 'utf8');
+    const appSrc = fs.readFileSync(path.join(pubDir, 'js', 'app.js'), 'utf8');
+    const notifSrc = fs.readFileSync(path.join(pubDir, 'js', 'notifications.js'), 'utf8');
+    const cssSrc = fs.readFileSync(path.join(pubDir, 'css', 'components.css'), 'utf8');
+
+    // 1. Frontend menu markup, CSS, and wiring checks
+    for (const id of [
+        'sv-menu-btn', 'sv-menu-backdrop', 'sv-menu',
+        'sv-menu-forward', 'sv-menu-download', 'sv-menu-message',
+        'sv-menu-voice-call', 'sv-menu-video-call', 'sv-menu-view-contact',
+        'sv-menu-notify', 'sv-hide-btn', 'sv-add-btn', 'sv-delete-btn',
+    ]) {
+        assert.ok(htmlSrc.includes(`id="${id}"`), `index.html contains #${id}`);
+    }
+    assert.ok(cssSrc.includes('#sv-menu') && cssSrc.includes('@keyframes svMenuIn') && cssSrc.includes('#fwd-modal'), 'components.css styles Status Viewer dropdown & elevates forward modal');
+    assert.ok(appSrc.includes('onPlaceCall:') && appSrc.includes('onOpenContactInfo:'), 'app.js wires Voice/Video call and View contact callbacks into initModals');
+    assert.ok(modalsSrc.includes('svToggleNotifyStatus') && modalsSrc.includes('svDownloadCurrentStatus') && modalsSrc.includes('svForwardCurrentStatus'), 'modals.js implements Get notifications, Download/Save & Forward to');
+    assert.ok(notifSrc.includes('!notify.subscribed && !prefs.status'), 'notifications.js honors per-contact Get notifications subscription');
+
+    // 2. Backend live tests: /api/updates/notify, notifyEnabled, subscribed SSE, /api/media?download=1, /api/forward status
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-t40-'));
+    const mock = createMockSocketFactory();
+    const srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir,
+        maxSessions: 5,
+        socketFactory: mock.factory,
+        silent: true,
+    });
+    try {
+        const base = `http://127.0.0.1:${srv.port}`;
+        const phone = '2348066778899';
+        const pairRes = await reqJson(base, '/api/hub/pair', {
+            method: 'POST',
+            body: { phone, password: 'TestPassword40!' },
+        });
+        const sock = mock.sockets.get(phone);
+        const sentPayloads = [];
+        const origSend = sock.sendMessage.bind(sock);
+        sock.sendMessage = async (jid, content, opts) => {
+            sentPayloads.push({ jid, content, opts });
+            return origSend(jid, content, opts);
+        };
+        sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'Owner' };
+        sock.ev.emit('connection.update', { connection: 'open' });
+        const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pairRes.json.pairToken } });
+        const cookie = claim.cookie;
+        await new Promise((r) => setTimeout(r, 60));
+
+        const poster = '2348099887766@s.whatsapp.net';
+        const targetChat = '2348012345678@s.whatsapp.net';
+        const nowSec = Math.floor(Date.now() / 1000);
+
+        // Emit a text status from poster
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { remoteJid: 'status@broadcast', id: 'ST_TXT_40', fromMe: false, participant: poster },
+                pushName: 'Mercy',
+                messageTimestamp: nowSec,
+                message: { extendedTextMessage: { text: 'Hello from status 40!' } },
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 80));
+
+        // Initially notifyEnabled is false
+        const stBefore = await reqJson(base, `/api/updates/status?sender=${encodeURIComponent(poster)}`, { cookie });
+        assert.equal(stBefore.status, 200);
+        assert.equal(stBefore.json.notifyEnabled, false, 'notifyEnabled starts false');
+
+        // Enable "Get notifications" for poster
+        const subOn = await reqJson(base, '/api/updates/notify', {
+            method: 'POST',
+            cookie,
+            body: { sender: poster, enabled: true },
+        });
+        assert.equal(subOn.status, 200);
+        assert.equal(subOn.json.enabled, true);
+
+        const stAfterOn = await reqJson(base, `/api/updates/status?sender=${encodeURIComponent(poster)}`, { cookie });
+        assert.equal(stAfterOn.json.notifyEnabled, true, 'notifyEnabled persisted as true');
+
+        // Forward that text status via /api/forward to targetChat
+        const fwdRes = await reqJson(base, '/api/forward', {
+            method: 'POST',
+            cookie,
+            body: { jid: 'status@broadcast', toJid: targetChat, msgIds: ['ST_TXT_40'] },
+        });
+        assert.equal(fwdRes.status, 200, `status forward succeeded (${JSON.stringify(fwdRes.json)})`);
+        assert.equal(fwdRes.json.forwarded, 1);
+        const fwdCall = sentPayloads.find((p) => p.jid === targetChat && p.content?.text === 'Hello from status 40!');
+        assert.ok(fwdCall, 'forwarded status text delivered to targetChat');
+        assert.equal(fwdCall.content?.contextInfo?.isForwarded, true, 'forwarded status tagged isForwarded: true');
+
+        // Emit a fresh status while subscribed and verify SSE notify carries subscribed: true
+        const sseEvents = [];
+        const ac = new AbortController();
+        const ssePromise = fetch(`${base}/api/events`, {
+            headers: { Cookie: cookie },
+            signal: ac.signal,
+        }).then(async (resp) => {
+            const reader = resp.body.getReader();
+            const dec = new TextDecoder();
+            let buf = '';
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buf += dec.decode(value, { stream: true });
+                const parts = buf.split('\n\n');
+                buf = parts.pop() || '';
+                for (const chunk of parts) {
+                    const evM = chunk.match(/^event:\s*(.+)$/m);
+                    const dataM = chunk.match(/^data:\s*(.+)$/m);
+                    if (evM && dataM) {
+                        try { sseEvents.push({ event: evM[1].trim(), data: JSON.parse(dataM[1]) }); } catch (_) {}
+                    }
+                }
+            }
+        }).catch(() => {});
+
+        await new Promise((r) => setTimeout(r, 80));
+        sock.ev.emit('messages.upsert', {
+            type: 'notify',
+            messages: [{
+                key: { remoteJid: 'status@broadcast', id: 'ST_SUB_40', fromMe: false, participant: poster },
+                pushName: 'Mercy',
+                messageTimestamp: Math.floor(Date.now() / 1000),
+                message: { conversation: 'Subscribed ping!' },
+            }],
+        });
+        await new Promise((r) => setTimeout(r, 150));
+        ac.abort();
+        await ssePromise;
+
+        const stEv = sseEvents.find((e) => e.event === 'updates' && e.data?.notify?.id === 'st:ST_SUB_40');
+        assert.ok(stEv, 'SSE emitted live updates notify for new status');
+        assert.equal(stEv.data.notify.subscribed, true, 'live status SSE carries subscribed: true');
+
+        // Turn off notifications
+        const subOff = await reqJson(base, '/api/updates/notify', {
+            method: 'POST',
+            cookie,
+            body: { sender: poster, enabled: false },
+        });
+        assert.equal(subOff.status, 200);
+        assert.equal(subOff.json.enabled, false);
+        const stAfterOff = await reqJson(base, `/api/updates/status?sender=${encodeURIComponent(poster)}`, { cookie });
+        assert.equal(stAfterOff.json.notifyEnabled, false, 'notifyEnabled toggled back to false');
+
+        // Verify /api/media?download=1 returns Content-Disposition: attachment on cached status media
+        const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+        const postStRes = await reqJson(base, '/api/status', {
+            method: 'POST',
+            cookie,
+            body: { media: { mime: 'image/png', data: pngB64 }, text: 'Save me' },
+        });
+        assert.equal(postStRes.status, 200);
+        const postedId = postStRes.json.id;
+        assert.ok(postedId, 'posted image status returned id');
+        const dlRes = await fetch(`${base}/api/media?jid=${encodeURIComponent('status@broadcast')}&id=${encodeURIComponent(postedId)}&download=1&name=Mercy_40`, {
+            headers: { Cookie: cookie },
+        });
+        assert.equal(dlRes.status, 200, 'GET /api/media?download=1 returned 200');
+        const disp = dlRes.headers.get('content-disposition') || '';
+        assert.match(disp, /^attachment;\s*filename="Mercy_40\.png"$/i, `attachment header matches (${disp})`);
+    } finally {
+        await srv.stop().catch(() => {});
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

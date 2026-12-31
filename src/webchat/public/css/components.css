@@ -3560,7 +3560,73 @@ html.kb-open .rec-bar {
 }
 .sv-av { width: 38px; height: 38px; border-radius: 50%; object-fit: cover; background: #111111; flex: none; }
 .sv-who { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.sv-menu-btn,
 .sv-hide-btn { margin-left: auto; flex: none; }
+#sv-menu-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 24;
+  background: transparent;
+}
+#sv-menu {
+  position: absolute;
+  top: calc(env(safe-area-inset-top, 0px) + 56px);
+  right: 12px;
+  z-index: 25;
+  min-width: 212px;
+  max-width: min(260px, calc(100vw - 24px));
+  padding: 8px 0;
+  border-radius: 16px;
+  background: var(--bg-elevated, #ffffff);
+  color: var(--text-primary, #111b21);
+  border: 1px solid var(--border, rgba(0, 0, 0, 0.08));
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.48);
+  display: flex;
+  flex-direction: column;
+  transform-origin: top right;
+  animation: svMenuIn 0.16s cubic-bezier(0.2, 0.9, 0.3, 1) both;
+}
+#sv-menu[hidden],
+#sv-menu-backdrop[hidden] {
+  display: none !important;
+}
+@keyframes svMenuIn {
+  from { opacity: 0; transform: scale(0.92) translateY(-6px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+.sv-menu-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 0.97rem;
+  font-weight: 400;
+  text-align: left;
+  padding: 13px 20px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-radius: 0 !important;
+  min-height: 0;
+  transition: background 0.12s ease;
+}
+.sv-menu-item:hover:not(:disabled),
+.sv-menu-item:active:not(:disabled) {
+  background: var(--bg-hover, rgba(128, 128, 128, 0.14));
+}
+.sv-menu-item:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.sv-menu-item.sv-menu-danger {
+  color: var(--danger, #ea0038);
+}
+#fwd-modal {
+  z-index: 105;
+}
 #sv-name { font-weight: 600; font-size: 0.94rem; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6); }
 #sv-time { font-size: 0.76rem; color: rgba(255, 255, 255, 0.78); text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6); }
 

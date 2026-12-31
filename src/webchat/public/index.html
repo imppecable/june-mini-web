@@ -637,9 +637,20 @@
       <div id="sv-name"></div>
       <div id="sv-time"></div>
     </div>
-    <button id="sv-add-btn" class="icon-btn lb-btn" type="button" hidden title="Add another status" aria-label="Add another status" data-icon="plus"></button>
-    <button id="sv-delete-btn" class="icon-btn lb-btn sv-del-btn" type="button" hidden title="Delete status" aria-label="Delete status" data-icon="trash"></button>
-    <button id="sv-hide-btn" class="icon-btn lb-btn sv-hide-btn" type="button" hidden title="Hide status updates" aria-label="Hide status updates" data-icon="eyeOff"></button>
+    <button id="sv-menu-btn" class="icon-btn lb-btn sv-menu-btn" type="button" title="More options" aria-label="More options" aria-haspopup="menu" aria-expanded="false" data-icon="moreVert"></button>
+  </div>
+  <div id="sv-menu-backdrop" hidden></div>
+  <div id="sv-menu" role="menu" aria-label="Status options" hidden>
+    <button id="sv-menu-forward" class="sv-menu-item" type="button" role="menuitem">Forward to…</button>
+    <button id="sv-menu-download" class="sv-menu-item" type="button" role="menuitem" hidden>Download / Save</button>
+    <button id="sv-menu-message" class="sv-menu-item" type="button" role="menuitem">Message</button>
+    <button id="sv-menu-voice-call" class="sv-menu-item" type="button" role="menuitem">Voice call</button>
+    <button id="sv-menu-video-call" class="sv-menu-item" type="button" role="menuitem">Video call</button>
+    <button id="sv-menu-view-contact" class="sv-menu-item" type="button" role="menuitem">View contact</button>
+    <button id="sv-menu-notify" class="sv-menu-item" type="button" role="menuitem">Get notifications</button>
+    <button id="sv-hide-btn" class="sv-menu-item" type="button" role="menuitem">Hide</button>
+    <button id="sv-add-btn" class="sv-menu-item" type="button" role="menuitem" hidden>Add status</button>
+    <button id="sv-delete-btn" class="sv-menu-item sv-menu-danger" type="button" role="menuitem" hidden>Delete</button>
   </div>
   <div id="sv-stage">
     <div id="sv-content"></div>

@@ -944,12 +944,12 @@ export function handleIncomingMessageNotification(notify) {
   }).catch(() => {});
 }
 
-/** Live incoming Status update alert from SSE (respects hidden/muted statuses!). */
+/** Live incoming Status update alert from SSE (respects hidden/muted statuses & per-contact Get notifications!). */
 export function handleIncomingStatusNotification(notify) {
   if (!notify || !notify.sender || notify.hidden) return;
   if (notify.id && trackSeen(notify.id)) return;
   const prefs = getNotifPrefs();
-  if (!prefs.status) return;
+  if (!notify.subscribed && !prefs.status) return;
 
   const tone = prefs.statusTone || 'default';
   const shouldSound = tone !== 'none';

@@ -3588,6 +3588,13 @@ function attachChatUI(app, deps) {
         return Boolean(chatStore.isStatusMuted?.(aliases));
     }
 
+    function isStatusNotifyFor(senderJids) {
+        const aliases = statusMuteAliasesFor(senderJids);
+        if (!aliases.length) return false;
+        if (aliases.some((j) => isOwnCallJid(j))) return false;
+        return Boolean(chatStore.isStatusNotifyEnabled?.(aliases));
+    }
+
     function handleUserStatusMute({ jid, muted, timestamp = Date.now(), emit = true } = {}) {
         const clean = stripDeviceJid(jid || '');
         if (!clean || isOwnCallJid(clean)) return false;
@@ -7812,6 +7819,7 @@ function attachChatUI(app, deps) {
                 name: meta.name || channelNames.get(sender) || sender.split('@')[0],
                 firstUnreadIndex: firstUnread >= 0 ? firstUnread : 0,
                 hidden: isStatusHiddenFor([sender]),
+                notifyEnabled: isStatusNotifyFor([sender]),
                 items: rawItems.map(hydrateChannelStatusItem),
             });
         }
@@ -7826,6 +7834,7 @@ function attachChatUI(app, deps) {
             name: statusNameFor(canon, rawItems[rawItems.length - 1]?.pushName),
             firstUnreadIndex: firstUnread >= 0 ? firstUnread : 0,
             hidden: !isOwnCallJid(canon) && isStatusHiddenFor(related),
+            notifyEnabled: !isOwnCallJid(canon) && isStatusNotifyFor(related),
             items: rawItems.map(hydrateStatusItem),
         });
     });
@@ -7872,6 +7881,29 @@ function attachChatUI(app, deps) {
                 handleUserStatusMute({ jid: sender, muted: nextMuted, timestamp: nowTs, emit: false });
             }
             res.json({ ok: true, sender: canon, muted: nextMuted });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e?.message || String(e) });
+        }
+    });
+
+    app.post('/api/updates/notify', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { sender, enabled } = req.body || {};
+            if (typeof sender !== 'string' || !JID_RE.test(sender)) {
+                return res.status(400).json({ ok: false, error: 'invalid sender' });
+            }
+            const canon = canonicalChat(sender) || stripDeviceJid(sender);
+            if (!canon || isOwnCallJid(canon)) {
+                return res.status(400).json({ ok: false, error: 'cannot toggle notifications for your own status' });
+            }
+            const nextEnabled = Boolean(enabled);
+            const nowTs = Date.now();
+            const aliases = statusMuteAliasesFor([canon, sender]);
+            for (const alias of aliases) {
+                chatStore.setStatusNotify?.(alias, nextEnabled, nowTs);
+            }
+            emitEvent('updates', { statusNotifyChanged: true, sender: canon, enabled: nextEnabled });
+            res.json({ ok: true, sender: canon, enabled: nextEnabled });
         } catch (e) {
             res.status(500).json({ ok: false, error: e?.message || String(e) });
         }
@@ -9916,7 +9948,25 @@ function attachChatUI(app, deps) {
             const media = await resolveMedia(jid, msgId);
             if (media.error) return res.status(media.error).json({ ok: false, error: media.message });
             res.setHeader('Content-Type', media.mime);
-            if (media.kind === 'document' && media.fileName) {
+            const isDownload = req.query.download === '1' || req.query.download === 'true';
+            if (isDownload) {
+                const extMap = {
+                    'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png',
+                    'image/webp': 'webp', 'image/gif': 'gif',
+                    'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov',
+                    'audio/ogg': 'ogg', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a',
+                    'audio/aac': 'aac', 'audio/webm': 'webm',
+                };
+                const baseMime = String(media.mime || '').split(';')[0].trim().toLowerCase();
+                const ext = extMap[baseMime] || (media.kind === 'video' ? 'mp4' : media.kind === 'audio' ? 'ogg' : 'jpg');
+                const rawName = String(req.query.name || media.fileName || `status-${msgId}`)
+                    .replace(/[^a-zA-Z0-9._ -]/g, '_')
+                    .replace(/\s+/g, '_')
+                    .slice(0, 80)
+                    .trim() || `status-${msgId}`;
+                const safeName = /\.[a-z0-9]{2,5}$/i.test(rawName) ? rawName : `${rawName}.${ext}`;
+                res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+            } else if (media.kind === 'document' && media.fileName) {
                 const safeName = String(media.fileName).replace(/["\\]/g, '_');
                 res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
             } else {
@@ -11947,27 +11997,82 @@ function attachChatUI(app, deps) {
         }
     });
 
-    // Forward one or more stored messages to another chat (max 10).
+    // Forward one or more stored messages (or status updates) to another chat (max 10).
     app.post('/api/forward', requireAuth, jsonParser, async (req, res) => {
         try {
-            const { jid, toJid, msgIds } = req.body || {};
-            if (typeof jid !== 'string' || !JID_RE.test(jid)) return res.status(400).json({ ok: false, error: 'invalid jid' });
+            const body = req.body || {};
+            const jid = typeof body.jid === 'string' ? body.jid : (typeof body.fromJid === 'string' ? body.fromJid : '');
+            const toJid = body.toJid;
+            const msgIds = Array.isArray(body.msgIds)
+                ? body.msgIds
+                : (typeof body.msgId === 'string' && body.msgId ? [body.msgId] : []);
+            const isStatusSrc = jid === 'status@broadcast' || jid === 'channel_status@broadcast';
+            if (!isStatusSrc && !JID_RE.test(jid)) return res.status(400).json({ ok: false, error: 'invalid jid' });
             if (typeof toJid !== 'string' || !JID_RE.test(toJid)) return res.status(400).json({ ok: false, error: 'invalid target jid' });
-            if (!Array.isArray(msgIds) || !msgIds.length || msgIds.length > 10 || !msgIds.every((id) => typeof id === 'string' && MSG_ID_RE.test(id))) {
+            if (!msgIds.length || msgIds.length > 10 || !msgIds.every((id) => typeof id === 'string' && MSG_ID_RE.test(id))) {
                 return res.status(400).json({ ok: false, error: 'pick 1–10 valid messages' });
             }
             const sock = getSock();
             if (!sock) return res.status(503).json({ ok: false, error: 'bot is not connected' });
-            if (await blockedByAdminOnly(jid)) return res.status(403).json({ ok: false, error: ADMIN_ONLY_MSG });
+            if (!isStatusSrc && await blockedByAdminOnly(jid)) return res.status(403).json({ ok: false, error: ADMIN_ONLY_MSG });
+            if (await blockedByAdminOnly(toJid)) return res.status(403).json({ ok: false, error: ADMIN_ONLY_MSG });
             let forwarded = 0, failed = 0;
             for (const id of msgIds) {
-                const found = findStored(jid, id);
-                if (!found) { failed++; continue; }
                 try {
+                    if (isStatusSrc) {
+                        const raw = (store?.messages?.get(jid)?.get(id)) || (chatStore.getRaw?.(jid, id)) || null;
+                        const inner = raw?.message ? unwrapMessage(raw.message) : null;
+                        const media = inner ? extractMedia(inner) : null;
+                        const indexed = chatStore.getIndexed?.(jid, id) || null;
+                        const fwdCtx = { isForwarded: true };
+                        let sent = null;
+                        if (media && (media.kind === 'image' || media.kind === 'video' || media.kind === 'audio')) {
+                            const resolved = await resolveMedia(jid, id);
+                            if (resolved && !resolved.error && resolved.buf) {
+                                const payload = {
+                                    [media.kind]: resolved.buf,
+                                    mimetype: resolved.mime || media.mime,
+                                    contextInfo: fwdCtx,
+                                };
+                                if (media.kind !== 'audio') {
+                                    const capText = media.caption || '';
+                                    if (capText) payload.caption = capText;
+                                } else {
+                                    payload.ptt = Boolean(inner?.audioMessage?.ptt);
+                                }
+                                sent = await sock.sendMessage(toJid, payload);
+                            }
+                        }
+                        if (!sent) {
+                            const origText = (
+                                inner?.extendedTextMessage?.text ||
+                                inner?.conversation ||
+                                indexed?.text ||
+                                ''
+                            ).trim();
+                            if (origText) {
+                                sent = await sock.sendMessage(toJid, { text: origText, contextInfo: fwdCtx });
+                            } else if (raw) {
+                                sent = await sock.sendMessage(toJid, { forward: raw });
+                            }
+                        }
+                        if (sent) {
+                            afterOutgoing(toJid, sent);
+                            forwarded++;
+                        } else {
+                            failed++;
+                        }
+                        continue;
+                    }
+                    const found = findStored(jid, id);
+                    if (!found) { failed++; continue; }
                     const sent = await sock.sendMessage(toJid, { forward: found.msg });
                     afterOutgoing(toJid, sent);
                     forwarded++;
                 } catch (_) { failed++; }
+            }
+            if (!forwarded && failed) {
+                return res.status(404).json({ ok: false, error: 'Could not forward message', forwarded, failed });
             }
             res.json({ ok: true, forwarded, failed });
         } catch (e) {
@@ -13551,12 +13656,14 @@ function attachChatUI(app, deps) {
                     let stNotify = null;
                     if (!fromMe && stSenderCanon && isFresh && !isStatusHiddenFor([stSenderRaw, stSenderCanon])) {
                         const preview = String(messageText(msg, textOpts) || '').slice(0, 120) || 'New status update';
+                        const subscribed = isStatusNotifyFor([stSenderRaw, stSenderCanon]);
                         stNotify = {
                             id: msg?.key?.id ? `st:${msg.key.id}` : `st:${stSenderCanon}:${mTs}`,
                             sender: stSenderCanon,
                             name: statusNameFor(stSenderCanon, msg?.pushName),
                             preview,
                             hidden: false,
+                            subscribed,
                             isStatus: true,
                             ts: mTs,
                         };

@@ -8,6 +8,8 @@ import { state, MEDIA_LABELS, isTouchDevice } from './state.js';
 
 let callbacks = {
   onOpenChat: () => {},
+  onPlaceCall: () => {},
+  onOpenContactInfo: () => {},
   onStatusPosted: () => {},
   onStatusViewed: () => {},
   onRenderMessages: () => {},
@@ -153,7 +155,12 @@ export function openForwardModal(m) {
 }
 
 function bindForwardModal() {
-  const close = () => { $('fwd-modal').hidden = true; state.forwardMsg = null; };
+  const close = () => {
+    const msg = state.forwardMsg;
+    $('fwd-modal').hidden = true;
+    state.forwardMsg = null;
+    msg?.onClose?.();
+  };
   $('fwd-cancel')?.addEventListener('click', close);
   $('fwd-modal')?.addEventListener('click', (ev) => { if (ev.target === $('fwd-modal')) close(); });
   $('fwd-search')?.addEventListener('input', (ev) => renderForwardList(ev.target.value));
@@ -175,11 +182,14 @@ function renderForwardList(q) {
       $('fwd-modal').hidden = true;
       state.forwardMsg = null;
       if (!msg) return;
+      const srcJid = msg.jid || msg.mediaJid || state.currentJid;
       try {
-        await postJson('/api/forward', { fromJid: state.currentJid, msgId: msg.id, toJid: c.jid });
+        await postJson('/api/forward', { jid: srcJid, msgIds: [msg.id], toJid: c.jid });
         toast(`Forwarded to ${c.name || c.number}`);
       } catch (err) {
         toast(err.message || 'Forward failed');
+      } finally {
+        msg?.onClose?.();
       }
     });
     box.appendChild(btn);
@@ -239,6 +249,12 @@ const SV_PRELOAD_MAX = 6;
 let svDidView = false;
 let svHidden = false;
 let svCanHide = false;
+let svNotifyEnabled = false;
+let svCanNotify = false;
+let svPosterName = '';
+let svIsChannel = false;
+let svIsOwn = false;
+let svMenuOpen = false;
 const svPausedReasons = new Set();
 
 function svAvatarFallbackDataUri(name) {
@@ -551,15 +567,123 @@ async function svReshareStatus() {
   }
 }
 
+function svSetMenuOpen(open) {
+  const menu = $('sv-menu');
+  const backdrop = $('sv-menu-backdrop');
+  const btn = $('sv-menu-btn');
+  svMenuOpen = Boolean(open && menu);
+  if (menu) menu.hidden = !svMenuOpen;
+  if (backdrop) backdrop.hidden = !svMenuOpen;
+  if (btn) btn.setAttribute('aria-expanded', svMenuOpen ? 'true' : 'false');
+  if (svMenuOpen) {
+    svSetTrayOpen(false);
+    svAddPause('menu');
+  } else {
+    svRemovePause('menu');
+  }
+}
+
+function svSyncMenu(item = svItems[svIdx]) {
+  const hasItem = Boolean(item && item.id);
+  const hasSender = Boolean(svSender);
+  const fwdBtn = $('sv-menu-forward');
+  const dlBtn = $('sv-menu-download');
+  const msgBtn = $('sv-menu-message');
+  const vCallBtn = $('sv-menu-voice-call');
+  const vidCallBtn = $('sv-menu-video-call');
+  const viewBtn = $('sv-menu-view-contact');
+  const notifyBtn = $('sv-menu-notify');
+  const hideBtn = $('sv-hide-btn');
+  const addBtn = $('sv-add-btn');
+  const delBtn = $('sv-delete-btn');
+
+  if (fwdBtn) fwdBtn.hidden = !hasItem;
+  if (dlBtn) dlBtn.hidden = !(hasItem && item.media);
+  if (msgBtn) {
+    msgBtn.hidden = svIsOwn || !hasSender;
+    msgBtn.textContent = svIsChannel ? 'Open channel' : 'Message';
+  }
+  if (vCallBtn) vCallBtn.hidden = svIsOwn || svIsChannel || !hasSender;
+  if (vidCallBtn) vidCallBtn.hidden = svIsOwn || svIsChannel || !hasSender;
+  if (viewBtn) {
+    viewBtn.hidden = svIsOwn || !hasSender;
+    viewBtn.textContent = svIsChannel ? 'Channel info' : 'View contact';
+  }
+  if (notifyBtn) {
+    notifyBtn.hidden = !svCanNotify;
+    notifyBtn.textContent = svNotifyEnabled ? 'Turn off notifications' : 'Get notifications';
+  }
+  if (hideBtn) {
+    hideBtn.hidden = !svCanHide;
+    const label = svHidden ? 'Unhide' : 'Hide';
+    hideBtn.textContent = label;
+    hideBtn.title = svHidden ? 'Unhide status updates' : 'Hide status updates';
+    hideBtn.setAttribute('aria-label', hideBtn.title);
+  }
+  if (addBtn) addBtn.hidden = !(hasItem && (item.canDelete || item.fromMe));
+  if (delBtn) delBtn.hidden = !Boolean(item?.canDelete);
+}
+
 function svSyncHideButton() {
-  const btn = $('sv-hide-btn');
-  if (!btn) return;
-  btn.hidden = !svCanHide;
-  if (!svCanHide) return;
-  btn.innerHTML = iconHtml(svHidden ? 'eye' : 'eyeOff');
-  const label = svHidden ? 'Unhide status updates' : 'Hide status updates';
-  btn.title = label;
-  btn.setAttribute('aria-label', label);
+  svSyncMenu();
+}
+
+async function svToggleNotifyStatus() {
+  const btn = $('sv-menu-notify');
+  if (!svSender || !svCanNotify || !btn || btn.disabled) return;
+  const nextEnabled = !svNotifyEnabled;
+  btn.disabled = true;
+  svSetMenuOpen(false);
+  try {
+    await postJson('/api/updates/notify', { sender: svSender, enabled: nextEnabled });
+    svNotifyEnabled = nextEnabled;
+    svStatusCache.delete(svSender);
+    svSyncMenu();
+    const who = svPosterName || String(svSender).split('@')[0];
+    toast(nextEnabled ? `Notifications on for ${who}` : `Notifications off for ${who}`);
+  } catch (err) {
+    toast(err?.message || 'Could not update status notifications');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function svDownloadCurrentStatus() {
+  const item = svItems[svIdx];
+  svSetMenuOpen(false);
+  if (!item?.media || !item?.id) {
+    toast('No downloadable media on this status');
+    return;
+  }
+  const mediaJid = item.mediaJid || (item.isChannelStatus ? 'channel_status@broadcast' : 'status@broadcast');
+  const whoSlug = String(svPosterName || svSender || 'status')
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32) || 'status';
+  const shortId = String(item.id).replace(/[^a-zA-Z0-9_-]+/g, '').slice(-10) || Date.now();
+  const baseName = `${whoSlug}_${shortId}`;
+  const url = `/api/media?jid=${encodeURIComponent(mediaJid)}&id=${encodeURIComponent(item.id)}&download=1&name=${encodeURIComponent(baseName)}`;
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = baseName;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  toast('Saving status…');
+}
+
+function svForwardCurrentStatus() {
+  const item = svItems[svIdx];
+  svSetMenuOpen(false);
+  if (!item?.id) return;
+  svAddPause('forward');
+  const srcJid = item.mediaJid || (item.isChannelStatus ? 'channel_status@broadcast' : 'status@broadcast');
+  openForwardModal({
+    id: item.id,
+    jid: srcJid,
+    onClose: () => svRemovePause('forward'),
+  });
 }
 
 async function svToggleHideStatus() {
@@ -567,6 +691,7 @@ async function svToggleHideStatus() {
   if (!svSender || !svCanHide || !btn || btn.disabled) return;
   const nextMuted = !svHidden;
   btn.disabled = true;
+  svSetMenuOpen(false);
   svAddPause('hide');
   try {
     await postJson('/api/updates/mute', { sender: svSender, muted: nextMuted });
@@ -771,7 +896,9 @@ function svPopulatePeekDom(peek, poster, r, startAtEnd = false) {
     el('div', 'sv-peek-name', displayName),
     el('div', 'sv-peek-time', item?.ts ? fmtLastSeen(item.ts) : '')
   );
-  head.append(backBtn, av, who);
+  const moreBtn = el('span', 'icon-btn lb-btn sv-peek-btn sv-menu-btn');
+  moreBtn.innerHTML = iconHtml('moreVert');
+  head.append(backBtn, av, who, moreBtn);
   peek.appendChild(head);
 
   // Stage replica (photo / preloaded video frame / voice card / colored text)
@@ -951,6 +1078,59 @@ function svAnimateCubeSwitch(dir, { startAtEnd = false, width = 0 } = {}) {
 function bindStatusViewer() {
   svEnsureCarouselDom();
   $('sv-close')?.addEventListener('click', closeStatusViewer);
+  const menuBtn = $('sv-menu-btn');
+  menuBtn?.addEventListener('pointerdown', (ev) => ev.preventDefault());
+  menuBtn?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    svSyncMenu();
+    svSetMenuOpen(!svMenuOpen);
+  });
+  $('sv-menu-backdrop')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    svSetMenuOpen(false);
+  });
+  $('sv-menu')?.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+  $('sv-menu-forward')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    svForwardCurrentStatus();
+  });
+  $('sv-menu-download')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    svDownloadCurrentStatus();
+  });
+  $('sv-menu-message')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const jid = svSender;
+    const name = svPosterName || String(jid || '').split('@')[0];
+    svSetMenuOpen(false);
+    closeStatusViewer();
+    if (jid) callbacks.onOpenChat?.(jid, name, false);
+  });
+  $('sv-menu-voice-call')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const jid = svSender;
+    svSetMenuOpen(false);
+    closeStatusViewer();
+    if (jid) callbacks.onPlaceCall?.(jid, { video: false });
+  });
+  $('sv-menu-video-call')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const jid = svSender;
+    svSetMenuOpen(false);
+    closeStatusViewer();
+    if (jid) callbacks.onPlaceCall?.(jid, { video: true });
+  });
+  $('sv-menu-view-contact')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const jid = svSender;
+    svSetMenuOpen(false);
+    closeStatusViewer();
+    if (jid) callbacks.onOpenContactInfo?.(jid);
+  });
+  $('sv-menu-notify')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    svToggleNotifyStatus();
+  });
   const hideBtn = $('sv-hide-btn');
   hideBtn?.addEventListener('pointerdown', (ev) => ev.preventDefault());
   hideBtn?.addEventListener('click', (ev) => {
@@ -1285,6 +1465,7 @@ function bindStatusViewer() {
 
   $('sv-add-btn')?.addEventListener('click', (ev) => {
     ev.stopPropagation();
+    svSetMenuOpen(false);
     const item = svItems[svIdx];
     const isCh = Boolean(item?.isChannelStatus || String(svSender || '').endsWith('@newsletter'));
     const chJid = isCh ? (item?.sender || svSender || '') : '';
@@ -1294,6 +1475,7 @@ function bindStatusViewer() {
 
   $('sv-delete-btn')?.addEventListener('click', async (ev) => {
     ev.stopPropagation();
+    svSetMenuOpen(false);
     const item = svItems[svIdx];
     if (!item || !item.canDelete) return;
     svAddPause('delete');
@@ -1342,13 +1524,14 @@ function bindStatusViewer() {
     const replyFocused = document.activeElement === $('sv-reply-input');
     if (ev.key === 'Escape') {
       ev.preventDefault();
+      if (svMenuOpen) { svSetMenuOpen(false); return; }
       if (replyFocused) { $('sv-reply-input').blur(); svSetTrayOpen(false); return; }
       const tray = $('sv-react-tray');
       if (tray && !tray.hidden) { svSetTrayOpen(false); return; }
       closeStatusViewer();
       return;
     }
-    if (replyFocused) return;
+    if (replyFocused || svMenuOpen) return;
     if (ev.key === 'ArrowRight' && ev.shiftKey) { ev.preventDefault(); svAnimateCubeSwitch(1, { startAtEnd: false }); }
     else if (ev.key === 'ArrowLeft' && ev.shiftKey) { ev.preventDefault(); svAnimateCubeSwitch(-1, { startAtEnd: false }); }
     else if (ev.key === 'ArrowRight') { ev.preventDefault(); stepStatus(1); }
@@ -1430,6 +1613,7 @@ async function svSwitchContact(delta, { startAtEnd = false } = {}) {
     try { svMedia.pause(); } catch (_) {}
     svMedia = null;
   }
+  svSetMenuOpen(false);
   svSetTrayOpen(false);
   const replyInput = $('sv-reply-input');
   if (replyInput) replyInput.value = '';
@@ -1448,13 +1632,18 @@ async function svSwitchContact(delta, { startAtEnd = false } = {}) {
       svItems = items;
       svSender = r.sender || target.sender;
       svHidden = Boolean(r.hidden ?? target.hidden);
+      svNotifyEnabled = Boolean(r.notifyEnabled);
       const isOwnPoster = Boolean(target.fromMe) || svItems.every((it) => it.fromMe);
       const isChanPoster = Boolean(r.isChannelStatus || target.isChannelStatus || String(svSender).endsWith('@newsletter'));
+      svIsOwn = isOwnPoster;
+      svIsChannel = isChanPoster;
       svCanHide = !isOwnPoster && !isChanPoster;
-      svSyncHideButton();
+      svCanNotify = !isOwnPoster;
       svIdx = svLandingSlideIndex(r, startAtEnd);
       const displayName = target.name || r.name || svSender.split('@')[0];
+      svPosterName = displayName;
       svApplyPosterHeader(svSender, displayName);
+      svSyncMenu(svItems[svIdx]);
       // Paint new active slide FIRST (reusing preloaded video from peek card seamlessly!),
       // then clear transforms & hide peek card in the same frame for zero flicker!
       showStatusSlide();
@@ -1475,6 +1664,7 @@ export async function openStatusViewer(poster) {
   const rawSender = poster?.sender || poster?.jid || '';
   if (!rawSender) { toast('No active status items'); return; }
   svEnsureCarouselDom();
+  svSetMenuOpen(false);
   const gen = ++svLoadGen;
   try {
     const needUpdates = !state.updates && !poster?.fromMe;
@@ -1490,10 +1680,13 @@ export async function openStatusViewer(poster) {
     svStatusCache.set(svSender, { r, ts: Date.now() });
     svDidView = false;
     svHidden = Boolean(r.hidden ?? poster?.hidden);
+    svNotifyEnabled = Boolean(r.notifyEnabled);
     const isOwnPoster = Boolean(poster?.fromMe) || svItems.every((it) => it.fromMe);
     const isChanPoster = Boolean(r.isChannelStatus || poster?.isChannelStatus || String(svSender).endsWith('@newsletter'));
+    svIsOwn = isOwnPoster;
+    svIsChannel = isChanPoster;
     svCanHide = !isOwnPoster && !isChanPoster;
-    svSyncHideButton();
+    svCanNotify = !isOwnPoster;
 
     const built = svBuildContactQueue(poster, svSender, isOwnPoster, isChanPoster, svHidden);
     svQueue = built.queue;
@@ -1501,7 +1694,9 @@ export async function openStatusViewer(poster) {
 
     svIdx = svLandingSlideIndex(r, false);
     const displayName = poster?.name || r.name || svSender.split('@')[0];
+    svPosterName = displayName;
     svApplyPosterHeader(svSender, displayName);
+    svSyncMenu(svItems[svIdx]);
     svResetCubeCards();
     $('status-viewer').hidden = false;
     if (isTouchDevice() && history.state?.status !== svSender) {
@@ -1631,11 +1826,7 @@ function showStatusSlide() {
     stage.appendChild(box);
   }
 
-  const addBtn = $('sv-add-btn');
-  const delBtn = $('sv-delete-btn');
-  if (addBtn) addBtn.hidden = !Boolean(item.canDelete || item.fromMe);
-  if (delBtn) delBtn.hidden = !Boolean(item.canDelete);
-
+  svSyncMenu(item);
   svRenderFooter(item);
 
   if (svSender) {
@@ -1683,6 +1874,7 @@ export function closeStatusViewer() {
   svResetCubeCards();
   svActiveFill = null;
   svShowSeekHud('');
+  svSetMenuOpen(false);
   svSetTrayOpen(false);
   const viewer = $('status-viewer');
   const wasOpen = viewer && !viewer.hidden;

@@ -8,7 +8,7 @@ import { initChatList, loadChats, renderChats, highlightActiveChat, loadUpdates,
 import { initMessages, loadMessages, renderMessages, renderPresence, renderHeaderAbout, applyLivePresence, triggerBusinessIntro, resetBusinessIntro, resetThreadDom, hydrateCachedThread, renderThreadSkeleton, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup, applyLiveStatusUpdate } from './messages.js';
 import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
 import { initModals, openForwardModal, openInfoModal, openStatusViewer, openStatusComposer, closeNewChat, closeStatusViewer } from './modals.js';
-import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
+import { initChatInfo, openChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
 import { initSettings, openSettings, handleSettingsBack, isSettingsOpen } from './settings.js';
 import { initMetaAi, closeMetaAi, isMetaAiOpen, handleMetaAiProgress, handleMetaAiDone, handleMetaAiError, handleMetaAiSync } from './metaAi.js';
 import { initNotifications, handleIncomingMessageNotification, handleIncomingStatusNotification, handleIncomingCallNotification, playOutgoingSound, dismissNotificationBanner, dismissChatNotifications, dismissStatusNotifications, canInstallPwa, onPwaInstallChange, promptPwaInstall } from './notifications.js';
@@ -530,6 +530,8 @@ initNotifications({
 
 initModals({
   onOpenChat: openChat,
+  onPlaceCall: (jid, opts) => placeCall(jid, opts),
+  onOpenContactInfo: (jid) => openChatInfo(jid),
   onStatusPosted: () => { loadUpdates().then(syncHeadStatusRing); loadChats(); },
   onStatusViewed: () => { loadUpdates().then(syncHeadStatusRing); loadChats(true); },
   onRenderMessages: renderMessages,

@@ -267,7 +267,7 @@ function createWebPushManager({ storeDir, vapidPath, subject, log, fetchImpl } =
         const p = sub?.prefs;
         if (!p || typeof p !== 'object') return true;
         if (kind === 'calls') return p.calls !== false;
-        if (kind === 'updates') return p.status !== false;
+        if (kind === 'updates') return Boolean(notify?.subscribed) || p.status !== false;
         if (kind === 'message') {
             const isGroup = Boolean(notify?.isGroup);
             if (isGroup && p.groups === false) return false;
@@ -292,7 +292,7 @@ function createWebPushManager({ storeDir, vapidPath, subject, log, fetchImpl } =
             if (!payload) return;
             const r = await sendOne(sub, payload, {
                 ttl: kind === 'calls' ? 35 : (kind === 'dismiss' ? 120 : 300),
-                urgency: (kind === 'updates' || kind === 'dismiss' || payload.silent) ? 'normal' : 'high',
+                urgency: ((kind === 'updates' && !notify?.subscribed) || kind === 'dismiss' || payload.silent) ? 'normal' : 'high',
                 topic: payload.tag || '',
             });
             if (r.ok) sent++;
