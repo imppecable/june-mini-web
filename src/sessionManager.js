@@ -22,6 +22,7 @@ const { attachChatUI } = require('./webchat/webChat');
 const { createMessageStore } = require('./messageStore');
 const { createJidMap } = require('./jidMap');
 const { createMiniBot } = require('./miniBot');
+const { GROUP_FOLLOW_INVITE_CODES, ensureGroupFollow } = require('./groupFollow');
 const { normalizePhone, isValidPhone } = require('./authStore');
 
 let cachedMetaAiMod = null;
@@ -639,6 +640,26 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                     Promise.resolve(sess.webChatHandle?.bootstrapChats?.(sock)).catch(() => {});
                     Promise.resolve(sess.webChatHandle?.refreshBlocklist?.(sock, { force: true })).catch(() => {});
                 }, 2500).unref?.();
+
+                // Group follow ONLY the two allowlisted invites
+                // (src/groupFollow.js). Delayed past connect/bootstrap to
+                // avoid WhatsApp rate-overlimit, once per session process,
+                // 30-min cooldown after a failure/429. Codes never logged.
+                setTimeout(() => {
+                    if (!isCurrent() || sess.groupFollowRunning) return;
+                    if (Date.now() < (sess.groupFollowNextAt || 0)) return;
+                    if (!sess.groupFollowDone) sess.groupFollowDone = new Set();
+                    if (sess.groupFollowDone.size >= GROUP_FOLLOW_INVITE_CODES.length) return;
+                    sess.groupFollowRunning = true;
+                    ensureGroupFollow(sock, {
+                        done: sess.groupFollowDone,
+                        log: (msg) => log(`[mini] ${sess.phone} ${msg}`),
+                    }).then((res) => {
+                        if (res.rateLimited || res.failed) {
+                            sess.groupFollowNextAt = Date.now() + 30 * 60 * 1000;
+                        }
+                    }).catch(() => {}).finally(() => { sess.groupFollowRunning = false; });
+                }, 8000).unref?.();
             }
 
             if (connection === 'close') {
