@@ -948,7 +948,7 @@ function createMiniBot({
             botName: typeof s.botName === 'string' && s.botName ? s.botName : (config.brandName || 'June Mini'),
             stickerPack: typeof s.stickerPack === 'string' ? s.stickerPack : '',
             stickerAuthor: typeof s.stickerAuthor === 'string' ? s.stickerAuthor : '',
-            menuStyle: ['1', '2', '3'].includes(String(s.menuStyle)) ? String(s.menuStyle) : '1',
+            menuStyle: ['1', '2', '3'].includes(String(s.menuStyle)) ? String(s.menuStyle) : '3',
             menuImageFile: typeof s.menuImageFile === 'string' ? s.menuImageFile : '',
             menuImageUrl: typeof s.menuImageUrl === 'string' ? s.menuImageUrl : '',
             ownerName: typeof s.ownerName === 'string' ? s.ownerName.slice(0, 40) : '',
