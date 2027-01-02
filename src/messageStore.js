@@ -138,6 +138,35 @@ function createMessageStore({ maxChats = 120, maxPerChat = 150, getSelfJids = nu
         return getMessageById(key.id);
     }
 
+    function trimIdle({ maxChats: keepChats = 20, maxPerChat: keepPerChat = 20, maxContacts = 1500 } = {}) {
+        const chatCap = Math.max(5, Number(keepChats) || 20);
+        const msgCap = Math.max(5, Number(keepPerChat) || 20);
+        const contactCap = Math.max(100, Number(maxContacts) || 1500);
+        while (messages.size > chatCap) {
+            const oldestKey = messages.keys().next().value;
+            if (oldestKey === undefined) break;
+            messages.delete(oldestKey);
+        }
+        for (const bucket of messages.values()) {
+            while (bucket.size > msgCap) {
+                const drop = bucket.keys().next().value;
+                if (drop === undefined) break;
+                bucket.delete(drop);
+            }
+        }
+        while (contacts.size > contactCap) {
+            const oldest = contacts.keys().next().value;
+            if (oldest === undefined) break;
+            contacts.delete(oldest);
+        }
+        const seqCap = Math.max(1000, chatCap * msgCap * 2);
+        while (seqById.size > seqCap) {
+            const oldestId = seqById.keys().next().value;
+            if (oldestId === undefined) break;
+            seqById.delete(oldestId);
+        }
+    }
+
     function clear() {
         messages.clear();
         contacts.clear();
@@ -153,6 +182,7 @@ function createMessageStore({ maxChats = 120, maxPerChat = 150, getSelfJids = nu
         getMessage,
         getMessageById,
         loadMessage,
+        trimIdle,
         clear,
     };
 }

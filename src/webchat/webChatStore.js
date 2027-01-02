@@ -30,13 +30,14 @@ const {
 } = require('./webChatText');
 
 const MAX_ROWS = 500000;
-const RETENTION_MS = 365 * 24 * 60 * 60 * 1000; // keep a year of history, like WhatsApp
+const RETENTION_MS = 365 * 24 * 60 * 60 * 1000; // keep a year of indexed history, like WhatsApp
+const DEFAULT_RAW_RETENTION_DAYS = 30;          // keep 30 days of raw JSON payloads (deleted media recovery, media re-fetch)
 
-function createWebChatStore({ dbPath, phonebookPath, log }) {
+function createWebChatStore({ dbPath, phonebookPath, log, sqliteCacheKb } = {}) {
     try { fs.mkdirSync(path.dirname(dbPath), { recursive: true }); } catch (_) {}
     try { fs.mkdirSync(path.dirname(phonebookPath), { recursive: true }); } catch (_) {}
 
-    const db = openWebChatDb(dbPath, { log });
+    const db = openWebChatDb(dbPath, { log, cacheSizeKb: sqliteCacheKb });
     db.exec(`
         CREATE TABLE IF NOT EXISTS webchat_messages (
             chat_jid  TEXT NOT NULL,
@@ -366,6 +367,10 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     const metasStmtCache = new Map();
     const getMetasStmt = (n) => {
         if (!metasStmtCache.has(n)) {
+            if (metasStmtCache.size >= 32) {
+                const oldest = metasStmtCache.keys().next().value;
+                if (oldest !== undefined) metasStmtCache.delete(oldest);
+            }
             metasStmtCache.set(n, db.prepare(
                 `SELECT msg_id, status, reactions, edited, deleted, quoted, extra
                    FROM webchat_meta
@@ -1552,6 +1557,10 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     const bestStatusesStmtCache = new Map();
     const getBestStatusesStmt = (n) => {
         if (!bestStatusesStmtCache.has(n)) {
+            if (bestStatusesStmtCache.size >= 32) {
+                const oldest = bestStatusesStmtCache.keys().next().value;
+                if (oldest !== undefined) bestStatusesStmtCache.delete(oldest);
+            }
             bestStatusesStmtCache.set(n, db.prepare(
                 `SELECT msg_id, status FROM webchat_meta
                   WHERE msg_id IN (${new Array(n).fill('?').join(',')})
@@ -1982,18 +1991,30 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         }
     }
 
-    // Retention: drop messages & chat raw media older than 30 days (statuses after 2 days), cap at MAX_ROWS.
-    function prune() {
+    // Retention: keep lightweight indexed history for 365 days, drop bulky raw JSON
+    // payloads older than rawDays (default 30 days; statuses after 2 days), cap at MAX_ROWS.
+    function prune(rawDays = DEFAULT_RAW_RETENTION_DAYS) {
         try {
+            const now = Date.now();
+            const rawKeepDays = Math.max(1, Math.min(365, Number(rawDays) || DEFAULT_RAW_RETENTION_DAYS));
+            const rawCutoff = now - rawKeepDays * 24 * 60 * 60 * 1000;
+            const statusCutoff = now - 2 * 24 * 60 * 60 * 1000;
             runInTransaction(() => {
-                pruneStmt.run(Date.now() - RETENTION_MS);
-                pruneMetaStmt.run(Date.now() - RETENTION_MS);
-                db.prepare("DELETE FROM webchat_messages WHERE chat_jid = 'status@broadcast' AND ts < ?").run(Date.now() - 2 * 24 * 60 * 60 * 1000);
-                db.prepare("DELETE FROM webchat_raw WHERE chat_jid = 'status@broadcast' AND ts < ?").run(Date.now() - 2 * 24 * 60 * 60 * 1000);
-                db.prepare('DELETE FROM webchat_raw WHERE ts < ?').run(Date.now() - RETENTION_MS);
+                pruneStmt.run(now - RETENTION_MS);
+                pruneMetaStmt.run(now - RETENTION_MS);
+                db.prepare("DELETE FROM webchat_messages WHERE chat_jid = 'status@broadcast' AND ts < ?").run(statusCutoff);
+                db.prepare("DELETE FROM webchat_raw WHERE chat_jid = 'status@broadcast' AND ts < ?").run(statusCutoff);
+                db.prepare('DELETE FROM webchat_raw WHERE ts < ?').run(rawCutoff);
                 const count = countStmt.get().c;
                 if (count > MAX_ROWS) pruneOverflowStmt.run(MAX_ROWS);
             });
+            shrinkMemory();
+        } catch (_) {}
+    }
+
+    function shrinkMemory() {
+        try {
+            if (typeof db.shrinkMemory === 'function') db.shrinkMemory();
         } catch (_) {}
     }
     const setMemberLabelStmt = db.prepare(
@@ -2710,6 +2731,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         deleteAvatar,
         listAvatarFreshness,
         prune,
+        shrinkMemory,
         flush,
         close,
     };

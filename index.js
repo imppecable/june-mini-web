@@ -550,17 +550,23 @@ async function startServer(overrides = {}) {
             }
         }
         const memMb = ctx.config.memLimitMb || 0;
-        const memLabel = memMb ? `${memMb} MB${ctx.config.smallBox ? ' (small box profile)' : ''}` : 'unknown';
+        const profileTag = ctx.config.smallBox
+            ? ' (small box profile)'
+            : (ctx.config.highDensity ? ' (high-density 50+ profile)' : '');
+        const memLabel = memMb ? `${memMb} MB${profileTag}` : `unknown${profileTag}`;
         console.log(`   • Memory limit:     ${memLabel}`);
         if (ctx.config.smallBox) {
             console.log(`   • Boot profile:     1 session at a time, full-history replay OFF`);
+        } else if (ctx.config.highDensity) {
+            console.log(`   • Density profile:  SQLite ${ctx.config.sqliteCacheKb} KB/bot, RAM ${ctx.config.maxRamChatsPerUser}×${ctx.config.maxRamMsgsPerChat} msgs, idle trim ${Math.round(ctx.config.idleTrimMs / 60000)}m, max ${ctx.config.maxConcurrentConnects} parallel handshakes`);
         }
-        // A connected session costs roughly 60-90 MB RSS (socket + signal keys + stores).
+        // A connected session costs ~40-55 MB RSS in high-density mode (~60-75 MB normal).
         // Pairing more than this box can hold is what ends in an OOM kill, so say it out loud.
         if (memMb > 0) {
-            const safeSessions = Math.max(1, Math.floor((memMb - 220) / 90));
+            const mbPerSess = Math.max(25, Number(ctx.config.mbPerSession) || (ctx.config.highDensity ? 55 : 75));
+            const safeSessions = Math.max(1, Math.floor((memMb - 220) / mbPerSess));
             if (ctx.config.maxSessions > safeSessions) {
-                console.log(`   • Warning:           MAX_SESSIONS=${ctx.config.maxSessions} but ~${safeSessions} fit in ${memMb} MB — pair more and the box gets OOM-killed.`);
+                console.log(`   • Warning:           MAX_SESSIONS=${ctx.config.maxSessions} but ~${safeSessions} fit in ${memMb} MB (~${mbPerSess} MB/bot) — pair more and the box gets OOM-killed.`);
             }
         }
         console.log(`   • Capacity:         ${ctx.config.maxSessions} max sessions\n`);

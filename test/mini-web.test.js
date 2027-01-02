@@ -9724,6 +9724,152 @@ test('48. In-Chat Deleted Message & Sticker Recovery: preserves raw sticker/text
     }
 });
 
+test('49. High-Density 50+ User Worker Profile: lean SQLite cache/WAL, 30d raw prune, bounded Baileys LRU+TTL cache & idle session RAM sweeper', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-hd49-'));
+    try {
+        const { createConfig } = require('../src/config');
+        const { openWebChatDb } = require('../src/webchat/sqliteDriver');
+        const { createWebChatStore } = require('../src/webchat/webChatStore');
+        const { createMessageStore } = require('../src/messageStore');
+        const { createBoundedTtlCache } = require('../src/sessionManager');
+
+        // 1. Config highDensity auto-profile at maxSessions >= 25 vs normal (< 25)
+        const hdCfg = createConfig({ dataDir: path.join(tmpDir, 'cfg-hd'), maxSessions: 50, smallBox: false });
+        assert.strictEqual(hdCfg.highDensity, true, 'maxSessions=50 enables highDensity automatically');
+        assert.strictEqual(hdCfg.sqliteCacheKb, 1536);
+        assert.strictEqual(hdCfg.maxRamChatsPerUser, 60);
+        assert.strictEqual(hdCfg.maxRamMsgsPerChat, 60);
+        assert.strictEqual(hdCfg.mediaCacheBytesPerUser, 3 * 1024 * 1024);
+        assert.strictEqual(hdCfg.maxConcurrentConnects, 3);
+        assert.strictEqual(hdCfg.keepAliveIntervalMs, 25000);
+        assert.strictEqual(hdCfg.rawPruneDays, 30);
+
+        const normCfg = createConfig({ dataDir: path.join(tmpDir, 'cfg-norm'), maxSessions: 10, smallBox: false });
+        assert.strictEqual(normCfg.highDensity, false, 'maxSessions=10 keeps normal profile');
+        assert.strictEqual(normCfg.sqliteCacheKb, 2048);
+
+        // 2. Native SQLite sets lean cache_size & bounded journal_size_limit + shrinkMemory works
+        const rawDb = openWebChatDb(path.join(tmpDir, 'pragma.db'), { cacheSizeKb: 1536 });
+        await rawDb.ready;
+        if (rawDb.driver === 'better-sqlite3' || rawDb.driver === 'node:sqlite') {
+            const cs = rawDb.pragma('cache_size');
+            const csVal = Array.isArray(cs) ? cs[0]?.cache_size : cs;
+            assert.strictEqual(Number(csVal), -1536, 'SQLite PRAGMA cache_size honors cacheSizeKb (-1536 KB)');
+            const jl = rawDb.pragma('journal_size_limit');
+            const jlVal = Array.isArray(jl) ? jl[0]?.journal_size_limit : jl;
+            assert.strictEqual(Number(jlVal), 4194304, 'SQLite bounds WAL journal_size_limit to 4 MB');
+        }
+        assert.doesNotThrow(() => rawDb.shrinkMemory?.());
+        rawDb.close();
+
+        // 3. webChatStore.prune(30) drops >30d bulky webchat_raw while keeping 60d indexed messages + <30d raw
+        const store = createWebChatStore({
+            dbPath: path.join(tmpDir, 'prune.db'),
+            phonebookPath: path.join(tmpDir, 'pb.json'),
+            sqliteCacheKb: 1536,
+        });
+        await store.ready;
+        const nowSec = Math.floor(Date.now() / 1000);
+        const oldSec = nowSec - 60 * 86400; // 60 days ago
+        const freshSec = nowSec - 5 * 86400; // 5 days ago
+        const jid = '2348011223344@s.whatsapp.net';
+        const oldMsg = { key: { remoteJid: jid, id: 'OLD_60D', fromMe: false }, messageTimestamp: oldSec, message: { imageMessage: { caption: 'Old 60d photo', mimetype: 'image/jpeg', url: 'https://mmg.whatsapp.net/old' } } };
+        const freshMsg = { key: { remoteJid: jid, id: 'FRESH_5D', fromMe: false }, messageTimestamp: freshSec, message: { stickerMessage: { mimetype: 'image/webp', url: 'https://mmg.whatsapp.net/fresh' } } };
+        store.logMessage(oldMsg, jid);
+        store.logMessage(freshMsg, jid);
+        assert.ok(store.getRaw(jid, 'OLD_60D')?.message?.imageMessage, 'pre-prune 60d raw exists');
+        assert.ok(store.getRaw(jid, 'FRESH_5D')?.message?.stickerMessage, 'pre-prune 5d raw exists');
+        store.prune(30);
+        assert.strictEqual(store.getRaw(jid, 'OLD_60D'), null, 'prune(30) drops 60-day-old bulky webchat_raw');
+        assert.ok(store.getRaw(jid, 'FRESH_5D')?.message?.stickerMessage, 'prune(30) keeps recent 5-day webchat_raw sticker');
+        const oldRows = store.pageBefore([jid], Number.MAX_SAFE_INTEGER, 20);
+        assert.ok(oldRows.some((r) => r.id === 'OLD_60D'), 'prune(30) preserves 60-day-old lightweight webchat_messages search index');
+        store.close();
+
+        // 4. createMessageStore.trimIdle trims 50 chats x 40 msgs -> 20 x 20 keeping newest
+        const ramStore = createMessageStore({ maxChats: 60, maxPerChat: 60 });
+        for (let c = 0; c < 50; c++) {
+            const cj = `2348000000${String(c).padStart(2, '0')}@s.whatsapp.net`;
+            for (let m = 0; m < 40; m++) {
+                ramStore.storeMessage(cj, { key: { remoteJid: cj, id: `C${c}_M${m}`, fromMe: false }, message: { conversation: `msg ${m}` } });
+            }
+        }
+        assert.strictEqual(ramStore.messages.size, 50);
+        ramStore.trimIdle({ maxChats: 20, maxPerChat: 20 });
+        assert.strictEqual(ramStore.messages.size, 20, 'trimIdle caps idle chat buckets to 20');
+        for (const bucket of ramStore.messages.values()) {
+            assert.strictEqual(bucket.size, 20, 'trimIdle caps each kept bucket to 20 latest messages');
+        }
+        assert.ok(ramStore.getMessage('234800000049@s.whatsapp.net', 'C49_M39'), 'trimIdle preserves most recent chat + latest message');
+
+        // 5. createBoundedTtlCache enforces LRU cap, TTL expiry, and Baileys mget/mset
+        const cache = createBoundedTtlCache(50, 50);
+        for (let i = 0; i < 70; i++) cache.set(`k${i}`, i);
+        assert.strictEqual(cache._size(), 50, 'bounded cache enforces maxEntries LRU cap');
+        assert.strictEqual(cache.get('k0'), undefined, 'oldest entries evicted');
+        assert.strictEqual(cache.get('k69'), 69, 'newest entries retained');
+        cache.mset([{ key: 'u1', value: ['dev0'] }, { key: 'u2', value: ['dev1'] }]);
+        assert.deepStrictEqual(cache.mget(['u1', 'u2', 'missing']), { u1: ['dev0'], u2: ['dev1'] });
+        await new Promise((r) => setTimeout(r, 70));
+        assert.strictEqual(cache.get('k69'), undefined, 'entries expire after TTL');
+
+        // 6. Live server idle trim: sheds RAM store caches while SQLite continues serving /api/messages seamlessly
+        const srvDir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-mini-hd49-srv-'));
+        const mock = createMockSocketFactory();
+        const phone = '2348088776655';
+        const srv = await startServer({
+            port: 0,
+            host: '127.0.0.1',
+            dataDir: srvDir,
+            maxSessions: 50,
+            smallBox: false,
+            socketFactory: mock.factory,
+            silent: true,
+        });
+        try {
+            const base = `http://127.0.0.1:${srv.port}`;
+            const pairRes = await reqJson(base, '/api/hub/pair', {
+                method: 'POST',
+                body: { phone, password: 'test-password-49' },
+            });
+            assert.strictEqual(pairRes.status, 200);
+            const sock = mock.sockets.get(phone);
+            sock.user = { id: `${phone}:1@s.whatsapp.net`, name: 'HD Owner' };
+            sock.ev.emit('connection.update', { connection: 'open' });
+            const claim = await reqJson(base, `/api/hub/pair/${phone}`, { headers: { 'x-pair-token': pairRes.json.pairToken } });
+            const cookie = claim.cookie;
+            await new Promise((r) => setTimeout(r, 60));
+
+            const peer = '2348033334444@s.whatsapp.net';
+            sock.ev.emit('messages.upsert', {
+                type: 'notify',
+                messages: Array.from({ length: 30 }, (_, i) => ({
+                    key: { remoteJid: peer, id: `HD_MSG_${i}`, fromMe: false },
+                    pushName: 'Peer',
+                    messageTimestamp: nowSec - (30 - i),
+                    message: { conversation: `Hello #${i}` },
+                })),
+            });
+            await new Promise((r) => setTimeout(r, 80));
+
+            const sess = srv.sessionManager.getSession(phone);
+            const trimmed = sess.webChatHandle.trimIdleCaches({ force: true });
+            assert.strictEqual(trimmed, true, 'trimIdleCaches sheds idle caches when forced');
+            assert.ok((sess.store.messages.get(peer)?.size || 0) <= 20, 'idle RAM bucket trimmed down to <= 20');
+
+            // Subsequent HTTP /api/messages still returns ALL 30 messages seamlessly via SQLite!
+            const res = await reqJson(base, `/api/messages?jid=${encodeURIComponent(peer)}&limit=50`, { cookie });
+            assert.strictEqual(res.status, 200);
+            assert.strictEqual((res.json.messages || []).length, 30, 'SQLite serves complete 30-message history seamlessly after idle RAM trim');
+        } finally {
+            await srv.stop().catch(() => {});
+            fs.rmSync(srvDir, { recursive: true, force: true });
+        }
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
 
 
 

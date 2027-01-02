@@ -1058,11 +1058,35 @@ function createMiniBot({
     // sound if it was cached when the audiosticker was first seen (like wdp).
     const audioStickerCache = new Map(); // hash|msgId -> { audioMessage, audioBuffer, seconds, ts }
     const asSessions = new Map(); // jid:sender -> { webp, pack, author, expires }
+    const AUDIO_STICKER_MAX_ENTRIES = config?.highDensity ? 12 : 24;
+    const AUDIO_STICKER_MAX_BYTES = (config?.highDensity ? 2 : 4) * 1024 * 1024;
     function trimAudioStickerCache() {
-        while (audioStickerCache.size > 60) {
+        while (audioStickerCache.size > AUDIO_STICKER_MAX_ENTRIES) {
             const first = audioStickerCache.keys().next().value;
             if (first === undefined) break;
             audioStickerCache.delete(first);
+        }
+        let totalBytes = 0;
+        const counted = new Set();
+        for (const v of audioStickerCache.values()) {
+            if (v && !counted.has(v) && Buffer.isBuffer(v.audioBuffer)) {
+                counted.add(v);
+                totalBytes += v.audioBuffer.length;
+            }
+        }
+        while (totalBytes > AUDIO_STICKER_MAX_BYTES && audioStickerCache.size > 0) {
+            const first = audioStickerCache.keys().next().value;
+            if (first === undefined) break;
+            const dropped = audioStickerCache.get(first);
+            audioStickerCache.delete(first);
+            if (dropped && Buffer.isBuffer(dropped.audioBuffer)) {
+                // Only subtract once no remaining alias points to the same entry.
+                let stillUsed = false;
+                for (const v of audioStickerCache.values()) {
+                    if (v === dropped) { stillUsed = true; break; }
+                }
+                if (!stillUsed) totalBytes -= dropped.audioBuffer.length;
+            }
         }
     }
     function cacheAudioStickerEntry(keys, entry) {
@@ -1088,7 +1112,12 @@ function createMiniBot({
             // Cache the sound bytes now; the quoted proto later loses them.
             const { downloadMediaMessage } = require('@whiskeysockets/baileys');
             downloadMediaMessage({ key: msg.key, message: { audioMessage } }, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage })
-                .then((buf) => { if (buf && buf.length <= 2 * 1024 * 1024) entry.audioBuffer = buf; })
+                .then((buf) => {
+                    if (buf && buf.length <= 2 * 1024 * 1024) {
+                        entry.audioBuffer = buf;
+                        trimAudioStickerCache();
+                    }
+                })
                 .catch(() => {});
         } catch (_) {}
     }

@@ -99,6 +99,57 @@ function createRetryCounterCache(maxEntries = 300) {
     };
 }
 
+// Lightweight, zero-timer LRU+TTL cache compatible with Baileys' CacheStore &
+// userDevicesCache (mget/mset). Replaces unbounded per-socket NodeCache instances
+// and eliminates 2 background checkperiod timers per WhatsApp session (100 timers @ 50 bots).
+function createBoundedTtlCache(maxEntries = 1000, ttlMs = 5 * 60 * 1000) {
+    const map = new Map(); // key -> { v, exp }
+    const cap = Math.max(50, Number(maxEntries) || 1000);
+    const ttl = Math.max(10, Number(ttlMs) || 300000);
+
+    function get(key) {
+        const hit = map.get(key);
+        if (!hit) return undefined;
+        if (hit.exp <= Date.now()) {
+            map.delete(key);
+            return undefined;
+        }
+        return hit.v;
+    }
+
+    function set(key, val) {
+        if (map.has(key)) map.delete(key);
+        map.set(key, { v: val, exp: Date.now() + ttl });
+        if (map.size > cap) {
+            const oldest = map.keys().next().value;
+            if (oldest !== undefined) map.delete(oldest);
+        }
+    }
+
+    function mget(keys) {
+        const out = {};
+        if (!Array.isArray(keys)) return out;
+        for (const k of keys) {
+            const v = get(k);
+            if (v !== undefined) out[k] = v;
+        }
+        return out;
+    }
+
+    function mset(entries) {
+        if (!Array.isArray(entries)) return;
+        for (const item of entries) {
+            if (item && item.key !== undefined) set(item.key, item.value);
+        }
+    }
+
+    function del(key) { map.delete(key); }
+    function flushAll() { map.clear(); }
+    function close() { map.clear(); }
+
+    return { get, set, mget, mset, del, flushAll, close, _size: () => map.size };
+}
+
 function defaultSocketFactory(config = {}) {
     const {
         default: makeWASocket,
@@ -108,12 +159,16 @@ function defaultSocketFactory(config = {}) {
     } = require('@whiskeysockets/baileys');
 
     const syncFullHistory = config.syncFullHistory !== false;
+    const highDensity = Boolean(config.highDensity || config.smallBox);
+    const keepAliveIntervalMs = Math.max(10000, Number(config.keepAliveIntervalMs) || (highDensity ? 25000 : 20000));
 
     return async function createBaileysSocket({ authDir, store, onSyncAction }) {
         fs.mkdirSync(authDir, { recursive: true });
         const { state, saveCreds } = await useMultiFileAuthState(authDir);
         const version = await resolveWaVersion();
-        const msgRetryCounterCache = createRetryCounterCache(300);
+        const msgRetryCounterCache = createRetryCounterCache(highDensity ? 200 : 300);
+        const signalKeyCache = createBoundedTtlCache(highDensity ? 800 : 1500, 5 * 60 * 1000);
+        const userDevicesCache = createBoundedTtlCache(highDensity ? 600 : 1200, 5 * 60 * 1000);
         const sessionLogger = typeof onSyncAction === 'function'
             ? createSyncActionLogger(onSyncAction)
             : SILENT_LOGGER;
@@ -132,7 +187,7 @@ function defaultSocketFactory(config = {}) {
                 : Browsers.macOS('Chrome'),
             auth: {
                 creds: state.creds,
-                keys: makeCacheableSignalKeyStore(state.keys, SILENT_LOGGER),
+                keys: makeCacheableSignalKeyStore(state.keys, SILENT_LOGGER, signalKeyCache),
             },
             markOnlineOnConnect: false,
             // config.syncFullHistory is false on small (<1.5 GB) boxes — the full replay
@@ -142,9 +197,10 @@ function defaultSocketFactory(config = {}) {
             shouldSyncHistoryMessage: (hist) => hist?.syncType !== 2,
             generateHighQualityLinkPreview: false,
             msgRetryCounterCache,
+            userDevicesCache,
             defaultQueryTimeoutMs: 60000,
             connectTimeoutMs: 60000,
-            keepAliveIntervalMs: 10000,
+            keepAliveIntervalMs,
             getMessage: async (key) => store?.loadMessage?.(key)?.message || undefined,
         });
         return { sock, state, saveCreds };
@@ -243,13 +299,45 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
     const pairingLocks = new Map();   // phone -> in-flight startPairingCode promise     // qrId -> { id, password, status, qr, qrDataUrl, phone, error, timer, sock, tempDir, createdAt }
     let shuttingDown = false;
 
-    // Periodic SQLite pruning so disk stays small across 100+ users.
+    // Periodic staggered SQLite pruning so disk stays small across 50-100+ users
+    // without blocking the event loop across all DBs in a single synchronous sweep.
     const pruneTimer = setInterval(() => {
-        for (const sess of sessions.values()) {
-            try { sess.chatStore?.prune?.(config.dbPruneDays); } catch (_) {}
-        }
+        const list = [...sessions.values()];
+        const rawDays = Number(config.rawPruneDays) || 30;
+        let idx = 0;
+        const step = () => {
+            if (shuttingDown || idx >= list.length) return;
+            const sess = list[idx++];
+            if (sess && !sess.destroyed) {
+                try { sess.chatStore?.prune?.(rawDays); } catch (_) {}
+            }
+            if (idx < list.length && !shuttingDown) {
+                const t = setTimeout(step, 1500);
+                t.unref?.();
+            }
+        };
+        step();
     }, 6 * 60 * 60 * 1000);
     pruneTimer.unref?.();
+
+    // Global concurrent socket-handshake limiter so a transient network drop across
+    // 50+ bots never triggers a simultaneous thundering herd (RAM spike + WA IP burst).
+    const maxConcurrentConnects = Math.max(1, Number(config.maxConcurrentConnects) || (config.highDensity ? 3 : 6));
+    let activeConnects = 0;
+    const connectWaiters = [];
+    async function withConnectSlot(fn) {
+        if (activeConnects >= maxConcurrentConnects) {
+            await new Promise((resolve) => connectWaiters.push(resolve));
+        }
+        activeConnects++;
+        try {
+            return await fn();
+        } finally {
+            activeConnects = Math.max(0, activeConnects - 1);
+            const next = connectWaiters.shift();
+            if (next) next();
+        }
+    }
 
     function sessionPaths(phone) {
         const root = path.join(config.sessionsDir, phone);
@@ -375,6 +463,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         const chatStore = createWebChatStore({
             dbPath: paths.dbPath,
             phonebookPath: paths.phonebookPath,
+            sqliteCacheKb: config.sqliteCacheKb,
             log: () => {},
         });
         await chatStore.ready;
@@ -410,9 +499,11 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
             dataDir: config.dataDir,
             trustTenantAuth: true,
             skipStatic: true,
+            highDensity: Boolean(config.highDensity || config.smallBox),
+            idleTrimMs: config.idleTrimMs,
             mediaCacheMaxBytes: config.mediaCacheBytesPerUser,
-            mediaCacheMaxEntries: 24,
-            avatarCacheMax: 40,
+            mediaCacheMaxEntries: (config.highDensity || config.smallBox) ? 16 : 24,
+            avatarCacheMax: (config.highDensity || config.smallBox) ? 32 : 40,
             metaAiClient,
             voipRuntimeOverride,
             onLogout: (req, res) => {
@@ -703,9 +794,12 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
                 // Never give up on a paired bot: fast backoff first, then a
                 // slow 5-minute retry forever (giving up after 12 left bots
                 // dead until a manual restart). 401 logout above is final.
+                // Scale jitter with active session count so a network hiccup
+                // across 50+ bots never causes a thundering herd reconnect storm.
+                const jitterSpread = Math.min(15000, Math.max(1000, sessions.size * 250));
                 const backoff = sess.reconnectAttempts > 12
-                    ? 5 * 60 * 1000
-                    : Math.min(60000, 2000 * Math.pow(1.6, sess.reconnectAttempts - 1) + Math.floor(Math.random() * 1000));
+                    ? 5 * 60 * 1000 + Math.floor(Math.random() * jitterSpread)
+                    : Math.min(60000, 2000 * Math.pow(1.6, sess.reconnectAttempts - 1) + Math.floor(Math.random() * jitterSpread));
                 scheduleReconnect(sess, backoff, { isFreshPair });
             }
         });
@@ -984,7 +1078,7 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         // restore and pairing retry racing each other created TWO live
         // sockets for one number (duplicate messages/commands, WA conflict).
         if (sess.connectPromise) return sess.connectPromise;
-        sess.connectPromise = doConnectSessionSocket(sess, opts)
+        sess.connectPromise = withConnectSlot(() => doConnectSessionSocket(sess, opts))
             .finally(() => { sess.connectPromise = null; });
         return sess.connectPromise;
     }
@@ -1408,10 +1502,11 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
         // every other session down with it. Restore only what fits; the rest stay
         // saved and reconnect once RAM/MAX_SESSIONS allow.
         const memMb = Number(config.memLimitMb) || 0;
+        const mbPerSess = Math.max(25, Number(config.mbPerSession) || (config.highDensity ? 55 : 75));
         if (memMb > 0) {
-            const ramCap = Math.max(1, Math.floor((memMb - 200) / 90));
+            const ramCap = Math.max(1, Math.floor((memMb - 200) / mbPerSess));
             if (ramCap < cap) {
-                log(`[mini] RAM-aware boot: ${memMb} MB fits ~${ramCap} session(s); MAX_SESSIONS=${cap}. Restoring ${ramCap} to avoid an OOM kill.`);
+                log(`[mini] RAM-aware boot: ${memMb} MB fits ~${ramCap} session(s) (~${mbPerSess} MB/bot); MAX_SESSIONS=${cap}. Restoring ${ramCap} to avoid an OOM kill.`);
                 cap = ramCap;
             }
         }
@@ -1545,4 +1640,4 @@ function createSessionManager({ config, authStore, socketFactory, historyDownloa
     };
 }
 
-module.exports = { createSessionManager, createSyncActionLogger };
+module.exports = { createSessionManager, createSyncActionLogger, createBoundedTtlCache };

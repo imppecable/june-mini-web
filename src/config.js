@@ -88,6 +88,17 @@ function createConfig(overrides = {}) {
     const memLimitMb = Math.round(memLimitBytes / 1024 / 1024);
     const smallBox = overrides.smallBox ?? (memLimitMb > 0 && memLimitMb < 1536);
 
+    const maxSessions = (() => {
+        const v = overrides.maxSessions ?? (process.env.MAX_SESSIONS != null && process.env.MAX_SESSIONS !== '' ? numEnv('MAX_SESSIONS', 100, 1) : 100);
+        const n = Math.floor(Number(v));
+        return Number.isFinite(n) && n >= 1 ? Math.min(2000, n) : 100;
+    })();
+    // High-density profile activates automatically when a worker is sized for 25+
+    // concurrent WhatsApp sessions (or via HIGH_DENSITY=1). Tightens per-session
+    // RAM & SQLite caches, staggers boots/reconnects, and sheds idle browser caches
+    // without removing any user-facing feature (SQLite keeps full history & avatars).
+    const highDensity = overrides.highDensity ?? boolEnv('HIGH_DENSITY', maxSessions >= 25);
+
     const cfg = {
         port: numEnv('PORT', overrides.port ?? (numEnv('SERVER_PORT', 3000, 1)), 0),
         host: overrides.host || process.env.HOST || '0.0.0.0',
@@ -104,7 +115,7 @@ function createConfig(overrides = {}) {
         // default) persisted in runtime.json and reported freeSlots=0
         // forever even though slots were not full. Admin changes apply
         // until restart; set MAX_SESSIONS on Panel for a permanent cap.
-        maxSessions: (() => { const v = overrides.maxSessions ?? (process.env.MAX_SESSIONS != null && process.env.MAX_SESSIONS !== '' ? numEnv('MAX_SESSIONS', 100, 1) : 100); const n = Math.floor(Number(v)); return Number.isFinite(n) && n >= 1 ? Math.min(2000, n) : 100; })(),
+        maxSessions,
         maintenance: overrides.maintenance ?? Boolean(saved.maintenance),
         pairingTtlMs: (overrides.pairingTtlSec ?? numEnv('PAIRING_TTL_SEC', 300, 60)) * 1000,
 
@@ -123,13 +134,20 @@ function createConfig(overrides = {}) {
 
         memLimitMb,
         smallBox,
-        maxRamChatsPerUser: overrides.maxRamChatsPerUser ?? numEnv('MAX_RAM_CHATS_PER_USER', smallBox ? 60 : 120, 10),
-        maxRamMsgsPerChat: overrides.maxRamMsgsPerChat ?? numEnv('MAX_RAM_MSGS_PER_CHAT', smallBox ? 80 : 150, 20),
-        mediaCacheBytesPerUser: (overrides.mediaCacheMbPerUser ?? numEnv('MEDIA_CACHE_MB_PER_USER', smallBox ? 3 : 6, 1)) * 1024 * 1024,
-        // One session at a time on a small box, with a longer breath between them.
+        highDensity,
+        maxRamChatsPerUser: overrides.maxRamChatsPerUser ?? numEnv('MAX_RAM_CHATS_PER_USER', smallBox ? 50 : (highDensity ? 60 : 120), 10),
+        maxRamMsgsPerChat: overrides.maxRamMsgsPerChat ?? numEnv('MAX_RAM_MSGS_PER_CHAT', smallBox ? 60 : (highDensity ? 60 : 150), 20),
+        mediaCacheBytesPerUser: (overrides.mediaCacheMbPerUser ?? numEnv('MEDIA_CACHE_MB_PER_USER', (smallBox || highDensity) ? 3 : 6, 1)) * 1024 * 1024,
+        sqliteCacheKb: overrides.sqliteCacheKb ?? numEnv('SQLITE_CACHE_KB', smallBox ? 1024 : (highDensity ? 1536 : 2048), 512),
+        // One session at a time on a small box; gently staggered batches in high-density mode.
         bootBatchSize: overrides.bootBatchSize ?? numEnv('BOOT_BATCH_SIZE', smallBox ? 1 : 2, 1),
-        bootBatchDelayMs: overrides.bootBatchDelayMs ?? numEnv('BOOT_BATCH_DELAY_MS', smallBox ? 4000 : 1500, 100),
+        bootBatchDelayMs: overrides.bootBatchDelayMs ?? numEnv('BOOT_BATCH_DELAY_MS', smallBox ? 4000 : (highDensity ? 2500 : 1500), 100),
+        maxConcurrentConnects: overrides.maxConcurrentConnects ?? numEnv('MAX_CONCURRENT_CONNECTS', smallBox ? 2 : (highDensity ? 3 : 6), 1),
+        keepAliveIntervalMs: overrides.keepAliveIntervalMs ?? numEnv('WA_KEEPALIVE_MS', highDensity ? 25000 : 20000, 10000),
+        idleTrimMs: (overrides.idleTrimMin ?? numEnv('IDLE_TRIM_MIN', (smallBox || highDensity) ? 10 : 20, 1)) * 60 * 1000,
+        mbPerSession: overrides.mbPerSession ?? numEnv('MB_PER_SESSION', highDensity ? 55 : 75, 25),
         dbPruneDays: overrides.dbPruneDays ?? numEnv('DB_PRUNE_DAYS', 14, 1),
+        rawPruneDays: overrides.rawPruneDays ?? numEnv('RAW_PRUNE_DAYS', 30, 1),
         // Replaying WhatsApp's FULL history at every boot is the single biggest memory
         // spike (thousands of messages + app-state blobs held while indexing). On a small
         // box we skip it: new messages always arrive live, and the chat still pulls older

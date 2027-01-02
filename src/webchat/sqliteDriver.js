@@ -213,16 +213,21 @@ class SqlJsAsyncProxyDb {
     }
 }
 
-function attachPerformancePragmasAndTx(db) {
+function attachPerformancePragmasAndTx(db, opts = {}) {
     // WAL mode + synchronous=NORMAL is SQLite's recommended production setting:
     // crash-safe against process exit while eliminating per-statement fsync()
     // stalls that otherwise freeze Node's single-threaded event loop during
     // multi-thousand-message WhatsApp history syncs.
+    const cacheKb = Math.max(512, Math.min(16384, Number(opts.cacheSizeKb) || Number(process.env.SQLITE_CACHE_KB) || 2048));
     try { db.pragma('synchronous = NORMAL'); } catch (_) {}
     try { db.pragma('temp_store = MEMORY'); } catch (_) {}
     try { db.pragma('busy_timeout = 5000'); } catch (_) {}
-    try { db.pragma('cache_size = -8000'); } catch (_) {}
-    try { db.pragma('wal_autocheckpoint = 2000'); } catch (_) {}
+    // Keep per-DB C-heap page cache lean (default 2 MB, 1.5 MB in high-density) so
+    // 50+ concurrent sessions don't burn 400+ MB in native SQLite buffers; Linux OS
+    // page cache already accelerates hot reads across all DB files.
+    try { db.pragma(`cache_size = -${Math.floor(cacheKb)}`); } catch (_) {}
+    try { db.pragma('wal_autocheckpoint = 1000'); } catch (_) {}
+    try { db.pragma('journal_size_limit = 4194304'); } catch (_) {}
 
     let txDepth = 0;
     db.runInTransaction = (fn) => {
@@ -253,7 +258,7 @@ function attachPerformancePragmasAndTx(db) {
     };
 }
 
-function tryOpenBetterSqlite(dbPath) {
+function tryOpenBetterSqlite(dbPath, opts = {}) {
     const forceSqlJs = /^(1|true|yes|on)$/i.test(String(process.env.JUNE_FORCE_SQLJS || ''))
         || ['wasm', 'sqljs', 'sql.js'].includes(String(process.env.JUNE_SQLITE_DRIVER || '').trim().toLowerCase());
     if (forceSqlJs) return null;
@@ -274,12 +279,13 @@ function tryOpenBetterSqlite(dbPath) {
             // Some container overlay filesystems disallow WAL shm locks; fall back to DELETE mode.
             try { db.pragma('journal_mode = DELETE'); } catch (_) {}
         }
-        attachPerformancePragmasAndTx(db);
+        attachPerformancePragmasAndTx(db, opts);
         // Quick write/read smoke test so restricted mounts fall through cleanly.
         db.exec('CREATE TABLE IF NOT EXISTS _wc_probe (k INTEGER PRIMARY KEY)');
         db.driver = 'better-sqlite3';
         db.ready = Promise.resolve();
         db.flush = () => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch (_) {} };
+        db.shrinkMemory = () => { try { db.pragma('shrink_memory'); } catch (_) {} };
         return db;
     } catch (_) {
         try { db?.close?.(); } catch (_) {}
@@ -287,7 +293,7 @@ function tryOpenBetterSqlite(dbPath) {
     }
 }
 
-function tryOpenNodeSqlite(dbPath) {
+function tryOpenNodeSqlite(dbPath, opts = {}) {
     const forceSqlJs = /^(1|true|yes|on)$/i.test(String(process.env.JUNE_FORCE_SQLJS || ''))
         || ['wasm', 'sqljs', 'sql.js'].includes(String(process.env.JUNE_SQLITE_DRIVER || '').trim().toLowerCase());
     if (forceSqlJs) return null;
@@ -300,11 +306,12 @@ function tryOpenNodeSqlite(dbPath) {
         try { db.pragma('journal_mode = WAL'); } catch (_) {
             try { db.pragma('journal_mode = DELETE'); } catch (_) {}
         }
-        attachPerformancePragmasAndTx(db);
+        attachPerformancePragmasAndTx(db, opts);
         db.exec('CREATE TABLE IF NOT EXISTS _wc_probe (k INTEGER PRIMARY KEY)');
         db.driver = 'node:sqlite';
         db.ready = Promise.resolve();
         db.flush = () => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch (_) {} };
+        db.shrinkMemory = () => { try { db.pragma('shrink_memory'); } catch (_) {} };
         return db;
     } catch (_) {
         try { db?.close?.(); } catch (_) {}
@@ -312,15 +319,15 @@ function tryOpenNodeSqlite(dbPath) {
     }
 }
 
-function openWebChatDb(dbPath, { log } = {}) {
+function openWebChatDb(dbPath, { log, cacheSizeKb } = {}) {
     try {
         fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     } catch (_) {}
 
-    const better = tryOpenBetterSqlite(dbPath);
+    const better = tryOpenBetterSqlite(dbPath, { cacheSizeKb });
     if (better) return better;
 
-    const builtin = tryOpenNodeSqlite(dbPath);
+    const builtin = tryOpenNodeSqlite(dbPath, { cacheSizeKb });
     if (builtin) {
         if (log) log('[ WEB ] Chat store using Node built-in node:sqlite', 'cyan');
         return builtin;

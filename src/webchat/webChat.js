@@ -1068,9 +1068,13 @@ function attachChatUI(app, deps) {
     }
     let activeVisibleTabs = 0;
     let presenceExplicitlyHidden = false;
-    const maxMediaEntries = Number(deps?.mediaCacheMaxEntries) || (trustTenantAuth ? 24 : MEDIA_CACHE_MAX_ENTRIES);
-    const maxMediaBytes = Number(deps?.mediaCacheMaxBytes) || (trustTenantAuth ? 6 * 1024 * 1024 : MEDIA_CACHE_MAX_BYTES);
-    const maxAvatarEntries = Number(deps?.avatarCacheMax) || (trustTenantAuth ? 120 : AVATAR_CACHE_MAX);
+    const highDensity = Boolean(deps?.highDensity);
+    const idleTrimMs = Math.max(60 * 1000, Number(deps?.idleTrimMs) || (highDensity ? 10 * 60 * 1000 : 20 * 60 * 1000));
+    let lastHttpActivityAt = 0;
+    const maxMediaEntries = Number(deps?.mediaCacheMaxEntries) || (trustTenantAuth ? (highDensity ? 16 : 24) : MEDIA_CACHE_MAX_ENTRIES);
+    const maxMediaBytes = Number(deps?.mediaCacheMaxBytes) || (trustTenantAuth ? (highDensity ? 3 : 6) * 1024 * 1024 : MEDIA_CACHE_MAX_BYTES);
+    const maxAvatarEntries = Number(deps?.avatarCacheMax) || (trustTenantAuth ? (highDensity ? 32 : 80) : AVATAR_CACHE_MAX);
+    const maxGroupMetaEntries = highDensity ? 40 : 80;
     const mediaCache = new Map();  // `${jid}|${msgId}` -> { buf, mime, fileName, kind, size, ts }
     let mediaCacheBytes = 0;
     const avatarCache = new Map(); // cacheKey -> { buf, mime, etag, missing, ts }
@@ -1082,18 +1086,65 @@ function attachChatUI(app, deps) {
     const sendParser = express.json({ limit: '25mb' }); // room for base64 media
     const readMarked = new Set(); // `${jid}|${msgId}` already sent read receipts this session
 
-    // Expire old sessions periodically.
-    const sessionSweepTimer = setInterval(() => {
+    function capMapSize(map, max) {
+        if (!map || map.size <= max) return;
+        for (const k of map.keys()) {
+            if (map.size <= max) break;
+            map.delete(k);
+        }
+    }
+
+    function trimIdleCaches({ force = false } = {}) {
         const now = Date.now();
         for (const [token, exp] of sessions) if (exp <= now) sessions.delete(token);
-    }, 10 * 60 * 1000);
+        for (const [k, v] of presenceMap) if (!v || now - (v.ts || 0) > 10 * 60 * 1000) presenceMap.delete(k);
+        for (const [k, ts] of subscribed) if (now - (ts || 0) > 15 * 60 * 1000) subscribed.delete(k);
+        for (const [k, v] of pushedNotifTags) if (!v || now - (v.ts || 0) > 6 * 60 * 60 * 1000) pushedNotifTags.delete(k);
+        try {
+            for (const [k, v] of groupMetaRawCache) if (!v || now - (v.ts || 0) > GROUP_META_RAW_TTL) groupMetaRawCache.delete(k);
+            capMapSize(groupMetaRawCache, maxGroupMetaEntries);
+        } catch (_) {}
+        try {
+            for (const [k, v] of aboutCache) if (!v || now - (v.ts || 0) > ABOUT_CACHE_TTL) aboutCache.delete(k);
+            capMapSize(aboutCache, 200);
+        } catch (_) {}
+        try { capMapSize(notifyNames, highDensity ? 1000 : 2500); } catch (_) {}
+        capMapSize(groupNames, highDensity ? 300 : 600);
+        capMapSize(lastSeenMap, highDensity ? 400 : 1000);
+        if (readMarked.size > 2000) readMarked.clear();
+        try { if (channelViewedMarked.size > 2000) channelViewedMarked.clear(); } catch (_) {}
+
+        const isIdle = force || (sseClients.size === 0 && (now - lastHttpActivityAt) >= idleTrimMs);
+        if (isIdle) {
+            mediaCache.clear();
+            mediaCacheBytes = 0;
+            avatarCache.clear();
+            try { groupMetaRawCache.clear(); } catch (_) {}
+            try { aboutCache.clear(); } catch (_) {}
+            try { store?.trimIdle?.({ maxChats: highDensity ? 20 : 35, maxPerChat: 20, maxContacts: highDensity ? 1000 : 2000 }); } catch (_) {}
+            try { chatStore?.shrinkMemory?.(); } catch (_) {}
+            return true;
+        }
+        return false;
+    }
+
+    // Expire old sessions and shed idle browser caches periodically so 50+ bots stay lean.
+    const sessionSweepTimer = setInterval(() => {
+        trimIdleCaches({ force: false });
+    }, (highDensity ? 5 : 10) * 60 * 1000);
     sessionSweepTimer.unref?.();
 
     function requireAuth(req, res, next) {
-        if (trustTenantAuth) return next();
+        if (trustTenantAuth) {
+            lastHttpActivityAt = Date.now();
+            return next();
+        }
         const token = parseCookies(req)[SESSION_COOKIE];
         const exp = token ? sessions.get(token) : null;
-        if (exp && exp > Date.now()) return next();
+        if (exp && exp > Date.now()) {
+            lastHttpActivityAt = Date.now();
+            return next();
+        }
         if (req.path.startsWith('/api/')) {
             return res.status(401).json({ ok: false, error: 'unauthorized' });
         }
@@ -2873,7 +2924,9 @@ function attachChatUI(app, deps) {
             ...g,
             participants: Array.isArray(g.participants) && g.participants.length ? g.participants : (prev.participants || []),
         };
+        if (groupMetaRawCache.has(jid)) groupMetaRawCache.delete(jid);
         groupMetaRawCache.set(jid, { ts: Date.now(), meta: merged });
+        capMapSize(groupMetaRawCache, maxGroupMetaEntries);
     }
 
     // Group metadata updates (groups.upsert / groups.update / groupFetchAllParticipating).
@@ -4362,10 +4415,11 @@ function attachChatUI(app, deps) {
             if (activeVisibleTabs > 0) syncWebOnlinePresence(true);
             notifyStatus('connected');
             prewarmChannelMetas();
+            const jitter = highDensity ? Math.floor(Math.random() * 12000) : 0;
             const avatarWarmTimer = setTimeout(() => {
                 if (getSock() !== sock) return;
-                prewarmAvatars().catch(() => {});
-            }, 5000);
+                prewarmAvatars(highDensity ? { concurrency: 1, delayMs: 220 } : undefined).catch(() => {});
+            }, 5000 + jitter);
             avatarWarmTimer.unref?.();
             Promise.resolve(voipBridge.attachSocket(sock)).catch(() => {});
             if (!sock || sock.__webChatBootstrapped) return;
@@ -4376,31 +4430,31 @@ function attachChatUI(app, deps) {
                     forceAppStateSnapshot: false,
                     ensureAppStateSynced: opts.ensureAppStateSynced,
                 }).catch(() => {});
-            }, 4000);
+            }, 4000 + Math.floor(jitter * 0.5));
             timer.unref?.();
             // Pull hidden/muted statuses (`userStatusMute` in `regular_high`) shortly after connect,
             // plus one automatic fallback retry if app-state sync keys were still arriving.
             const muteTimer = setTimeout(() => {
                 if (getSock() !== sock) return;
                 syncStatusMutesFromWhatsApp(sock, { force: true }).catch(() => {});
-            }, 2500);
+            }, 2500 + Math.floor(jitter * 0.4));
             muteTimer.unref?.();
             const muteRetryTimer = setTimeout(() => {
                 if (getSock() !== sock || statusMutesSyncedAt > 0) return;
                 syncStatusMutesFromWhatsApp(sock, { force: true }).catch(() => {});
-            }, 15000);
+            }, 15000 + jitter);
             muteRetryTimer.unref?.();
             // Pull call logs (`callLogAction` in `regular`) shortly after connect + one retry
             // so outgoing phone calls, missed calls, and synced durations appear immediately.
             const callSyncTimer = setTimeout(() => {
                 if (getSock() !== sock) return;
                 syncCallLogsFromWhatsApp(sock, { force: true }).catch(() => {});
-            }, 3000);
+            }, 3000 + Math.floor(jitter * 0.6));
             callSyncTimer.unref?.();
             const callSyncRetryTimer = setTimeout(() => {
                 if (getSock() !== sock || callLogsSyncedAt > 0) return;
                 syncCallLogsFromWhatsApp(sock, { force: true }).catch(() => {});
-            }, 18000);
+            }, 18000 + jitter);
             callSyncRetryTimer.unref?.();
         } catch (_) {}
     }
@@ -14921,10 +14975,20 @@ function attachChatUI(app, deps) {
         sseClients.clear();
         pushedNotifTags.clear();
         mediaCache.clear();
+        mediaCacheBytes = 0;
         avatarCache.clear();
         avatarInFlight.clear();
         avatarPrewarmQueue.clear();
         sessions.clear();
+        groupNames.clear();
+        presenceMap.clear();
+        lastSeenMap.clear();
+        subscribed.clear();
+        readMarked.clear();
+        try { channelViewedMarked.clear(); } catch (_) {}
+        try { notifyNames.clear(); } catch (_) {}
+        try { groupMetaRawCache.clear(); } catch (_) {}
+        try { aboutCache.clear(); } catch (_) {}
         try { chatStore.flush?.(); } catch (_) {}
         try { chatStore.close?.(); } catch (_) {}
     }
@@ -14959,6 +15023,7 @@ function attachChatUI(app, deps) {
         handleRawServerSyncNotification,
         handleRawPictureNotification,
         prewarmAvatars,
+        trimIdleCaches,
         handleUserStatusMute,
         syncStatusMutesFromWhatsApp,
         syncCallLogsFromWhatsApp,
